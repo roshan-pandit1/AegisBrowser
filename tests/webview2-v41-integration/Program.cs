@@ -11,6 +11,11 @@ Check(BrowserEngineSelection.Parse([]).Engine == BrowserEngine.CefSharp);
 Check(BrowserEngineSelection.Parse(["--profile=default"]).Engine == BrowserEngine.CefSharp);
 var chosen = BrowserEngineSelection.Parse(["--engine=webview2", "--qualification-profile=" + id]);
 Check(chosen.Engine == BrowserEngine.WebView2Qualification && chosen.QualificationProfile == id);
+var mainExperiment = BrowserEngineSelection.Parse(["--engine=webview2-main", "--qualification-profile=" + id]);
+Check(mainExperiment.Engine == BrowserEngine.WebView2MainExperimental && mainExperiment.QualificationProfile == id);
+Reject(["--engine=webview2-main", "--profile=protected"]);
+Reject(["--engine=webview2-main", "--qualification-profile=" + id, "--profile=protected"]);
+Reject(["--engine=webview2-main", "--qualification-profile=" + Guid.Empty]);
 Reject(["--engine=webview2"]);
 Reject(["--engine=webview2", "--profile=protected"]);
 Reject(["--engine=webview2", "--qualification-profile=" + id, "--profile=protected"]);
@@ -21,6 +26,11 @@ Check(WebView2QualificationPolicy.IsAllowedNavigation(WebView2QualificationPolic
 Check(!WebView2QualificationPolicy.IsAllowedNavigation("https://example.com/"));
 Check(!WebView2QualificationPolicy.IsAllowedNavigation("file:///test"));
 Check(!WebView2QualificationPolicy.IsAllowedNavigation(WebView2QualificationPolicy.First + "?x"));
+Check(WebView2QualificationPolicy.IsAllowedZoom(0.5) && WebView2QualificationPolicy.IsAllowedZoom(3.0));
+Check(!WebView2QualificationPolicy.IsAllowedZoom(0.499) && !WebView2QualificationPolicy.IsAllowedZoom(3.001));
+Check(!WebView2QualificationPolicy.IsAllowedZoom(double.NaN) && !WebView2QualificationPolicy.IsAllowedZoom(double.PositiveInfinity));
+Check(WebView2QualificationPolicy.IsAllowedFindText(new string('a', 256)));
+Check(!WebView2QualificationPolicy.IsAllowedFindText(new string('a', 257)) && !WebView2QualificationPolicy.IsAllowedFindText("\r"));
 foreach (var feature in new[] { "downloads", "permissions", "popups", "external-protocols" }) Check(!WebView2QualificationPolicy.IsCapabilityAllowed(feature));
 WebView2QualificationPolicy.RejectRuntimeOverrides(["PATH", "TEMP"]); Check(true);
 try { WebView2QualificationPolicy.RejectRuntimeOverrides(["WebView2_User_Data_Folder"]); Check(false); } catch (InvalidOperationException) { Check(true); }

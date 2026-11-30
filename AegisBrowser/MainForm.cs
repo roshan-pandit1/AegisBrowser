@@ -4,7 +4,7 @@ using CefSharp.WinForms;
 
 namespace AegisBrowser;
 
-public sealed class MainForm : Form
+public sealed partial class MainForm : Form
 {
     private readonly TabControl tabs = new() { Dock = DockStyle.Fill, ShowToolTips = true, AccessibleName = "Browser tabs" };
     private readonly TextBox address = new() { Dock = DockStyle.Fill, AccessibleName = "Address" };
@@ -504,7 +504,7 @@ public sealed class MainForm : Form
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData) =>
-        HandleShortcut(keyData) || base.ProcessCmdKey(ref msg, keyData);
+        (experimentalWebView ? HandleExperimentalShortcut(keyData) : HandleShortcut(keyData)) || base.ProcessCmdKey(ref msg, keyData);
 
     private bool HandleShortcut(Keys keys)
     {

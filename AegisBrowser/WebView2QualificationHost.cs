@@ -14,11 +14,16 @@ internal sealed class WebView2QualificationHost
     private readonly WebView2Lifecycle lifecycle = new();
     private readonly WebView2Diagnostics journal;
     private readonly int? hostId;
+    private readonly bool mainShell;
     private readonly WebView2 control = new() { Dock = DockStyle.Fill };
     private CoreWebView2? core;
+    private bool findSupported;
+    private bool findStarted;
+    private bool findStarting;
     private ulong navigationGeneration;
     private ulong? currentNavigationId;
     private string? committedSource;
+    private string displayedAddress = string.Empty;
     private StorageRequest? storageRequest;
     private bool holdNextResource;
     private TaskCompletionSource? heldResource;
@@ -47,9 +52,12 @@ internal sealed class WebView2QualificationHost
         internal bool ScriptReturned;
     }
     internal event Action? Changed;
+    internal event Func<Keys, bool>? AcceleratorRequested;
     internal string Status { get; private set; } = "Initializing";
     internal string Title { get; private set; } = "Qualification";
     internal bool Loading { get; private set; }
+    internal string CommittedAddress { get { AssertOwner(); return displayedAddress; } }
+    internal bool CanNavigate { get { AssertOwner(); return Ready && storageRequest is null && !loopbackPending; } }
     internal string LoopbackSummary
     {
         get
@@ -65,13 +73,26 @@ internal sealed class WebView2QualificationHost
     internal WebView2Diagnostics.Record[] Diagnostics => journal.Snapshot();
     internal bool CanBack { get { AssertOwner(); return Ready && core!.CanGoBack; } }
     internal bool CanForward { get { AssertOwner(); return Ready && core!.CanGoForward; } }
+    internal bool SupportsZoom { get { AssertOwner(); return Ready; } }
+    internal bool SupportsFind { get { AssertOwner(); return Ready && findSupported; } }
+    internal double? ZoomFactor
+    {
+        get
+        {
+            AssertOwner();
+            if (!Ready) return null;
+            try { return control.ZoomFactor; }
+            catch (Exception) { return null; }
+        }
+    }
     private bool Ready => lifecycle.State == WebView2Lifecycle.Phase.Ready && core is not null;
 
-    internal WebView2QualificationHost(string folder, WebView2Diagnostics? sharedJournal = null, int? hostId = null)
+    internal WebView2QualificationHost(string folder, WebView2Diagnostics? sharedJournal = null, int? hostId = null, bool mainShell = false)
     {
         AssertOwner();
         if (hostId is <= 0) throw new ArgumentOutOfRangeException(nameof(hostId));
         this.folder = folder;
+        this.mainShell = mainShell;
         journal = sharedJournal ?? new WebView2Diagnostics();
         this.hostId = hostId;
     }
@@ -104,6 +125,21 @@ internal sealed class WebView2QualificationHost
             core.Settings.AreDefaultScriptDialogsEnabled = false;
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
+            // The installed runtime can be older than the SDK. Missing native
+            // find interfaces make only this optional feature unavailable.
+            try { _ = core.Find; _ = core.Environment.CreateFindOptions(); findSupported = true; }
+            catch (Exception) { findSupported = false; }
+            if (mainShell) core.Settings.AreDefaultContextMenusEnabled = false;
+            if (mainShell)
+            {
+                // WinForms WebView2 forwards accelerator keys through KeyDown.
+                // The consumer only posts work; it does not call back into the
+                // browser synchronously while the input callback is active.
+                control.KeyDown += (_, e) =>
+                {
+                    if (AcceleratorRequested?.Invoke(e.KeyData) == true) { e.Handled = true; e.SuppressKeyPress = true; }
+                };
+            }
             core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
             core.WebResourceRequested += ResourceRequested;
             core.NavigationStarting += (_, e) =>
@@ -123,6 +159,7 @@ internal sealed class WebView2QualificationHost
                     e.Cancel = true;
                     return;
                 }
+                findStarted = false;
                 if (loopbackPending)
                 {
                     if (loopbackNavigationId is ulong existing && existing != e.NavigationId)
@@ -145,6 +182,11 @@ internal sealed class WebView2QualificationHost
                 lifecycle.NavigationObservedCompleted();
                 if (!Ready) return;
                 if (currentNavigationId != e.NavigationId) return;
+                if (e.IsSuccess && (WebView2QualificationPolicy.IsAllowedNavigation(core.Source) ||
+                    (loopback is not null && loopbackPending && loopbackNavigationId == e.NavigationId &&
+                     core.Source == loopbackTarget &&
+                     (core.Source == loopback.HttpUri.AbsoluteUri || core.Source == loopback.HttpsUri.AbsoluteUri))))
+                    displayedAddress = core.Source;
                 if (loopbackPending && loopbackTarget is not null && loopbackNavigationId == e.NavigationId)
                 {
                     if (loopback is not null && loopbackTarget == loopback.HttpUri.AbsoluteUri)
@@ -299,6 +341,69 @@ internal sealed class WebView2QualificationHost
     internal void Forward() => Dispatch(c => { if (c.CanGoForward) c.GoForward(); });
     internal void Reload() => Dispatch(c => c.Reload());
     internal void Stop() => Dispatch(c => c.Stop());
+
+    // Supported WebView2 zoom factors are intentionally bounded by the shell.
+    // This does not affect CEF zoom or its letterboxing calculations.
+    internal bool TrySetZoom(double factor)
+    {
+        AssertOwner();
+        if (!WebView2QualificationPolicy.IsAllowedZoom(factor))
+        { Status = "Zoom must be between 50% and 300%."; Changed?.Invoke(); return false; }
+        using var work = lifecycle.TryBeginWork(WebView2Lifecycle.WorkKind.ApplicationOperation);
+        if (work is null || !Ready)
+        { Status = "Zoom is unavailable."; Changed?.Invoke(); return false; }
+        try { control.ZoomFactor = factor; Changed?.Invoke(); return true; }
+        catch (Exception) { Status = "Zoom is unavailable."; Changed?.Invoke(); return false; }
+    }
+
+    // The native find API is optional at runtime. The work lease remains held
+    // until StartAsync actually finishes; a shutdown timeout does not release it.
+    internal async Task<bool> StartFindAsync(string text)
+    {
+        AssertOwner();
+        if (!WebView2QualificationPolicy.IsAllowedFindText(text))
+        { Status = "Find text is invalid or too long."; Changed?.Invoke(); return false; }
+        if (!SupportsFind || findStarting)
+        { Status = "Find in page is unavailable."; Changed?.Invoke(); return false; }
+        using var work = lifecycle.TryBeginWork(WebView2Lifecycle.WorkKind.ApplicationOperation);
+        if (work is null || core is null)
+        { Status = "Find in page is unavailable."; Changed?.Invoke(); return false; }
+        findStarting = true;
+        var generation = navigationGeneration;
+        try
+        {
+            var options = core.Environment.CreateFindOptions();
+            options.FindTerm = text;
+            // The application owns the find controls; do not open a second bar.
+            options.SuppressDefaultFindDialog = true;
+            await core.Find.StartAsync(options);
+            AssertOwner();
+            if (!Ready || generation != navigationGeneration) return false;
+            findStarted = true;
+            return true;
+        }
+        catch (Exception)
+        {
+            if (lifecycle.State == WebView2Lifecycle.Phase.Ready)
+            { Status = "Find in page is unavailable."; Changed?.Invoke(); }
+            return false;
+        }
+        finally { findStarting = false; }
+    }
+
+    internal bool FindNext() => FindCommand(find => find.FindNext());
+    internal bool FindPrevious() => FindCommand(find => find.FindPrevious());
+    internal bool StopFind() => FindCommand(find => { find.Stop(); findStarted = false; });
+
+    private bool FindCommand(Action<CoreWebView2Find> action)
+    {
+        AssertOwner();
+        using var work = lifecycle.TryBeginWork(WebView2Lifecycle.WorkKind.ApplicationOperation);
+        if (work is null || !Ready || !findSupported || !findStarted || findStarting)
+        { Status = "Find in page is unavailable."; Changed?.Invoke(); return false; }
+        try { action(core!.Find); return true; }
+        catch (Exception) { Status = "Find in page is unavailable."; Changed?.Invoke(); return false; }
+    }
 
     internal void NavigateLoopback(bool tls)
     {

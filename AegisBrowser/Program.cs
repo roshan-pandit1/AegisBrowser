@@ -22,6 +22,13 @@ internal static class Program
                 Application.Run(qualification);
                 return;
             }
+            if (selection.Engine == BrowserEngine.WebView2MainExperimental)
+            {
+                WebView2QualificationPolicy.RejectRuntimeOverrides(Environment.GetEnvironmentVariables().Keys.Cast<string>());
+                using var experimental = new MainForm(selection.QualificationProfile);
+                Application.Run(experimental);
+                return;
+            }
             var root = ProfileCatalog.DefaultRoot;
             // The manager is a regular WinForms window; it never initializes CEF or holds a profile lease.
             if (args.Length == 1 && args[0].Equals("--profiles", StringComparison.OrdinalIgnoreCase))

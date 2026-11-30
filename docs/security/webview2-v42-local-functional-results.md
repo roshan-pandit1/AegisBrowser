@@ -84,7 +84,11 @@ existing browser profiles.
   accepted connections and no HTTP requests. The app exited 0 and its test
   profile lock was available. No trust store or browser certificate-validation
   setting was changed. The user-keyset certificate is disposed; independent
-  proof that no OS key-container residue remains is NOT_RUN.
+  proof that no OS key-container residue remains was not available then. A
+  later V4.3 test on 2026-11-30 at 03:06 UTC queried only the same fixture's
+  generated CNG key identity: it existed while the fixture was live and was
+  absent from that provider after disposal. Other providers or copies were not
+  examined, so this is not proof of universal key-material erasure.
 - PASS: At 09:29:55–09:30:10, a new two-profile run repeated the reciprocal
   controls, closed both processes, and reopened the same test-owned profiles.
   Each profile retained its own script-visible cookie, localStorage, IndexedDB

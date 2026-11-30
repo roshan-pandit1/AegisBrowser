@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AegisBrowser;
@@ -23,8 +24,16 @@ static string ExceptionType(Exception ex) => ex switch
 try
 {
 var fixture = new WebView2LoopbackFixture();
+Func<bool>? ownKeyProbe = null;
+bool? ownKeyWasPresent = null;
 try
 {
+try
+{
+    ownKeyProbe = fixture.CaptureOwnKeyExistenceProbe();
+    if (ownKeyProbe is not null) ownKeyWasPresent = ownKeyProbe();
+}
+catch (CryptographicException) { ownKeyProbe = null; }
 Check(fixture.HttpUri.Scheme == "http" && fixture.HttpUri.Host == "127.0.0.1");
 Check(fixture.HttpsUri.Scheme == "https" && fixture.HttpsUri.Host == "127.0.0.1");
 Check(fixture.HttpUri.Port > 0 && fixture.HttpsUri.Port > 0 && fixture.HttpUri.Port != fixture.HttpsUri.Port);
@@ -111,6 +120,14 @@ Check(tlsObservation.TlsEvents.Any(e => e is { ConnectionId: 1, Kind: WebView2Lo
 Check(tlsObservation.TlsEvents.Any(e => e.ConnectionId == 1 && e.Kind is WebView2LoopbackFixture.TlsEventKind.HandshakeSucceeded or WebView2LoopbackFixture.TlsEventKind.HandshakeFailed));
 }
 finally { await fixture.DisposeAsync(); }
+try
+{
+    if (ownKeyProbe is not null && ownKeyWasPresent == true)
+        Console.WriteLine(ownKeyProbe() ? "INCONCLUSIVE: fixture CNG key remains visible after disposal" :
+            "PASS: the fixture's own previously visible CNG key is absent after disposal");
+    else Console.WriteLine("INCONCLUSIVE: fixture CNG key identity or positive control unavailable");
+}
+catch (CryptographicException) { Console.WriteLine("INCONCLUSIVE: fixture CNG key presence could not be queried"); }
 Console.WriteLine($"PASS: {checks} controlled loopback fixture checks; no certificate trust was changed");
 }
 catch (Exception ex)

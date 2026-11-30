@@ -1,6 +1,6 @@
 namespace AegisBrowser.Core;
 
-public enum BrowserEngine { CefSharp, WebView2Qualification }
+public enum BrowserEngine { CefSharp, WebView2Qualification, WebView2MainExperimental }
 public sealed record BrowserLaunch(BrowserEngine Engine, Guid QualificationProfile, string[] CefArguments);
 
 public static class BrowserEngineSelection
@@ -12,11 +12,15 @@ public static class BrowserEngineSelection
         ArgumentNullException.ThrowIfNull(args);
         if (!args.Any(a => a.StartsWith("--engine=", StringComparison.OrdinalIgnoreCase)))
             return new(BrowserEngine.CefSharp, Guid.Empty, args);
-        if (args.Length != 2 || !args[0].Equals("--engine=webview2", StringComparison.OrdinalIgnoreCase) ||
+        if (args.Length != 2 ||
+            !(args[0].Equals("--engine=webview2", StringComparison.OrdinalIgnoreCase) ||
+              args[0].Equals("--engine=webview2-main", StringComparison.OrdinalIgnoreCase)) ||
             !args[1].StartsWith("--qualification-profile=", StringComparison.OrdinalIgnoreCase) ||
             !Guid.TryParseExact(args[1][24..], "D", out var id) || id == Guid.Empty)
-            throw new ArgumentException("WebView2 requires --engine=webview2 --qualification-profile=<GUID>; existing profiles are not supported.");
-        return new(BrowserEngine.WebView2Qualification, id, []);
+            throw new ArgumentException("WebView2 requires an experimental engine and --qualification-profile=<GUID>; existing profiles are not supported.");
+        var engine = args[0].Equals("--engine=webview2-main", StringComparison.OrdinalIgnoreCase)
+            ? BrowserEngine.WebView2MainExperimental : BrowserEngine.WebView2Qualification;
+        return new(engine, id, []);
     }
 }
 
@@ -25,6 +29,8 @@ public static class WebView2QualificationPolicy
     public const string First = "https://aegis-qualification.invalid/one";
     public const string Second = "https://aegis-qualification.invalid/two";
     public static bool IsAllowedNavigation(string? uri) => uri is First or Second;
+    public static bool IsAllowedZoom(double factor) => double.IsFinite(factor) && factor is >= 0.5 and <= 3.0;
+    public static bool IsAllowedFindText(string? text) => !string.IsNullOrWhiteSpace(text) && text.Length <= 256 && !text.Any(char.IsControl);
     // All capabilities not explicitly implemented by the qualification host are denied.
     public static bool IsCapabilityAllowed(string capability) => false;
     public static void RejectRuntimeOverrides(IEnumerable<string> environmentNames)

@@ -1,0 +1,463 @@
+using AegisBrowser.Core;
+
+namespace AegisBrowser;
+
+public sealed partial class MainForm
+{
+    // The experimental entry point owns only this isolated synthetic profile;
+    // it never opens a normal profile or authorizes protected proxy browsing.
+    private readonly bool experimentalWebView;
+    private ProfileLease? experimentalLease;
+    private string? experimentalFolder;
+    private SemaphoreSlim? experimentalCloseGate;
+    private readonly WebView2Diagnostics experimentalJournal = new(1024);
+    private readonly Dictionary<TabPage, WebView2QualificationHost> experimentalHosts = new();
+    private int experimentalHostId;
+    private bool experimentalFullScreen;
+    private FormWindowState experimentalPreviousWindowState;
+    private FormBorderStyle experimentalPreviousBorderStyle;
+    private Rectangle experimentalPreviousBounds;
+    private ToolStripMenuItem? experimentalFullScreenItem;
+    private ToolStripMenuItem? experimentalFindItem;
+    private ToolStripMenuItem? experimentalZoomInItem;
+    private ToolStripMenuItem? experimentalZoomOutItem;
+    private ToolStripMenuItem? experimentalZoomResetItem;
+    private TableLayoutPanel? experimentalFindBar;
+    private TextBox? experimentalFindText;
+    private IBrowserTab? experimentalFindOwner;
+
+    internal MainForm(Guid syntheticProfile)
+    {
+        experimentalWebView = true;
+        // These fields belong to the existing CEF path. They are deliberately
+        // not used to apply CEF's global privacy settings in this mode.
+        privacy = new PrivacySession();
+        cookiePolicy = default;
+        webRtcPolicy = default;
+        letterboxZoomQuery = _ => Task.FromException<double>(new NotSupportedException());
+        experimentalCloseGate = new SemaphoreSlim(1, 1);
+
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        WebView2ProfilePaths.CheckExistingDirectoryChain(local);
+        var root = Path.Combine(local, "AegisBrowser-WebView2-Experimental");
+        Directory.CreateDirectory(root);
+        WebView2ProfilePaths.CheckExistingDirectoryChain(root);
+        experimentalFolder = WebView2ProfilePaths.FolderFor(root, syntheticProfile);
+        Directory.CreateDirectory(experimentalFolder);
+        WebView2ProfilePaths.CheckExistingDirectoryChain(experimentalFolder);
+        experimentalLease = new ProfileLease(experimentalFolder);
+
+        try
+        {
+            Text = "Aegis Browser — Experimental WebView2 (synthetic pages only)";
+            DesktopStyle.Apply(this);
+            ClientSize = new(1150, 740);
+            MinimumSize = new(570, 340);
+            var shell = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1, RowCount = 3, Margin = Padding.Empty
+            };
+            shell.RowStyles.Add(new(SizeType.AutoSize));
+            shell.RowStyles.Add(new(SizeType.AutoSize));
+            shell.RowStyles.Add(new(SizeType.AutoSize));
+            var tabActions = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new(8, 4, 8, 4),
+                WrapContents = false, AutoSize = true, BackColor = DesktopStyle.Header
+            };
+            var newTab = MakeButton("New tab", "New tab (Ctrl+T)", () => _ = NewExperimentalTabAsync());
+            var closeTab = MakeButton("Close tab", "Close current tab (Ctrl+W)", () => _ = CloseExperimentalTabAsync());
+            DesktopStyle.Button(newTab, primary: true);
+            tabActions.Controls.AddRange([newTab, closeTab]);
+            shell.Controls.Add(tabActions, 0, 0);
+
+            var bar = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 1, Margin = Padding.Empty,
+                AutoSize = true, Padding = new(8, 4, 8, 4), BackColor = DesktopStyle.Surface
+            };
+            for (var i = 0; i < 4; i++) bar.ColumnStyles.Add(new(SizeType.AutoSize));
+            bar.ColumnStyles.Add(new(SizeType.Percent, 100));
+            bar.ColumnStyles.Add(new(SizeType.AutoSize));
+            back = MakeButton("←", "Back (Alt+Left)", () => ExperimentalCurrent?.Back());
+            forward = MakeButton("→", "Forward (Alt+Right)", () => ExperimentalCurrent?.Forward());
+            reload = MakeButton("Reload", "Reload (F5)", () =>
+            {
+                var current = ExperimentalCurrent;
+                if (current?.IsLoading == true) current.Stop(); else current?.Reload();
+            });
+            var home = MakeButton("Home", "Synthetic home page", () => NavigateExperimental(WebView2QualificationPolicy.First));
+            bar.Controls.Add(back, 0, 0); bar.Controls.Add(forward, 1, 0);
+            bar.Controls.Add(reload, 2, 0); bar.Controls.Add(home, 3, 0);
+            address.Name = "BrowserAddress";
+            address.AccessibleName = "Synthetic page address";
+            address.PlaceholderText = "Enter an approved synthetic page address";
+            address.Dock = DockStyle.None;
+            address.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            address.Margin = new(8, 0, 8, 0);
+            address.KeyDown += (_, e) =>
+            {
+                if (e.KeyCode != Keys.Enter) return;
+                e.SuppressKeyPress = true;
+                NavigateExperimental(address.Text);
+            };
+            address.Leave += (_, _) => UpdateExperimentalNavigation();
+            bar.Controls.Add(address, 4, 0);
+            var menu = new ContextMenuStrip();
+            var more = MakeButton("More ▾", "More browser actions", () => menu.Show(bar.GetControlFromPosition(5, 0)!, new Point(0, bar.GetControlFromPosition(5, 0)!.Height)));
+            more.Name = "BrowserMore";
+            more.ContextMenuStrip = menu;
+            menu.Items.Add("Loopback HTTP test", null, (_, _) => ExperimentalHost?.NavigateLoopback(false));
+            menu.Items.Add("Loopback HTTPS certificate test", null, (_, _) => ExperimentalHost?.NavigateLoopback(true));
+            menu.Items.Add("Loopback observations", null, (_, _) =>
+                MessageBox.Show(this, ExperimentalHost?.LoopbackSummary ?? "No loopback observations.", "Synthetic loopback observations"));
+            menu.Items.Add(new ToolStripSeparator());
+            experimentalFullScreenItem = new ToolStripMenuItem("Enter full screen (F11)", null, (_, _) => ToggleExperimentalFullScreen())
+            {
+                Name = "ExperimentalFullScreen",
+                AccessibleName = "Enter full screen (F11)"
+            };
+            menu.Items.Add(experimentalFullScreenItem);
+            experimentalFindItem = new ToolStripMenuItem("Find in page (Ctrl+F)", null, (_, _) => OpenExperimentalFind())
+            { Name = "ExperimentalFind", AccessibleName = "Find in page (Ctrl+F)" };
+            experimentalZoomInItem = new ToolStripMenuItem("Zoom in (Ctrl++)", null, (_, _) => ChangeExperimentalZoom(1.1))
+            { Name = "ExperimentalZoomIn", AccessibleName = "Zoom in" };
+            experimentalZoomOutItem = new ToolStripMenuItem("Zoom out (Ctrl+-)", null, (_, _) => ChangeExperimentalZoom(1 / 1.1))
+            { Name = "ExperimentalZoomOut", AccessibleName = "Zoom out" };
+            experimentalZoomResetItem = new ToolStripMenuItem("Reset zoom (Ctrl+0)", null, (_, _) => ChangeExperimentalZoom(null))
+            { Name = "ExperimentalZoomReset", AccessibleName = "Reset zoom" };
+            menu.Items.AddRange([experimentalFindItem, experimentalZoomInItem, experimentalZoomOutItem, experimentalZoomResetItem]);
+            menu.Opening += (_, _) => UpdateExperimentalCapabilities();
+            menu.Items.Add("Privacy settings unavailable", null, null).Enabled = false;
+            menu.Items.Add("Proxy profiles unavailable", null, null).Enabled = false;
+            menu.Items.Add("Downloads unavailable", null, null).Enabled = false;
+            menu.Items.Add("Developer tools unavailable", null, null).Enabled = false;
+            bar.Controls.Add(more, 5, 0);
+            Disposed += (_, _) => menu.Dispose();
+            shell.Controls.Add(bar, 0, 1);
+            experimentalFindBar = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 1, AutoSize = true,
+                Visible = false, Padding = new(8, 4, 8, 4), BackColor = DesktopStyle.Surface
+            };
+            experimentalFindBar.ColumnStyles.Add(new(SizeType.AutoSize));
+            experimentalFindBar.ColumnStyles.Add(new(SizeType.Percent, 100));
+            for (var i = 0; i < 3; i++) experimentalFindBar.ColumnStyles.Add(new(SizeType.AutoSize));
+            experimentalFindBar.Controls.Add(new Label { Text = "Find", AutoSize = true, Anchor = AnchorStyles.Left, AccessibleName = "Find in page" }, 0, 0);
+            experimentalFindText = new TextBox { Name = "ExperimentalFindText", AccessibleName = "Find text", MaxLength = 256, Dock = DockStyle.Fill };
+            experimentalFindText.KeyDown += (_, e) =>
+            {
+                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; _ = StartExperimentalFindAsync(); }
+                else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; CloseExperimentalFind(); }
+            };
+            experimentalFindBar.Controls.Add(experimentalFindText, 1, 0);
+            experimentalFindBar.Controls.Add(MakeButton("Previous", "Previous find result (Shift+F3)", () => MoveExperimentalFind(false)), 2, 0);
+            experimentalFindBar.Controls.Add(MakeButton("Next", "Next find result (F3)", () => MoveExperimentalFind(true)), 3, 0);
+            experimentalFindBar.Controls.Add(MakeButton("Close", "Close find in page", () => CloseExperimentalFind()), 4, 0);
+            shell.Controls.Add(experimentalFindBar, 0, 2);
+            var bottom = new StatusStrip();
+            bottom.Items.Add(new ToolStripStatusLabel("Experimental WebView2 · synthetic profile"));
+            // A separate native label exposes the changing status text to UI
+            // Automation; the spring ToolStripStatusLabel was absent from the
+            // observed accessibility tree in this experimental window.
+            var statusLine = new Label { Dock = DockStyle.Bottom, Height = 28, AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft, Text = status.Text };
+            status.TextChanged += (_, _) => { if (!statusLine.IsDisposed) statusLine.Text = status.Text; };
+            Controls.Add(tabs); Controls.Add(shell); Controls.Add(bottom); Controls.Add(statusLine);
+            tabs.SelectedIndexChanged += (_, _) =>
+            {
+                if (experimentalFindOwner is not null && experimentalFindOwner != ExperimentalCurrent) CloseExperimentalFind();
+                UpdateExperimentalNavigation();
+            };
+            Shown += (_, _) => _ = NewExperimentalTabAsync();
+            FormClosing += OnExperimentalClosing;
+            UpdateExperimentalNavigation();
+        }
+        catch
+        {
+            experimentalLease.Dispose();
+            experimentalLease = null;
+            throw;
+        }
+    }
+
+    private IBrowserTab? ExperimentalCurrent => tabs.SelectedTab?.Tag as IBrowserTab;
+    private WebView2QualificationHost? ExperimentalHost =>
+        tabs.SelectedTab is { } page && experimentalHosts.TryGetValue(page, out var host) ? host : null;
+
+    private void UpdateExperimentalNavigation()
+    {
+        if (IsDisposed || Disposing) return;
+        var current = ExperimentalCurrent;
+        // Asynchronous browser events must not replace a partially typed URL.
+        if (!address.Focused) address.Text = current?.Address ?? "";
+        back.Enabled = current?.CanGoBack == true;
+        forward.Enabled = current?.CanGoForward == true;
+        reload.Enabled = current is not null;
+        reload.Text = current?.IsLoading == true ? "Stop" : "Reload";
+        reload.AccessibleName = current?.IsLoading == true ? "Stop loading (Esc)" : "Reload (F5)";
+        status.Text = (current?.Status ?? "No tab") +
+            (experimentalFullScreen ? " · Full screen (F11 to exit)" : "") +
+            " · Synthetic pages only; privacy and proxy enforcement are not qualified.";
+    }
+
+    private void UpdateExperimentalCapabilities()
+    {
+        var capabilities = ExperimentalCurrent?.Capabilities ?? BrowserTabCapabilities.None;
+        var canFind = (capabilities & BrowserTabCapabilities.Find) != 0;
+        var canZoom = (capabilities & BrowserTabCapabilities.Zoom) != 0;
+        if (experimentalFindItem is not null) experimentalFindItem.Enabled = canFind;
+        if (experimentalZoomInItem is not null) experimentalZoomInItem.Enabled = canZoom;
+        if (experimentalZoomOutItem is not null) experimentalZoomOutItem.Enabled = canZoom;
+        if (experimentalZoomResetItem is not null) experimentalZoomResetItem.Enabled = canZoom;
+    }
+
+    private void OpenExperimentalFind()
+    {
+        var current = ExperimentalCurrent;
+        if (closing || current is null || (current.Capabilities & BrowserTabCapabilities.Find) == 0 ||
+            experimentalFindBar is null || experimentalFindText is null)
+        {
+            status.Text = "Find in page is not available in this WebView2 runtime.";
+            return;
+        }
+        if (experimentalFindOwner is not null && experimentalFindOwner != current) experimentalFindOwner.StopFind();
+        experimentalFindOwner = current;
+        experimentalFindBar.Visible = true;
+        experimentalFindText.Select();
+        experimentalFindText.SelectAll();
+    }
+
+    private async Task StartExperimentalFindAsync()
+    {
+        var owner = experimentalFindOwner;
+        var text = experimentalFindText?.Text;
+        if (owner is null || owner != ExperimentalCurrent || string.IsNullOrWhiteSpace(text))
+        {
+            status.Text = "Enter text to find on this page.";
+            return;
+        }
+        try
+        {
+            var started = await owner.StartFindAsync(text);
+            if (!IsDisposed && !Disposing && owner == ExperimentalCurrent)
+                status.Text = started ? "Find started." : "Find could not be started.";
+        }
+        catch (Exception) { if (!IsDisposed && !Disposing) status.Text = "Find could not be started."; }
+    }
+
+    private void MoveExperimentalFind(bool forward)
+    {
+        var owner = experimentalFindOwner;
+        if (owner is null || owner != ExperimentalCurrent || !(forward ? owner.FindNext() : owner.FindPrevious()))
+            status.Text = "Start a find search before moving between results.";
+    }
+
+    private void CloseExperimentalFind()
+    {
+        var owner = experimentalFindOwner;
+        experimentalFindOwner = null;
+        if (experimentalFindBar is not null) experimentalFindBar.Visible = false;
+        if (owner is not null) owner.StopFind();
+    }
+
+    private void ChangeExperimentalZoom(double? multiplier)
+    {
+        var current = ExperimentalCurrent;
+        if (closing || current is null || (current.Capabilities & BrowserTabCapabilities.Zoom) == 0 || current.ZoomFactor is not double zoom)
+        {
+            status.Text = "Zoom is not available in this WebView2 runtime.";
+            return;
+        }
+        var target = multiplier is double scale ? Math.Clamp(zoom * scale, 0.5, 3.0) : 1.0;
+        status.Text = current.TrySetZoom(target) ? $"Zoom: {target:P0}" : "Zoom could not be changed.";
+    }
+
+    private void ToggleExperimentalFullScreen()
+    {
+        if (closing || closeComplete || IsDisposed || Disposing) return;
+        if (!experimentalFullScreen)
+        {
+            var screenBounds = Screen.FromControl(this).Bounds;
+            experimentalPreviousWindowState = WindowState;
+            experimentalPreviousBorderStyle = FormBorderStyle;
+            experimentalPreviousBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            WindowState = FormWindowState.Normal;
+            FormBorderStyle = FormBorderStyle.None;
+            Bounds = screenBounds;
+            experimentalFullScreen = true;
+        }
+        else
+        {
+            WindowState = FormWindowState.Normal;
+            FormBorderStyle = experimentalPreviousBorderStyle;
+            Bounds = experimentalPreviousBounds;
+            WindowState = experimentalPreviousWindowState;
+            experimentalFullScreen = false;
+        }
+        if (experimentalFullScreenItem is not null)
+        {
+            experimentalFullScreenItem.Text = experimentalFullScreen ? "Exit full screen (F11)" : "Enter full screen (F11)";
+            experimentalFullScreenItem.AccessibleName = experimentalFullScreenItem.Text;
+        }
+        UpdateExperimentalNavigation();
+    }
+
+    private void NavigateExperimental(string text)
+    {
+        if (closing || ExperimentalCurrent is not { } current) return;
+        if (!current.TryNavigate(text.Trim()))
+            status.Text = "Only the approved synthetic page addresses can be entered.";
+    }
+
+    private async Task NewExperimentalTabAsync()
+    {
+        if (closing || closeComplete || experimentalFolder is null) return;
+        var page = new TabPage("Initializing");
+        var host = new WebView2QualificationHost(experimentalFolder, experimentalJournal, ++experimentalHostId, mainShell: true);
+        host.AcceleratorRequested += HandleExperimentalAccelerator;
+        var tab = new WebView2BrowserTab(host);
+        page.Tag = tab;
+        experimentalHosts.Add(page, host);
+        tab.Changed += () =>
+        {
+            if (IsDisposed || Disposing || page.IsDisposed) return;
+            void Refresh()
+            {
+                if (IsDisposed || Disposing || page.IsDisposed) return;
+                var title = string.IsNullOrWhiteSpace(tab.Title) ? "New tab" : tab.Title;
+                page.Text = title.Length > 28 ? title[..28] + "…" : title;
+                page.ToolTipText = title;
+                if (tabs.SelectedTab == page) UpdateExperimentalNavigation();
+            }
+            if (InvokeRequired) { try { BeginInvoke((Action)Refresh); } catch (InvalidOperationException) { } }
+            else Refresh();
+        };
+        page.Controls.Add(tab.View);
+        tabs.TabPages.Add(page);
+        tabs.SelectedTab = page;
+        try { await tab.InitializeAsync(); }
+        catch (Exception) { if (!IsDisposed && !page.IsDisposed) status.Text = "WebView2 initialization failed."; }
+    }
+
+    private async Task<bool> CloseExperimentalPageAsync(TabPage page)
+    {
+        if (page.Tag is not IBrowserTab tab) return false;
+        if (!await tab.CloseAsync())
+        {
+            if (!IsDisposed) status.Text = tab.Status;
+            return false;
+        }
+        experimentalHosts.Remove(page);
+        tabs.TabPages.Remove(page);
+        page.Dispose();
+        return true;
+    }
+
+    private async Task CloseExperimentalTabAsync()
+    {
+        if (closing || closeComplete || experimentalCloseGate is null) return;
+        await experimentalCloseGate.WaitAsync();
+        try
+        {
+            if (closing || tabs.SelectedTab is not { } page) return;
+            if (await CloseExperimentalPageAsync(page) && !closing && tabs.TabCount == 0)
+                await NewExperimentalTabAsync();
+        }
+        catch (Exception)
+        {
+            if (!IsDisposed) status.Text = "Tab shutdown incomplete; the synthetic profile remains open.";
+        }
+        finally { experimentalCloseGate.Release(); }
+    }
+
+    private async void OnExperimentalClosing(object? sender, FormClosingEventArgs e)
+    {
+        if (closeComplete) return;
+        e.Cancel = true;
+        if (closing || experimentalCloseGate is null) return;
+        closing = true;
+        await experimentalCloseGate.WaitAsync();
+        try
+        {
+            foreach (var page in tabs.TabPages.Cast<TabPage>().ToArray())
+                if (!await CloseExperimentalPageAsync(page)) { closing = false; return; }
+            experimentalLease?.Dispose();
+            experimentalLease = null;
+            // Qualification diagnostics contain only event kinds, timestamps,
+            // thread identifiers and work counts. Collection must never delay
+            // or prevent the completed lease release.
+            try
+            {
+                foreach (var record in experimentalJournal.Snapshot())
+                    Console.WriteLine("QUALIFICATION_EVENT " + System.Text.Json.JsonSerializer.Serialize(record));
+            }
+            catch (Exception) { }
+            closeComplete = true;
+            BeginInvoke((Action)Close);
+        }
+        catch (Exception)
+        {
+            closing = false;
+            if (!IsDisposed) status.Text = "Shutdown incomplete; the synthetic profile remains open.";
+        }
+        finally { experimentalCloseGate.Release(); }
+    }
+
+    private bool HandleExperimentalShortcut(Keys keys)
+    {
+        switch (keys)
+        {
+            case Keys.Control | Keys.L: address.Select(); address.SelectAll(); break;
+            case Keys.Control | Keys.T: _ = NewExperimentalTabAsync(); break;
+            case Keys.Control | Keys.W: _ = CloseExperimentalTabAsync(); break;
+            case Keys.Control | Keys.F: OpenExperimentalFind(); break;
+            case Keys.F3: if (experimentalFindBar?.Visible == true) MoveExperimentalFind(true); else OpenExperimentalFind(); break;
+            case Keys.Shift | Keys.F3: if (experimentalFindBar?.Visible == true) MoveExperimentalFind(false); else OpenExperimentalFind(); break;
+            case Keys.Control | Keys.Oemplus:
+            case Keys.Control | Keys.Shift | Keys.Oemplus:
+            case Keys.Control | Keys.Add: ChangeExperimentalZoom(1.1); break;
+            case Keys.Control | Keys.OemMinus:
+            case Keys.Control | Keys.Subtract: ChangeExperimentalZoom(1 / 1.1); break;
+            case Keys.Control | Keys.D0:
+            case Keys.Control | Keys.NumPad0: ChangeExperimentalZoom(null); break;
+            case Keys.F5: ExperimentalCurrent?.Reload(); break;
+            case Keys.F11: ToggleExperimentalFullScreen(); break;
+            case Keys.Escape: if (experimentalFindBar?.Visible == true) CloseExperimentalFind(); else ExperimentalCurrent?.Stop(); break;
+            case Keys.Alt | Keys.Left: ExperimentalCurrent?.Back(); break;
+            case Keys.Alt | Keys.Right: ExperimentalCurrent?.Forward(); break;
+            case Keys.Control | Keys.Tab:
+                if (tabs.TabCount > 0) tabs.SelectedIndex = (tabs.SelectedIndex + 1) % tabs.TabCount;
+                break;
+            default: return false;
+        }
+        return true;
+    }
+
+    // WebView2 accelerator callbacks must not synchronously re-enter the
+    // browser process. Handle only the same explicit browser commands and post
+    // them to the owning WinForms queue.
+    internal bool HandleExperimentalAccelerator(Keys keys)
+    {
+        if (!experimentalWebView || closing || closeComplete || IsDisposed || Disposing || !IsHandleCreated)
+            return false;
+        if (keys is not (Keys.Control | Keys.L) and not (Keys.Control | Keys.T) and not (Keys.Control | Keys.W)
+            and not (Keys.Control | Keys.Tab) and not (Keys.Control | Keys.F) and not Keys.F3 and not (Keys.Shift | Keys.F3)
+            and not (Keys.Control | Keys.Oemplus) and not (Keys.Control | Keys.Shift | Keys.Oemplus) and not (Keys.Control | Keys.Add)
+            and not (Keys.Control | Keys.OemMinus) and not (Keys.Control | Keys.Subtract)
+            and not (Keys.Control | Keys.D0) and not (Keys.Control | Keys.NumPad0)
+            and not Keys.F5 and not Keys.F11 and not Keys.Escape
+            and not (Keys.Alt | Keys.Left) and not (Keys.Alt | Keys.Right)) return false;
+        try
+        {
+            BeginInvoke((Action)(() =>
+            {
+                if (!closing && !closeComplete && !IsDisposed && !Disposing)
+                    HandleExperimentalShortcut(keys);
+            }));
+            return true;
+        }
+        catch (InvalidOperationException) { return false; }
+    }
+}
