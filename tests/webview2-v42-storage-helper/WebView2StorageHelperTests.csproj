@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../AegisBrowser/WebView2StorageProbe.cs" Link="WebView2StorageProbe.cs" />
+    <Compile Include="../../AegisBrowser.Core/BrowserEngineSelection.cs" Link="BrowserEngineSelection.cs" />
+    <EmbeddedResource Include="../../scripts/webview2-v42/storage-probe.js" LogicalName="AegisBrowser.WebView2StorageProbe.js" />
+  </ItemGroup>
+</Project>

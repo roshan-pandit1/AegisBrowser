@@ -14,6 +14,14 @@ internal static class Program
         ProfileLease? lease = null;
         try
         {
+            var selection = BrowserEngineSelection.Parse(args);
+            if (selection.Engine == BrowserEngine.WebView2Qualification)
+            {
+                WebView2QualificationPolicy.RejectRuntimeOverrides(Environment.GetEnvironmentVariables().Keys.Cast<string>());
+                using var qualification = new WebView2QualificationForm(selection.QualificationProfile);
+                Application.Run(qualification);
+                return;
+            }
             var root = ProfileCatalog.DefaultRoot;
             // The manager is a regular WinForms window; it never initializes CEF or holds a profile lease.
             if (args.Length == 1 && args[0].Equals("--profiles", StringComparison.OrdinalIgnoreCase))
