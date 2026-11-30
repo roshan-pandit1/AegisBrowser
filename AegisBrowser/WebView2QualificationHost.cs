@@ -15,6 +15,12 @@ internal sealed class WebView2QualificationHost
     private readonly WebView2Diagnostics journal;
     private readonly int? hostId;
     private readonly bool mainShell;
+    // Optional loopback-only development probe. Browser arguments and this
+    // application gate are not a network-containment boundary.
+    private readonly string? proxyFixtureArguments;
+    private readonly string? proxyFixtureTarget;
+    private readonly Func<bool>? proxyFixtureActive;
+    private bool proxyFixturePending;
     private readonly WebView2 control = new() { Dock = DockStyle.Fill };
     private CoreWebView2? core;
     private bool findSupported;
@@ -57,7 +63,7 @@ internal sealed class WebView2QualificationHost
     internal string Title { get; private set; } = "Qualification";
     internal bool Loading { get; private set; }
     internal string CommittedAddress { get { AssertOwner(); return displayedAddress; } }
-    internal bool CanNavigate { get { AssertOwner(); return Ready && storageRequest is null && !loopbackPending; } }
+    internal bool CanNavigate { get { AssertOwner(); return Ready && (proxyFixtureActive?.Invoke() ?? true) && storageRequest is null && !loopbackPending; } }
     internal string LoopbackSummary
     {
         get
@@ -87,12 +93,16 @@ internal sealed class WebView2QualificationHost
     }
     private bool Ready => lifecycle.State == WebView2Lifecycle.Phase.Ready && core is not null;
 
-    internal WebView2QualificationHost(string folder, WebView2Diagnostics? sharedJournal = null, int? hostId = null, bool mainShell = false)
+    internal WebView2QualificationHost(string folder, WebView2Diagnostics? sharedJournal = null, int? hostId = null, bool mainShell = false,
+        string? proxyFixtureArguments = null, string? proxyFixtureTarget = null, Func<bool>? proxyFixtureActive = null)
     {
         AssertOwner();
         if (hostId is <= 0) throw new ArgumentOutOfRangeException(nameof(hostId));
         this.folder = folder;
         this.mainShell = mainShell;
+        this.proxyFixtureArguments = proxyFixtureArguments;
+        this.proxyFixtureTarget = proxyFixtureTarget;
+        this.proxyFixtureActive = proxyFixtureActive;
         journal = sharedJournal ?? new WebView2Diagnostics();
         this.hostId = hostId;
     }
@@ -114,7 +124,8 @@ internal sealed class WebView2QualificationHost
         var success = false;
         try
         {
-            var environment = await CoreWebView2Environment.CreateAsync(null, folder);
+            var options = proxyFixtureArguments is null ? null : new CoreWebView2EnvironmentOptions { AdditionalBrowserArguments = proxyFixtureArguments };
+            var environment = await CoreWebView2Environment.CreateAsync(null, folder, options);
             AssertOwner();
             if (lifecycle.State != WebView2Lifecycle.Phase.Initializing) return;
             await control.EnsureCoreWebView2Async(environment);
@@ -144,6 +155,7 @@ internal sealed class WebView2QualificationHost
             core.WebResourceRequested += ResourceRequested;
             core.NavigationStarting += (_, e) =>
             {
+                if (proxyFixtureActive is not null && !proxyFixtureActive()) { e.Cancel = true; return; }
                 // Preserve correlation while a synthetic storage operation is
                 // in flight. A canceled navigation does not itself prove the
                 // operation has finished or permit releasing its work lease.
@@ -173,13 +185,16 @@ internal sealed class WebView2QualificationHost
                 committedSource = null;
                 lifecycle.NavigationObservedStarting();
                 if (lifecycle.State != WebView2Lifecycle.Phase.Ready ||
-                    (!WebView2QualificationPolicy.IsAllowedNavigation(e.Uri) && !(loopbackPending && e.Uri == loopbackTarget)))
+                    (!WebView2QualificationPolicy.IsAllowedNavigation(e.Uri) && !(loopbackPending && e.Uri == loopbackTarget) &&
+                     !(proxyFixturePending && e.Uri == proxyFixtureTarget)))
                     e.Cancel = true;
                 else { Loading = true; Status = "Loading synthetic content"; Changed?.Invoke(); }
             };
             core.NavigationCompleted += (_, e) =>
             {
                 lifecycle.NavigationObservedCompleted();
+                var proxyFixtureCompleted = proxyFixturePending && currentNavigationId == e.NavigationId;
+                if (proxyFixtureCompleted) proxyFixturePending = false;
                 if (!Ready) return;
                 if (currentNavigationId != e.NavigationId) return;
                 if (e.IsSuccess && (WebView2QualificationPolicy.IsAllowedNavigation(core.Source) ||
@@ -205,7 +220,9 @@ internal sealed class WebView2QualificationHost
                 if (currentNavigationId == e.NavigationId && e.IsSuccess && WebView2QualificationPolicy.IsAllowedNavigation(core.Source))
                     committedSource = core.Source;
                 Loading = false;
-                Status = e.IsSuccess ? "Ready" : "Navigation failed: " + e.WebErrorStatus;
+                Status = proxyFixtureCompleted
+                    ? (e.IsSuccess ? $"Proxy fixture HTTP status: {e.HttpStatusCode}" : "Proxy fixture navigation failed: " + e.WebErrorStatus)
+                    : (e.IsSuccess ? "Ready" : "Navigation failed: " + e.WebErrorStatus);
                 Changed?.Invoke();
             };
             core.DocumentTitleChanged += (_, _) =>
@@ -275,9 +292,10 @@ internal sealed class WebView2QualificationHost
             // Only a document GET for the exact fixture-generated loopback URI
             // is allowed to reach the listener. Everything else retains the
             // qualification shell's synthetic/deny response.
-            if (!(lifecycle.State == WebView2Lifecycle.Phase.Ready && loopbackPending &&
+            if (!(lifecycle.State == WebView2Lifecycle.Phase.Ready && (proxyFixtureActive?.Invoke() ?? true) &&
+                  ((proxyFixturePending && e.Request.Uri == proxyFixtureTarget) || (loopbackPending &&
                   loopback is not null && e.Request.Uri == loopbackTarget &&
-                  (loopbackTarget == loopback.HttpUri.AbsoluteUri || loopbackTarget == loopback.HttpsUri.AbsoluteUri) &&
+                  (loopbackTarget == loopback.HttpUri.AbsoluteUri || loopbackTarget == loopback.HttpsUri.AbsoluteUri))) &&
                   e.Request.Method == "GET" && e.ResourceContext == CoreWebView2WebResourceContext.Document))
                 e.Response = MakeResponse(e.Request.Uri, lifecycle.State == WebView2Lifecycle.Phase.Ready);
         }
@@ -332,7 +350,7 @@ internal sealed class WebView2QualificationHost
     {
         AssertOwner();
         using var work = lifecycle.TryBeginWork(WebView2Lifecycle.WorkKind.ApplicationOperation);
-        if (work is null || core is null) return;
+        if (work is null || core is null || !(proxyFixtureActive?.Invoke() ?? true)) return;
         try { action(core); }
         catch (Exception ex) { Status = "Browser operation failed."; Observe(WebView2Diagnostics.Event.InitializationFailed, ex.HResult); Changed?.Invoke(); }
     }
@@ -341,6 +359,15 @@ internal sealed class WebView2QualificationHost
     internal void Forward() => Dispatch(c => { if (c.CanGoForward) c.GoForward(); });
     internal void Reload() => Dispatch(c => c.Reload());
     internal void Stop() => Dispatch(c => c.Stop());
+
+    internal void NavigateProxyFixture()
+    {
+        AssertOwner();
+        if (!Ready || Loading || proxyFixtureTarget is null || !(proxyFixtureActive?.Invoke() ?? false))
+        { Status = "Experimental loopback proxy unavailable."; Changed?.Invoke(); return; }
+        proxyFixturePending = true;
+        Dispatch(c => c.Navigate(proxyFixtureTarget));
+    }
 
     // Supported WebView2 zoom factors are intentionally bounded by the shell.
     // This does not affect CEF zoom or its letterboxing calculations.
@@ -408,7 +435,7 @@ internal sealed class WebView2QualificationHost
     internal void NavigateLoopback(bool tls)
     {
         AssertOwner();
-        if (!Ready || Loading || storageRequest is not null || holdNextResource || heldResource is not null || loopbackPending)
+        if (!Ready || !(proxyFixtureActive?.Invoke() ?? true) || Loading || storageRequest is not null || holdNextResource || heldResource is not null || loopbackPending)
         { Status = "Loopback fixture unavailable."; Changed?.Invoke(); return; }
         try
         {

@@ -1,4 +1,6 @@
 using AegisBrowser.Core;
+using System.Net;
+using System.Globalization;
 
 namespace AegisBrowser;
 
@@ -25,6 +27,11 @@ public sealed partial class MainForm
     private TableLayoutPanel? experimentalFindBar;
     private TextBox? experimentalFindText;
     private IBrowserTab? experimentalFindOwner;
+    private readonly int? experimentalProxyUpstreamPort;
+    private readonly int? experimentalProxyDestinationPort;
+    private LoopbackProxyGateway? experimentalProxyGateway;
+    private ExperimentalProxyStateTracker? experimentalProxyState;
+    private Guid experimentalProxyGeneration;
 
     internal MainForm(Guid syntheticProfile)
     {
@@ -36,6 +43,17 @@ public sealed partial class MainForm
         webRtcPolicy = default;
         letterboxZoomQuery = _ => Task.FromException<double>(new NotSupportedException());
         experimentalCloseGate = new SemaphoreSlim(1, 1);
+        var upstreamPortText = Environment.GetEnvironmentVariable("AEGIS_EXPERIMENTAL_PROXY_UPSTREAM_PORT");
+        var destinationPortText = Environment.GetEnvironmentVariable("AEGIS_EXPERIMENTAL_PROXY_DESTINATION_PORT");
+        if (upstreamPortText is not null || destinationPortText is not null)
+        {
+            if (!int.TryParse(upstreamPortText, NumberStyles.None, CultureInfo.InvariantCulture, out var upstreamPort) || upstreamPort is < 1 or > 65535 ||
+                !int.TryParse(destinationPortText, NumberStyles.None, CultureInfo.InvariantCulture, out var destinationPort) || destinationPort is < 1 or > 65535 || upstreamPort == destinationPort)
+                throw new ArgumentException("Both experimental loopback proxy fixture ports must be valid and distinct.");
+            experimentalProxyUpstreamPort = upstreamPort;
+            experimentalProxyDestinationPort = destinationPort;
+            experimentalProxyState = new ExperimentalProxyStateTracker(syntheticProfile);
+        }
 
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         WebView2ProfilePaths.CheckExistingDirectoryChain(local);
@@ -110,6 +128,8 @@ public sealed partial class MainForm
             more.ContextMenuStrip = menu;
             menu.Items.Add("Loopback HTTP test", null, (_, _) => ExperimentalHost?.NavigateLoopback(false));
             menu.Items.Add("Loopback HTTPS certificate test", null, (_, _) => ExperimentalHost?.NavigateLoopback(true));
+            if (experimentalProxyUpstreamPort is not null)
+                menu.Items.Add("Experimental loopback proxy test", null, (_, _) => ExperimentalHost?.NavigateProxyFixture());
             menu.Items.Add("Loopback observations", null, (_, _) =>
                 MessageBox.Show(this, ExperimentalHost?.LoopbackSummary ?? "No loopback observations.", "Synthetic loopback observations"));
             menu.Items.Add(new ToolStripSeparator());
@@ -170,7 +190,26 @@ public sealed partial class MainForm
                 if (experimentalFindOwner is not null && experimentalFindOwner != ExperimentalCurrent) CloseExperimentalFind();
                 UpdateExperimentalNavigation();
             };
-            Shown += (_, _) => _ = NewExperimentalTabAsync();
+            Shown += async (_, _) =>
+            {
+                if (experimentalProxyUpstreamPort is int upstream && experimentalProxyDestinationPort is int destination)
+                {
+                    try
+                    {
+                        var draft = new ProxyDraft(ProxyProtocol.Http, "127.0.0.1", upstream, false, null, "Local fixture", true);
+                        experimentalProxyGeneration = experimentalProxyState!.Begin(draft, false).Generation;
+                        experimentalProxyGateway = LoopbackProxyGateway.Start(draft, [new IPEndPoint(IPAddress.Loopback, destination)]);
+                        experimentalProxyState.GatewayReady(experimentalProxyGeneration);
+                    }
+                    catch (Exception)
+                    {
+                        experimentalProxyState?.GatewayFailed(experimentalProxyGeneration, ExperimentalProxyReason.GatewayUnavailable);
+                        status.Text = "Experimental proxy gateway failed; navigation remains unavailable.";
+                        return;
+                    }
+                }
+                await NewExperimentalTabAsync();
+            };
             FormClosing += OnExperimentalClosing;
             UpdateExperimentalNavigation();
         }
@@ -313,9 +352,14 @@ public sealed partial class MainForm
 
     private async Task NewExperimentalTabAsync()
     {
-        if (closing || closeComplete || experimentalFolder is null) return;
+        if (closing || closeComplete || experimentalFolder is null ||
+            (experimentalProxyUpstreamPort is not null && !ExperimentalProxyIsActive())) return;
         var page = new TabPage("Initializing");
-        var host = new WebView2QualificationHost(experimentalFolder, experimentalJournal, ++experimentalHostId, mainShell: true);
+        var proxyPort = experimentalProxyGateway?.Endpoint.Port;
+        var proxyArguments = proxyPort is int port ? $"--proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback>" : null;
+        var proxyTarget = experimentalProxyDestinationPort is int destination ? $"http://127.0.0.1:{destination}/" : null;
+        var host = new WebView2QualificationHost(experimentalFolder, experimentalJournal, ++experimentalHostId, mainShell: true,
+            proxyArguments, proxyTarget, proxyPort is null ? null : ExperimentalProxyIsActive);
         host.AcceleratorRequested += HandleExperimentalAccelerator;
         var tab = new WebView2BrowserTab(host);
         page.Tag = tab;
@@ -383,6 +427,13 @@ public sealed partial class MainForm
         {
             foreach (var page in tabs.TabPages.Cast<TabPage>().ToArray())
                 if (!await CloseExperimentalPageAsync(page)) { closing = false; return; }
+            if (experimentalProxyGateway is not null)
+            {
+                var closingProxy = experimentalProxyState!.Disconnect();
+                await experimentalProxyGateway.DisposeAsync();
+                experimentalProxyGateway = null;
+                experimentalProxyState.Disconnected(closingProxy.Generation);
+            }
             experimentalLease?.Dispose();
             experimentalLease = null;
             // Qualification diagnostics contain only event kinds, timestamps,
@@ -403,6 +454,14 @@ public sealed partial class MainForm
             if (!IsDisposed) status.Text = "Shutdown incomplete; the synthetic profile remains open.";
         }
         finally { experimentalCloseGate.Release(); }
+    }
+
+    private bool ExperimentalProxyIsActive()
+    {
+        if (experimentalProxyGateway?.IsRunning == true)
+            return experimentalProxyState?.Snapshot().HasObservedGateway == true;
+        experimentalProxyState?.GatewayFailed(experimentalProxyGeneration, ExperimentalProxyReason.GatewayStopped);
+        return false;
     }
 
     private bool HandleExperimentalShortcut(Keys keys)

@@ -1,0 +1,444 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace AegisBrowser.Core;
+
+/// <summary>Disposable synthetic SOCKS fixture credentials; never persisted or logged.</summary>
+public sealed class Socks5FixtureCredentials : IDisposable
+{
+    private readonly object gate = new();
+    private byte[]? username;
+    private byte[]? password;
+
+    public Socks5FixtureCredentials(byte[] username, byte[] password)
+    {
+        ArgumentNullException.ThrowIfNull(username);
+        ArgumentNullException.ThrowIfNull(password);
+        if (username.Length is < 1 or > 255 || password.Length is < 1 or > 255)
+            throw new ArgumentException("SOCKS credentials must each contain 1 to 255 bytes.");
+        this.username = username.ToArray();
+        this.password = password.ToArray();
+    }
+
+    internal (byte[] Username, byte[] Password) Copy()
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(username is null || password is null, this);
+            return (username.ToArray(), password.ToArray());
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            if (username is not null) CryptographicOperations.ZeroMemory(username);
+            if (password is not null) CryptographicOperations.ZeroMemory(password);
+            username = null;
+            password = null;
+        }
+    }
+}
+
+/// <summary>
+/// Experimental loopback-only upstream gateway for controlled fixtures.
+/// It is not an authorization or operating-system network boundary. Any local
+/// process able to connect may use it for the explicitly approved endpoints.
+/// </summary>
+public sealed class LoopbackProxyGateway : IAsyncDisposable
+{
+    private const int MaxHeaderBytes = 16 * 1024;
+    private const int MaxHeaderCount = 64;
+    private readonly TcpListener listener;
+    private readonly IPEndPoint upstream;
+    private readonly ProxyProtocol protocol;
+    private readonly byte[]? username;
+    private readonly byte[]? password;
+    private readonly HashSet<IPEndPoint> destinations;
+    private readonly TimeSpan handshakeTimeout;
+    private readonly CancellationTokenSource stopping = new();
+    private readonly SemaphoreSlim slots;
+    private readonly ConcurrentDictionary<long, Task> connections = new();
+    private readonly Task acceptLoop;
+    private readonly object disposeLock = new();
+    private Task? disposeTask;
+    private long nextConnection;
+    private int disposed;
+    private int available = 1;
+    private int listenerFault;
+
+    private LoopbackProxyGateway(IPEndPoint upstream, ProxyProtocol protocol, HashSet<IPEndPoint> destinations, int connectionLimit,
+        TimeSpan handshakeTimeout, (byte[] Username, byte[] Password)? credentials)
+    {
+        this.upstream = upstream;
+        this.protocol = protocol;
+        username = credentials?.Username;
+        password = credentials?.Password;
+        this.destinations = destinations;
+        this.handshakeTimeout = handshakeTimeout;
+        slots = new SemaphoreSlim(connectionLimit, connectionLimit);
+        listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start(connectionLimit);
+        Endpoint = (IPEndPoint)listener.LocalEndpoint;
+        if (upstream.Equals(Endpoint) || destinations.Contains(Endpoint) || destinations.Contains(upstream))
+        {
+            listener.Stop();
+            slots.Dispose();
+            stopping.Dispose();
+            if (username is not null) CryptographicOperations.ZeroMemory(username);
+            if (password is not null) CryptographicOperations.ZeroMemory(password);
+            throw new ArgumentException("A proxy route cannot point to the gateway or its upstream.");
+        }
+        acceptLoop = AcceptAsync();
+    }
+
+    public IPEndPoint Endpoint { get; }
+    public bool IsRunning => Volatile.Read(ref disposed) == 0 && Volatile.Read(ref available) == 1;
+    public bool HasListenerFault => Volatile.Read(ref listenerFault) != 0;
+
+    public static LoopbackProxyGateway Start(ProxyDraft upstream, IEnumerable<IPEndPoint> approvedDestinations,
+        int connectionLimit = 16, TimeSpan? connectTimeout = null, Socks5FixtureCredentials? credentials = null)
+    {
+        ProxyValidation.Validate(upstream);
+        if (upstream.Protocol is not (ProxyProtocol.Http or ProxyProtocol.Https or ProxyProtocol.Socks5) ||
+            !IPAddress.TryParse(upstream.Host, out var upstreamAddress) || !IPAddress.IsLoopback(upstreamAddress))
+            throw new NotSupportedException("This experimental gateway only supports HTTP, HTTPS and SOCKS5 upstreams at literal loopback addresses.");
+        if ((upstream.Protocol is ProxyProtocol.Http or ProxyProtocol.Https && upstream.AuthenticationRequired) ||
+            upstream.AuthenticationRequired != (credentials is not null))
+            throw new NotSupportedException("Only SOCKS5 fixture authentication is supported, and credentials must match the configuration.");
+        if (connectionLimit is < 1 or > 128) throw new ArgumentOutOfRangeException(nameof(connectionLimit));
+        var timeout = connectTimeout ?? TimeSpan.FromSeconds(10);
+        if (timeout < TimeSpan.FromMilliseconds(100) || timeout > TimeSpan.FromMinutes(1))
+            throw new ArgumentOutOfRangeException(nameof(connectTimeout));
+        ArgumentNullException.ThrowIfNull(approvedDestinations);
+        var approved = new HashSet<IPEndPoint>();
+        foreach (var item in approvedDestinations)
+        {
+            if (item is null || !IPAddress.IsLoopback(item.Address) || item.Port is < 1 or > 65535)
+                throw new ArgumentException("Only explicit loopback destinations are permitted.", nameof(approvedDestinations));
+            approved.Add(new IPEndPoint(item.Address, item.Port));
+            if (approved.Count > 128) throw new ArgumentException("Too many approved destinations.", nameof(approvedDestinations));
+        }
+        if (approved.Count == 0) throw new ArgumentException("An approved destination is required.", nameof(approvedDestinations));
+        var copied = credentials?.Copy();
+        try { return new LoopbackProxyGateway(new IPEndPoint(upstreamAddress, upstream.Port), upstream.Protocol, approved, connectionLimit, timeout, copied); }
+        catch
+        {
+            if (copied is { } c) { CryptographicOperations.ZeroMemory(c.Username); CryptographicOperations.ZeroMemory(c.Password); }
+            throw;
+        }
+    }
+
+    private async Task AcceptAsync()
+    {
+        try
+        {
+            while (!stopping.IsCancellationRequested)
+            {
+                var client = await listener.AcceptTcpClientAsync(stopping.Token).ConfigureAwait(false);
+                if (!slots.Wait(0)) { client.Dispose(); continue; }
+                var id = Interlocked.Increment(ref nextConnection);
+                var task = HandleAsync(client);
+                connections[id] = task;
+                _ = task.ContinueWith(_ => { connections.TryRemove(id, out var ignored); slots.Release(); },
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is SocketException or IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            if (!stopping.IsCancellationRequested) Volatile.Write(ref listenerFault, 1);
+        }
+        finally
+        {
+            Volatile.Write(ref available, 0);
+            // A failed listener revokes its routing lifetime and stops existing work.
+            stopping.Cancel();
+        }
+    }
+
+    private async Task HandleAsync(TcpClient client)
+    {
+        using (client)
+        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token))
+        {
+            var stream = client.GetStream();
+            var responseStarted = false;
+            try
+            {
+                deadline.CancelAfter(handshakeTimeout);
+                var header = await ReadHeaderAsync(stream, deadline.Token).ConfigureAwait(false);
+                var request = ParseRequest(header);
+                if (!destinations.Contains(request.Destination)) throw new InvalidDataException("Destination not approved.");
+                using var remote = new TcpClient(upstream.AddressFamily);
+                await remote.ConnectAsync(upstream.Address, upstream.Port, deadline.Token).ConfigureAwait(false);
+                using var tls = protocol == ProxyProtocol.Https ? new SslStream(remote.GetStream(), leaveInnerStreamOpen: false) : null;
+                Stream upstreamStream = tls is null ? remote.GetStream() : tls;
+                if (tls is not null)
+                {
+                    // The upstream's literal address is its TLS identity. System
+                    // certificate and hostname validation remain fully enabled.
+                    await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                    {
+                        TargetHost = upstream.Address.ToString()
+                    }, deadline.Token).ConfigureAwait(false);
+                }
+                if (protocol == ProxyProtocol.Socks5)
+                    await ConnectSocksAsync(upstreamStream, request.Destination, deadline.Token).ConfigureAwait(false);
+                if (protocol is ProxyProtocol.Http or ProxyProtocol.Https || !request.IsConnect)
+                    await upstreamStream.WriteAsync(Encoding.ASCII.GetBytes(protocol is ProxyProtocol.Http or ProxyProtocol.Https ? request.UpstreamRequest : request.OriginRequest), deadline.Token).ConfigureAwait(false);
+                if (request.IsConnect)
+                {
+                    if (protocol is ProxyProtocol.Http or ProxyProtocol.Https)
+                    {
+                        var upstreamHeader = await ReadHeaderAsync(upstreamStream, deadline.Token).ConfigureAwait(false);
+                        var status = ParseConnectStatus(upstreamHeader);
+                        if (!status) throw new IOException("Upstream rejected the tunnel.");
+                    }
+                    responseStarted = true;
+                    await stream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), deadline.Token).ConfigureAwait(false);
+                    deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                    using var tunnel = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+                    var outbound = stream.CopyToAsync(upstreamStream, tunnel.Token);
+                    var inbound = upstreamStream.CopyToAsync(stream, tunnel.Token);
+                    await Task.WhenAny(outbound, inbound).ConfigureAwait(false);
+                    tunnel.Cancel();
+                    try { await Task.WhenAll(outbound, inbound).ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (tunnel.IsCancellationRequested) { }
+                }
+                else
+                {
+                    // Bound the wait for the first response and reject ambiguous framing.
+                    var upstreamHeader = await ReadHeaderAsync(upstreamStream, deadline.Token).ConfigureAwait(false);
+                    ValidateForwardResponse(upstreamHeader);
+                    responseStarted = true;
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(upstreamHeader), deadline.Token).ConfigureAwait(false);
+                    deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                    await upstreamStream.CopyToAsync(stream, stopping.Token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or OperationCanceledException or ObjectDisposedException or AuthenticationException)
+            {
+                if (!responseStarted && !stopping.IsCancellationRequested)
+                {
+                    try { await stream.WriteAsync("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), stopping.Token).ConfigureAwait(false); }
+                    catch (Exception writeError) when (writeError is IOException or SocketException or OperationCanceledException or ObjectDisposedException) { }
+                }
+            }
+        }
+    }
+
+    private static async Task<string> ReadHeaderAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        var buffer = new byte[MaxHeaderBytes];
+        var single = new byte[1];
+        for (var count = 0; count < buffer.Length; count++)
+        {
+            if (await stream.ReadAsync(single, cancellationToken).ConfigureAwait(false) != 1) throw new EndOfStreamException();
+            var value = single[0];
+            if (value > 126 || (value < 32 && value is not (9 or 10 or 13))) throw new InvalidDataException("Invalid HTTP header byte.");
+            if ((count > 0 && buffer[count - 1] == 13 && value != 10) || (value == 10 && (count == 0 || buffer[count - 1] != 13)))
+                throw new InvalidDataException("Invalid HTTP line ending.");
+            buffer[count] = value;
+            if (count >= 3 && buffer[count - 3] == 13 && buffer[count - 2] == 10 && buffer[count - 1] == 13 && value == 10)
+                return Encoding.ASCII.GetString(buffer, 0, count + 1);
+        }
+        throw new InvalidDataException("HTTP header too large.");
+    }
+
+    private sealed record Request(IPEndPoint Destination, bool IsConnect, string UpstreamRequest, string OriginRequest);
+
+    private static Request ParseRequest(string header)
+    {
+        var lines = header.Split("\r\n", StringSplitOptions.None);
+        if (lines.Length < 4 || lines.Length > MaxHeaderCount + 3 || lines[^1] != "" || lines[^2] != "") throw new InvalidDataException("Invalid request header.");
+        var first = lines[0].Split(' ');
+        if (first.Length != 3 || first[2] != "HTTP/1.1" || first[0] is not ("GET" or "HEAD" or "CONNECT")) throw new InvalidDataException("Unsupported request.");
+        if (first[1].Length == 0 || first[1].Any(c => c is <= ' ' or > '~' || c == '\\')) throw new InvalidDataException("Invalid request target.");
+        var connect = first[0] == "CONNECT";
+        string authority;
+        string originTarget = "";
+        if (connect) authority = first[1];
+        else
+        {
+            if (!Uri.TryCreate(first[1], UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttp ||
+                uri.UserInfo.Length != 0 || uri.Fragment.Length != 0 || !first[1].StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Invalid target.");
+            authority = uri.Authority;
+            if (!string.Equals(first[1], uri.AbsoluteUri, StringComparison.Ordinal)) throw new InvalidDataException("Target must use canonical URL syntax.");
+            originTarget = uri.PathAndQuery;
+        }
+        if (!Uri.TryCreate("http://" + authority, UriKind.Absolute, out var endpointUri) ||
+            endpointUri.UserInfo.Length != 0 || endpointUri.AbsolutePath != "/" || endpointUri.Query.Length != 0 ||
+            endpointUri.Fragment.Length != 0 || !IPAddress.TryParse(endpointUri.Host.Trim('[', ']'), out var ip) ||
+            !IPAddress.IsLoopback(ip) || endpointUri.Port is < 1 or > 65535 || (connect && !HasExplicitPort(authority)))
+            throw new InvalidDataException("Invalid endpoint.");
+        if (connect)
+        {
+            var address = ip.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{ip}]" : ip.ToString();
+            if (!string.Equals(authority, $"{address}:{endpointUri.Port}", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("CONNECT authority must use a canonical literal IP and port.");
+        }
+        var hostCount = 0;
+        foreach (var line in lines.Skip(1).Take(lines.Length - 3))
+        {
+            var colon = line.IndexOf(':');
+            if (colon <= 0 || line[0] is ' ' or '\t' || line[..colon].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-')) throw new InvalidDataException("Invalid header field.");
+            var name = line[..colon];
+            if (name.Equals("Host", StringComparison.OrdinalIgnoreCase))
+            {
+                hostCount++;
+                if (!string.Equals(line[(colon + 1)..].Trim(), authority, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Host mismatch.");
+            }
+            if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) || name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase) || name.Equals("Upgrade", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Unsupported request header.");
+        }
+        if (hostCount != 1) throw new InvalidDataException("Host header required exactly once.");
+        // Deliberately strip client headers, including credentials; this is a fixture gateway,
+        // not a general-purpose HTTP implementation.
+        var request = $"{first[0]} {first[1]} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nProxy-Connection: close\r\n\r\n";
+        var origin = $"{first[0]} {originTarget} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n";
+        return new Request(new IPEndPoint(ip, endpointUri.Port), connect, request, origin);
+    }
+
+    private static bool HasExplicitPort(string authority)
+    {
+        var delimiter = authority.LastIndexOf(':');
+        return delimiter > authority.LastIndexOf(']') && delimiter > 0 &&
+            int.TryParse(authority.AsSpan(delimiter + 1), out var port) && port is >= 1 and <= 65535;
+    }
+
+    private static bool ParseConnectStatus(string header)
+    {
+        var lines = header.Split("\r\n", StringSplitOptions.None);
+        if (lines.Length < 3 || lines.Length > MaxHeaderCount + 3 || lines[^1] != "" || lines[^2] != "")
+            throw new InvalidDataException("Invalid upstream response.");
+        var parts = lines[0].Split(' ', 3, StringSplitOptions.None);
+        if (parts.Length < 2 || parts[0] is not ("HTTP/1.0" or "HTTP/1.1") || parts[1].Length != 3 ||
+            parts[1].Any(c => !char.IsAsciiDigit(c)) || !int.TryParse(parts[1], out var code) || code is < 100 or > 599)
+            throw new InvalidDataException("Invalid upstream status.");
+        var lengths = 0;
+        foreach (var line in lines.Skip(1).Take(lines.Length - 3))
+        {
+            var colon = line.IndexOf(':');
+            if (colon <= 0 || line[0] is ' ' or '\t' || line[..colon].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-'))
+                throw new InvalidDataException("Invalid upstream header.");
+            var name = line[..colon];
+            if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Ambiguous CONNECT framing.");
+            if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) &&
+                (++lengths > 1 || line[(colon + 1)..].Trim() != "0"))
+                throw new InvalidDataException("Ambiguous CONNECT length.");
+        }
+        return code is >= 200 and < 300;
+    }
+
+    private async Task ConnectSocksAsync(Stream stream, IPEndPoint target, CancellationToken token)
+    {
+        var requiredMethod = username is null ? (byte)0 : (byte)2;
+        await stream.WriteAsync(new byte[] { 5, 1, requiredMethod }, token).ConfigureAwait(false);
+        var methodResponse = new byte[2];
+        await stream.ReadExactlyAsync(methodResponse, token).ConfigureAwait(false);
+        if (methodResponse[0] != 5 || methodResponse[1] != requiredMethod)
+            throw new IOException("SOCKS5 authentication method rejected.");
+        if (username is not null && password is not null)
+        {
+            var authentication = new byte[3 + username.Length + password.Length];
+            try
+            {
+                authentication[0] = 1;
+                authentication[1] = (byte)username.Length;
+                username.CopyTo(authentication, 2);
+                authentication[2 + username.Length] = (byte)password.Length;
+                password.CopyTo(authentication, 3 + username.Length);
+                await stream.WriteAsync(authentication, token).ConfigureAwait(false);
+                var response = new byte[2];
+                await stream.ReadExactlyAsync(response, token).ConfigureAwait(false);
+                if (response[0] != 1 || response[1] != 0) throw new IOException("SOCKS5 authentication failed.");
+            }
+            finally { CryptographicOperations.ZeroMemory(authentication); }
+        }
+        var address = target.Address.GetAddressBytes();
+        var request = new byte[6 + address.Length];
+        request[0] = 5;
+        request[1] = 1;
+        request[3] = target.AddressFamily == AddressFamily.InterNetwork ? (byte)1 : (byte)4;
+        address.CopyTo(request, 4);
+        request[^2] = (byte)(target.Port >> 8);
+        request[^1] = (byte)target.Port;
+        await stream.WriteAsync(request, token).ConfigureAwait(false);
+        var reply = new byte[4];
+        await stream.ReadExactlyAsync(reply, token).ConfigureAwait(false);
+        if (reply[0] != 5 || reply[1] != 0 || reply[2] != 0) throw new IOException("SOCKS5 connection rejected.");
+        var length = reply[3] switch
+        {
+            1 => 4,
+            4 => 16,
+            3 => await ReadSocksDomainLengthAsync(stream, token).ConfigureAwait(false),
+            _ => throw new InvalidDataException("Invalid SOCKS5 address type.")
+        };
+        var remainder = new byte[length + 2];
+        await stream.ReadExactlyAsync(remainder, token).ConfigureAwait(false);
+    }
+
+    private static async Task<int> ReadSocksDomainLengthAsync(Stream stream, CancellationToken token)
+    {
+        var length = new byte[1];
+        await stream.ReadExactlyAsync(length, token).ConfigureAwait(false);
+        return length[0] != 0 ? length[0] : throw new InvalidDataException("Invalid SOCKS5 address length.");
+    }
+
+    private static void ValidateForwardResponse(string header)
+    {
+        var lines = header.Split("\r\n", StringSplitOptions.None);
+        if (lines.Length < 3 || lines.Length > MaxHeaderCount + 3) throw new InvalidDataException("Invalid upstream response.");
+        var parts = lines[0].Split(' ', 3, StringSplitOptions.None);
+        if (parts.Length < 2 || parts[0] is not ("HTTP/1.0" or "HTTP/1.1") || parts[1].Length != 3 ||
+            !int.TryParse(parts[1], out var status) || status is < 200 or > 599)
+            throw new InvalidDataException("Invalid upstream status.");
+        var contentLengths = 0;
+        var transferEncodings = 0;
+        foreach (var line in lines.Skip(1).Take(lines.Length - 3))
+        {
+            var colon = line.IndexOf(':');
+            if (colon <= 0 || line[0] is ' ' or '\t' || line[..colon].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-'))
+                throw new InvalidDataException("Invalid upstream header.");
+            var name = line[..colon];
+            if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+            {
+                contentLengths++;
+                var value = line[(colon + 1)..].Trim();
+                if (value.Length == 0 || value.Any(c => !char.IsAsciiDigit(c)) || !ulong.TryParse(value, out _))
+                    throw new InvalidDataException("Invalid response length.");
+            }
+            if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) transferEncodings++;
+        }
+        if (contentLengths > 1 || transferEncodings > 1 || (contentLengths != 0 && transferEncodings != 0))
+            throw new InvalidDataException("Ambiguous response framing.");
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        lock (disposeLock) return new ValueTask(disposeTask ??= DisposeCoreAsync());
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        Volatile.Write(ref disposed, 1);
+        stopping.Cancel();
+        listener.Stop();
+        await acceptLoop.ConfigureAwait(false);
+        await Task.WhenAll(connections.Values).ConfigureAwait(false);
+        // Continuations release slots; avoid disposing the semaphore while one can still run.
+        if (username is not null) CryptographicOperations.ZeroMemory(username);
+        if (password is not null) CryptographicOperations.ZeroMemory(password);
+        stopping.Dispose();
+    }
+}
