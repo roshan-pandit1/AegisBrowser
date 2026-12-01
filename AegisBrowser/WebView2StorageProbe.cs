@@ -15,7 +15,7 @@ internal static class WebView2StorageProbe
 
     internal const string ResourceName = "AegisBrowser.WebView2StorageProbe.js";
     private const int MaxMessageLength = 4096;
-    private static readonly string[] Mechanisms = ["cookie", "localStorage", "sessionStorage", "indexedDB", "cacheStorage"];
+    private static readonly string[] Mechanisms = ["cookie", "httpOnlyCookie", "localStorage", "sessionStorage", "indexedDB", "cacheStorage", "serviceWorker"];
 
     // Only a nonempty GUID marker, nonempty request ID and an enum select behavior;
     // no caller-supplied source code, URL, or arbitrary data is interpolated.
@@ -69,7 +69,7 @@ internal static class WebView2StorageProbe
                 if (!result.TryGetProperty(mechanism, out var item) || !OnlyFields(item, "status", "exists", "matches") ||
                     !item.TryGetProperty("status", out var itemStatus) || itemStatus.ValueKind != JsonValueKind.String) return false;
                 var value = itemStatus.GetString();
-                if (value == "ERROR")
+                if (value == "ERROR" || (mechanism == "serviceWorker" && value == "UNSUPPORTED"))
                 {
                     if (item.EnumerateObject().Count() != 1) return false;
                     observations.Add(new(mechanism, value, null, null));

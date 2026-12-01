@@ -125,7 +125,8 @@ internal static class Program
                 var item = doc.RootElement;
                 int? OptionalInt(string name) => item.GetProperty(name).ValueKind == JsonValueKind.Null ? null : item.GetProperty(name).GetInt32();
                 var kind = item.GetProperty("Kind").GetInt32();
-                if (kind is < 0 or > 28) throw new InvalidDataException("Unknown event kind.");
+                if (!Enum.IsDefined(typeof(AegisBrowser.Core.WebView2Diagnostics.Event), kind))
+                    throw new InvalidDataException("Unknown event kind.");
                 records.Add(new(item.GetProperty("Sequence").GetInt64(), kind, OptionalInt("ErrorCode"),
                     item.GetProperty("TimestampUtc").GetDateTimeOffset(), item.GetProperty("MonotonicTicks").GetInt64(),
                     item.GetProperty("ManagedThreadId").GetInt32(), OptionalInt("OwnerThreadId"), OptionalInt("Operations"),
@@ -284,7 +285,7 @@ internal static class Program
         Record("OBSERVED", "invoke", new { control = name });
     }
 
-    private static async Task<Candidate> StartCandidate(string exe, Guid? reopen = null)
+    private static async Task<Candidate> StartCandidate(string exe, Guid? reopen = null, bool storageQualification = false, bool storageInPrivate = false)
     {
         var id = reopen ?? Guid.NewGuid();
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -303,6 +304,12 @@ internal static class Program
             RedirectStandardOutput = true, RedirectStandardError = true };
         start.ArgumentList.Add("--engine=webview2");
         start.ArgumentList.Add("--qualification-profile=" + id.ToString("D"));
+        if (storageQualification) start.ArgumentList.Add("--storage-qualification=true");
+        if (storageInPrivate)
+        {
+            if (!storageQualification) throw new ArgumentException("InPrivate storage testing requires storage qualification.");
+            start.ArgumentList.Add("--storage-inprivate=true");
+        }
         browser = Process.Start(start) ?? throw new InvalidOperationException("Could not start the application.");
         Browsers.Add(browser);
         Captures.Add(browser.Id, (CaptureOutput(browser.StandardOutput, true), CaptureOutput(browser.StandardError, false)));
@@ -334,7 +341,7 @@ internal static class Program
         window = candidate.Window;
     }
 
-    private static readonly string[] Mechanisms = ["cookie", "localStorage", "sessionStorage", "indexedDB", "cacheStorage"];
+    private static readonly string[] Mechanisms = ["cookie", "httpOnlyCookie", "localStorage", "sessionStorage", "indexedDB", "cacheStorage", "serviceWorker"];
     private sealed record StorageItem(string Status, bool? Matches);
 
     private static AutomationElement Named(string name) => window!.FindFirst(TreeScope.Descendants,
@@ -369,7 +376,7 @@ internal static class Program
                 throw new InvalidOperationException("Malformed storage result.");
             var status = first[1];
             bool? match = null;
-            if (status == "ERROR" && fields.Length == 1) { }
+            if ((status == "ERROR" || (first[0] == "serviceWorker" && status == "UNSUPPORTED")) && fields.Length == 1) { }
             else if (write && status is "POSITIVE_CONTROL_PASS" or "POSITIVE_CONTROL_FAIL" && fields.Length == 1) { }
             else if (!write && status == "OBSERVED" && fields.Length == 2 && fields[1].StartsWith("matches=", StringComparison.Ordinal)
                 && bool.TryParse(fields[1][8..], out var value)) match = value;
@@ -467,8 +474,8 @@ internal static class Program
 
     private static async Task<int> RunStorage(string exe)
     {
-        var a = await StartCandidate(exe);
-        var b = await StartCandidate(exe);
+        var a = await StartCandidate(exe, storageQualification: true);
+        var b = await StartCandidate(exe, storageQualification: true);
         var initialLeaseA = ObserveLeaseHeld(a);
         var initialLeaseB = ObserveLeaseHeld(b);
         var markerA = Guid.NewGuid();
@@ -487,7 +494,7 @@ internal static class Program
         foreach (var mechanism in Mechanisms)
         {
             var samples = new[] { aWrite[mechanism], bReadsA[mechanism], bWrite[mechanism], aReadsB[mechanism] };
-            var error = samples.Any(x => x.Status == "ERROR");
+            var error = samples.Any(x => x.Status is "ERROR" or "UNSUPPORTED");
             var mismatch = aWrite[mechanism].Status == "POSITIVE_CONTROL_FAIL" || bWrite[mechanism].Status == "POSITIVE_CONTROL_FAIL"
                 || bReadsA[mechanism].Matches == true || aReadsB[mechanism].Matches == true;
             var passed = !error && !mismatch && aWrite[mechanism].Status == "POSITIVE_CONTROL_PASS"
@@ -501,8 +508,8 @@ internal static class Program
         var closedA = await CloseCandidate(a);
         var closedB = await CloseCandidate(b);
         if (closedA != 0 || closedB != 0) return failed || closedA == 1 || closedB == 1 ? 1 : 2;
-        var reopenedA = await StartCandidate(exe, a.ProfileId);
-        var reopenedB = await StartCandidate(exe, b.ProfileId);
+        var reopenedA = await StartCandidate(exe, a.ProfileId, storageQualification: true);
+        var reopenedB = await StartCandidate(exe, b.ProfileId, storageQualification: true);
         var reopenLeaseA = ObserveLeaseHeld(reopenedA);
         var reopenLeaseB = ObserveLeaseHeld(reopenedB);
         Select(reopenedA);
@@ -514,13 +521,14 @@ internal static class Program
             var expected = mechanism != "sessionStorage";
             var aResult = persistedA[mechanism];
             var bResult = persistedB[mechanism];
-            var error = aResult.Status == "ERROR" || bResult.Status == "ERROR";
+            var error = aResult.Status is "ERROR" or "UNSUPPORTED" || bResult.Status is "ERROR" or "UNSUPPORTED";
             // A persistence result depends on both original positive controls.
             var hasPositive = aWrite[mechanism].Status == "POSITIVE_CONTROL_PASS" && bWrite[mechanism].Status == "POSITIVE_CONTROL_PASS";
             var mismatch = hasPositive && !error && (aResult.Matches != expected || bResult.Matches != expected);
             var passed = hasPositive && !error && !mismatch && aResult.Matches == expected && bResult.Matches == expected;
             var verdict = mismatch ? "FAILED" : passed ? "PASS" : "INCONCLUSIVE";
-            Record(verdict, "storage-after-restart", new { mechanism, expectedMatch = expected });
+            Record(verdict, "storage-after-process-reopen", new { mechanism, expectedMatch = expected,
+                interpretation = "Browser process reopening only; this is not an operating-system restart." });
             failed |= mismatch;
             incomplete |= !passed && !mismatch;
         }
@@ -529,6 +537,37 @@ internal static class Program
         return failed || reopenClosedA == 1 || reopenClosedB == 1 || initialLeaseA == 1 || initialLeaseB == 1
             || reopenLeaseA == 1 || reopenLeaseB == 1 ? 1 : incomplete || initialLeaseA == 2 || initialLeaseB == 2
             || reopenLeaseA == 2 || reopenLeaseB == 2 || reopenClosedA == 2 || reopenClosedB == 2 ? 2 : 0;
+    }
+
+    private static async Task<int> RunInPrivateStorage(string exe)
+    {
+        var initial = await StartCandidate(exe, storageQualification: true, storageInPrivate: true);
+        var liveLease = ObserveLeaseHeld(initial);
+        var marker = Guid.NewGuid();
+        Select(initial);
+        var positive = await ProbeStorage(marker, true, "inprivate-positive");
+        var firstClose = await CloseCandidate(initial);
+        if (firstClose != 0 || liveLease != 0) return firstClose == 1 || liveLease == 1 ? 1 : 2;
+        var reopened = await StartCandidate(exe, initial.ProfileId, storageQualification: true, storageInPrivate: true);
+        var reopenLease = ObserveLeaseHeld(reopened);
+        Select(reopened);
+        var inspection = await ProbeStorage(marker, false, "inprivate-reopened");
+        var failed = false;
+        var incomplete = false;
+        foreach (var mechanism in Mechanisms)
+        {
+            var before = positive[mechanism];
+            var after = inspection[mechanism];
+            var supported = before.Status == "POSITIVE_CONTROL_PASS" && after.Status == "OBSERVED" && after.Matches is not null;
+            var leaked = supported && after.Matches == true;
+            var passed = supported && after.Matches == false;
+            Record(leaked ? "FAILED" : passed ? "PASS" : "INCONCLUSIVE", "inprivate-marker-after-process-reopen",
+                new { mechanism, interpretation = "Marker observation after a new InPrivate browser process, not proof of disk erasure or OS isolation." });
+            failed |= leaked;
+            incomplete |= !passed && !leaked;
+        }
+        var secondClose = await CloseCandidate(reopened);
+        return failed || secondClose == 1 || reopenLease == 1 ? 1 : incomplete || secondClose == 2 || reopenLease == 2 ? 2 : 0;
     }
 
     private static async Task WaitForStatus(string status, int tabCount, string stage)
@@ -797,11 +836,11 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         if (args.Length > 0 && args[0] == "observe") return await ObserveProcess(args);
-        if ((args.Length != 2 && (args.Length != 3 || args[2] is not ("storage" or "held-resource" or "held-resource-close" or "loopback"))) || !Path.IsPathFullyQualified(args[0]) ||
+        if ((args.Length != 2 && (args.Length != 3 || args[2] is not ("storage" or "storage-inprivate" or "held-resource" or "held-resource-close" or "loopback"))) || !Path.IsPathFullyQualified(args[0]) ||
             !string.Equals(Path.GetFileName(args[0]), "AegisBrowser.exe", StringComparison.OrdinalIgnoreCase) ||
             args[1].Length != 64 || !args[1].All(Uri.IsHexDigit))
         {
-            Console.Error.WriteLine("Usage: RuntimeAcceptance.exe <absolute AegisBrowser.exe path> <expected SHA-256> [storage|held-resource|held-resource-close|loopback]");
+            Console.Error.WriteLine("Usage: RuntimeAcceptance.exe <absolute AegisBrowser.exe path> <expected SHA-256> [storage|storage-inprivate|held-resource|held-resource-close|loopback]");
             return 2;
         }
 
@@ -820,6 +859,7 @@ internal static class Program
             if (args.Length == 3) return args[2] switch
             {
                 "storage" => await RunStorage(exe),
+                "storage-inprivate" => await RunInPrivateStorage(exe),
                 "held-resource" => await RunHeldResource(exe),
                 "loopback" => await RunLoopback(exe),
                 _ => await RunHeldResourceWindowClose(exe)

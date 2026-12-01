@@ -1,9 +1,10 @@
 /*
- * Preparation for a future, explicitly authorized integrated qualification host.
- * The V4.1 candidate does not enable this script: its CSP blocks scripts and
- * it has no probe injection endpoint. Never paste this into a personal profile.
+ * Packaged for the explicitly selected synthetic qualification host. The
+ * V4.1 candidate does not enable its controlled resources. Never paste this
+ * into a personal profile. Runtime behavior remains subject to qualification.
  * The caller supplies a fresh synthetic GUID and runs write/read separately in
- * controlled profiles and sessions. No HTTP-only cookie access is attempted.
+ * controlled profiles and sessions. HttpOnly is observed through synthetic
+ * requests, never read directly from JavaScript.
  */
 (() => {
   "use strict";
@@ -11,6 +12,9 @@
   const database = "aegis-v42-qualification";
   const cacheName = "aegis-v42-qualification";
   const cacheUrl = "/__aegis-v42-synthetic-marker__";
+  const httpOnlyCookie = "aegis-v42-http-only";
+  const workerScript = "/__aegis-v42/sw.js";
+  const workerScope = "/__aegis-v42/";
   function validate(marker) {
     if (typeof marker !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(marker) || marker === "00000000-0000-0000-0000-000000000000")
       throw new TypeError("A nonempty synthetic GUID marker is required");
@@ -57,11 +61,56 @@
   }
   async function runEach(callback) {
     const output = {};
-    for (const mechanism of ["cookie", "localStorage", "sessionStorage", "indexedDB", "cacheStorage"]) {
+    for (const mechanism of ["cookie", "httpOnlyCookie", "localStorage", "sessionStorage", "indexedDB", "cacheStorage", "serviceWorker"]) {
       try { output[mechanism] = await callback(mechanism); }
       catch (_) { output[mechanism] = { status: "ERROR" }; }
     }
     return output;
+  }
+  async function httpOnlyRead() {
+    // Prove the host sees a Cookie header before interpreting absence of the
+    // HttpOnly cookie. Some runtimes may not expose that header to the app.
+    document.cookie = 'aegis-v42-http-sentinel=1; Path=/; Max-Age=86400; SameSite=Strict; Secure';
+    const response = await fetch('/__aegis-v42/httponly/read', { credentials: 'same-origin', cache: 'no-store' });
+    if (!response.ok) throw new Error('HttpOnly observation failed');
+    const result = await response.json();
+    if (typeof result.exists !== 'boolean' || typeof result.matches !== 'boolean' || (result.matches && !result.exists)) throw new Error('Invalid observation');
+    const visible = document.cookie.split(';').some(x => x.trim().startsWith(httpOnlyCookie + '='));
+    if (visible) throw new Error('HttpOnly cookie was script-visible');
+    return result;
+  }
+  async function activeWorker(registration) {
+    if (registration.active) return registration.active;
+    const worker = registration.installing || registration.waiting;
+    if (!worker) throw new Error('Worker not available');
+    await new Promise((resolve, reject) => {
+      function changed() {
+        if (worker.state === 'activated') { worker.removeEventListener('statechange', changed); resolve(); }
+        else if (worker.state === 'redundant') { worker.removeEventListener('statechange', changed); reject(new Error('Worker redundant')); }
+      }
+      worker.addEventListener('statechange', changed); changed();
+    });
+    return registration.active || worker;
+  }
+  async function workerOperation(action, marker) {
+    if (!('serviceWorker' in navigator) || typeof MessageChannel === 'undefined') return { unsupported: true };
+    const registration = action === 'write'
+      ? await navigator.serviceWorker.register(workerScript, { scope: workerScope })
+      : await navigator.serviceWorker.getRegistration(workerScope);
+    if (!registration) return { exists: false, matches: false };
+    const worker = await activeWorker(registration);
+    const channel = new MessageChannel();
+    try {
+      return await new Promise((resolve, reject) => {
+        channel.port1.onmessage = event => {
+          const result = event.data;
+          if (!result || result.error || typeof result.exists !== 'boolean' || typeof result.matches !== 'boolean' || (result.matches && !result.exists)) reject(new Error('Invalid worker observation'));
+          else resolve(result);
+        };
+        channel.port1.onmessageerror = () => reject(new Error('Worker message failed'));
+        worker.postMessage({ action, marker }, [channel.port2]);
+      });
+    } finally { channel.port1.close(); channel.port2.close(); }
   }
   async function read(mechanism) {
     switch (mechanism) {
@@ -90,6 +139,16 @@
     async writeWithPositiveControls(marker) {
       validate(marker);
       return await runEach(async mechanism => {
+        if (mechanism === 'httpOnlyCookie') {
+          const response = await fetch('/__aegis-v42/httponly/write', { credentials: 'same-origin', cache: 'no-store' });
+          if (!response.ok) throw new Error('HttpOnly write failed');
+          const result = await httpOnlyRead();
+          return { status: result.matches ? 'POSITIVE_CONTROL_PASS' : 'POSITIVE_CONTROL_FAIL' };
+        }
+        if (mechanism === 'serviceWorker') {
+          const result = await workerOperation('write', marker);
+          return { status: result.unsupported ? 'UNSUPPORTED' : result.matches ? 'POSITIVE_CONTROL_PASS' : 'POSITIVE_CONTROL_FAIL' };
+        }
         await write(mechanism, marker);
         return { status: (await read(mechanism)) === marker ? "POSITIVE_CONTROL_PASS" : "POSITIVE_CONTROL_FAIL" };
       });
@@ -97,6 +156,14 @@
     async inspectForMarker(marker) {
       validate(marker);
       return await runEach(async mechanism => {
+        if (mechanism === 'httpOnlyCookie') {
+          const result = await httpOnlyRead();
+          return { status: 'OBSERVED', exists: result.exists, matches: result.matches };
+        }
+        if (mechanism === 'serviceWorker') {
+          const result = await workerOperation('inspect', marker);
+          return result.unsupported ? { status: 'UNSUPPORTED' } : { status: 'OBSERVED', exists: result.exists, matches: result.matches };
+        }
         const value = await read(mechanism);
         return { status: "OBSERVED", exists: value !== null && value !== undefined, matches: value === marker };
       });

@@ -14,20 +14,34 @@ public sealed class WebView2Diagnostics
         DisposalStarted, Disposed, DisposalFailed, StorageProbeStarted,
         StorageProbeCompleted, StorageProbeTimedOut, StorageProbeNavigationChanged,
         StorageProbeScriptFailed, StorageProbeClosing, ResourceHoldArmed,
-        ResourceHeld, ResourceReleaseRequested, ResourceResumed, ResourceHoldDisarmed
+        ResourceHeld, ResourceReleaseRequested, ResourceResumed, ResourceHoldDisarmed,
+        ControlCreated, OperationAcquired, OperationReleased, NavigationStartingObserved,
+        NavigationCompletedObserved, RepeatedCloseRequested, FormCloseRequested,
+        FormCloseRepeated, FormClosed, MessageLoopReturned, ProcessExitIntent,
+        ScenarioRequested, ScenarioPreconditionsMet, ScenarioPreconditionsFailed,
+        ScenarioCompleted, ScenarioIncomplete, InjectedInitializationFailure,
+        ScenarioBarrierAcquired, ScenarioBarrierReleaseRequested, ScenarioBarrierReleased,
+        BrowserProcessExitObserved
     }
     public readonly record struct Record(long Sequence, Event Kind, int? ErrorCode,
         DateTimeOffset TimestampUtc, long MonotonicTicks, int ManagedThreadId,
-        int? OwnerThreadId, int? Operations, int? Deferrals, int? ObservedNavigations, int? HostId);
+        int? OwnerThreadId, int? Operations, int? Deferrals, int? ObservedNavigations, int? HostId,
+        Guid? ProfileId, WebView2Scenario? RequestedScenario, bool IsSta);
     private readonly object gate = new();
     private readonly Queue<Record> records = new();
     private readonly int capacity;
     private long sequence;
+    private readonly Guid? profileId;
+    private readonly WebView2Scenario? requestedScenario;
 
-    public WebView2Diagnostics(int capacity = 128)
+    public WebView2Diagnostics(int capacity = 128, Guid? profileId = null, WebView2Scenario? requestedScenario = null)
     {
         if (capacity is < 1 or > 1024) throw new ArgumentOutOfRangeException(nameof(capacity));
         this.capacity = capacity;
+        if (profileId == Guid.Empty) throw new ArgumentException("Profile identity must be nonempty.", nameof(profileId));
+        if (requestedScenario is { } scenario && !Enum.IsDefined(scenario)) throw new ArgumentOutOfRangeException(nameof(requestedScenario));
+        this.profileId = profileId;
+        this.requestedScenario = requestedScenario;
     }
 
     public void Add(Event kind, int? errorCode = null, int? ownerThreadId = null,
@@ -39,7 +53,8 @@ public sealed class WebView2Diagnostics
             if (records.Count == capacity) records.Dequeue();
             records.Enqueue(new Record(++sequence, kind, errorCode, DateTimeOffset.UtcNow,
                 System.Diagnostics.Stopwatch.GetTimestamp(), Environment.CurrentManagedThreadId,
-                ownerThreadId, counts?.Operations, counts?.Deferrals, counts?.ObservedNavigations, hostId));
+                ownerThreadId, counts?.Operations, counts?.Deferrals, counts?.ObservedNavigations, hostId, profileId, requestedScenario,
+                Thread.CurrentThread.GetApartmentState() == ApartmentState.STA));
         }
     }
 

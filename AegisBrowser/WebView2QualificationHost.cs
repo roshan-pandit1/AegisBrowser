@@ -15,12 +15,23 @@ internal sealed class WebView2QualificationHost
     private readonly WebView2Diagnostics journal;
     private readonly int? hostId;
     private readonly bool mainShell;
+    private readonly bool storageQualification;
+    private readonly bool storageInPrivate;
+    private readonly bool injectInitializationFailure;
+    private bool injectedInitializationFailureObserved;
+    private WebView2ScenarioBarrier? scenarioBarrier;
+    private readonly TaskCompletionSource drainStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource drainTimedOut = new(TaskCreationOptions.RunContinuationsAsynchronously);
     // Optional loopback-only development probe. Browser arguments and this
     // application gate are not a network-containment boundary.
     private readonly string? proxyFixtureArguments;
     private readonly string? proxyFixtureTarget;
     private readonly Func<bool>? proxyFixtureActive;
     private bool proxyFixturePending;
+    private readonly TaskCompletionSource<uint> browserProcessExited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private uint browserProcessId;
+    private CoreWebView2Environment? observedEnvironment;
+    internal Task<uint> BrowserProcessExit => browserProcessExited.Task;
     private readonly WebView2 control = new() { Dock = DockStyle.Fill };
     private CoreWebView2? core;
     private bool findSupported;
@@ -45,12 +56,13 @@ internal sealed class WebView2QualificationHost
     private WebView2LoopbackFixture.Observation? httpLoopbackBaseline, httpsLoopbackBaseline;
     internal enum StorageProbeStatus { Completed, Refused, TimedOut, NavigationChanged, Closing, ScriptFailed }
     internal sealed record StorageProbeOutcome(StorageProbeStatus Status, WebView2StorageProbe.Report? Report = null);
-    private sealed class StorageRequest(Guid requestId, string source, ulong generation,
+    private sealed class StorageRequest(Guid requestId, string source, ulong generation, Guid marker,
         WebView2StorageProbe.Operation operation, IDisposable work)
     {
         internal Guid RequestId { get; } = requestId;
         internal string Source { get; } = source;
         internal ulong Generation { get; } = generation;
+        internal Guid Marker { get; } = marker;
         internal WebView2StorageProbe.Operation Operation { get; } = operation;
         internal IDisposable Work { get; } = work;
         internal TaskCompletionSource<StorageProbeOutcome> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -92,19 +104,26 @@ internal sealed class WebView2QualificationHost
         }
     }
     private bool Ready => lifecycle.State == WebView2Lifecycle.Phase.Ready && core is not null;
+    internal bool IsReady { get { AssertOwner(); return Ready; } }
+    internal bool InjectedInitializationFailureObserved { get { AssertOwner(); return injectedInitializationFailureObserved; } }
 
     internal WebView2QualificationHost(string folder, WebView2Diagnostics? sharedJournal = null, int? hostId = null, bool mainShell = false,
-        string? proxyFixtureArguments = null, string? proxyFixtureTarget = null, Func<bool>? proxyFixtureActive = null)
+        string? proxyFixtureArguments = null, string? proxyFixtureTarget = null, Func<bool>? proxyFixtureActive = null,
+        bool storageQualification = false, bool injectInitializationFailure = false, bool storageInPrivate = false)
     {
         AssertOwner();
         if (hostId is <= 0) throw new ArgumentOutOfRangeException(nameof(hostId));
         this.folder = folder;
         this.mainShell = mainShell;
+        this.storageQualification = storageQualification;
+        this.storageInPrivate = storageInPrivate;
+        this.injectInitializationFailure = injectInitializationFailure;
         this.proxyFixtureArguments = proxyFixtureArguments;
         this.proxyFixtureTarget = proxyFixtureTarget;
         this.proxyFixtureActive = proxyFixtureActive;
         journal = sharedJournal ?? new WebView2Diagnostics();
         this.hostId = hostId;
+        Observe(WebView2Diagnostics.Event.ControlCreated);
     }
     // Counts describe application-tracked work only; they do not prove that
     // native browser processes or network activity have stopped.
@@ -116,22 +135,74 @@ internal sealed class WebView2QualificationHost
             throw new InvalidOperationException("WebView2 must be accessed on its owning STA.");
     }
 
+    private IDisposable? BeginTrackedOperation()
+    {
+        AssertOwner();
+        var lease = lifecycle.TryBeginWork(WebView2Lifecycle.WorkKind.ApplicationOperation);
+        if (lease is null) return null;
+        Observe(WebView2Diagnostics.Event.OperationAcquired);
+        return new TrackedOperation(this, lease);
+    }
+
+    private sealed class TrackedOperation(WebView2QualificationHost host, IDisposable lease) : IDisposable
+    {
+        private IDisposable? current = lease;
+        public void Dispose()
+        {
+            host.AssertOwner();
+            var owned = Interlocked.Exchange(ref current, null);
+            if (owned is null) return;
+            owned.Dispose();
+            host.Observe(WebView2Diagnostics.Event.OperationReleased);
+        }
+    }
+
     internal async Task InitializeAsync()
     {
         AssertOwner();
         if (!lifecycle.BeginInitialization()) return;
+        Observe(WebView2Diagnostics.Event.OperationAcquired);
         Observe(WebView2Diagnostics.Event.Initializing);
         var success = false;
         try
         {
             var options = proxyFixtureArguments is null ? null : new CoreWebView2EnvironmentOptions { AdditionalBrowserArguments = proxyFixtureArguments };
             var environment = await CoreWebView2Environment.CreateAsync(null, folder, options);
+            if (mainShell || proxyFixtureArguments is not null)
+            {
+                observedEnvironment = environment;
+                environment.BrowserProcessExited += (_, args) =>
+                {
+                    if (browserProcessId != 0 && args.BrowserProcessId == browserProcessId &&
+                        browserProcessExited.TrySetResult(args.BrowserProcessId))
+                        Observe(WebView2Diagnostics.Event.BrowserProcessExitObserved);
+                };
+            }
             AssertOwner();
             if (lifecycle.State != WebView2Lifecycle.Phase.Initializing) return;
-            await control.EnsureCoreWebView2Async(environment);
+            if (injectInitializationFailure)
+            {
+                // Inject only after environment creation has returned, before
+                // creating the controller. This is not a native failure claim.
+                injectedInitializationFailureObserved = true;
+                Observe(WebView2Diagnostics.Event.InjectedInitializationFailure);
+                throw new InvalidOperationException("Injected qualification initialization failure.");
+            }
+            if (storageInPrivate)
+            {
+                var controllerOptions = environment.CreateCoreWebView2ControllerOptions();
+                controllerOptions.IsInPrivateModeEnabled = true;
+                await control.EnsureCoreWebView2Async(environment, controllerOptions);
+            }
+            else await control.EnsureCoreWebView2Async(environment);
             AssertOwner();
             if (lifecycle.State != WebView2Lifecycle.Phase.Initializing) return;
             core = control.CoreWebView2;
+            // The controller option is only a request. If the installed
+            // runtime cannot confirm the resulting mode, fail closed.
+            if (storageInPrivate && !core.Profile.IsInPrivateModeEnabled)
+                throw new InvalidOperationException("The requested InPrivate profile was not established.");
+            browserProcessId = core.BrowserProcessId;
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreDefaultScriptDialogsEnabled = false;
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
@@ -184,6 +255,7 @@ internal sealed class WebView2QualificationHost
                 currentNavigationId = e.NavigationId;
                 committedSource = null;
                 lifecycle.NavigationObservedStarting();
+                Observe(WebView2Diagnostics.Event.NavigationStartingObserved);
                 if (lifecycle.State != WebView2Lifecycle.Phase.Ready ||
                     (!WebView2QualificationPolicy.IsAllowedNavigation(e.Uri) && !(loopbackPending && e.Uri == loopbackTarget) &&
                      !(proxyFixturePending && e.Uri == proxyFixtureTarget)))
@@ -193,6 +265,7 @@ internal sealed class WebView2QualificationHost
             core.NavigationCompleted += (_, e) =>
             {
                 lifecycle.NavigationObservedCompleted();
+                Observe(WebView2Diagnostics.Event.NavigationCompletedObserved);
                 var proxyFixtureCompleted = proxyFixturePending && currentNavigationId == e.NavigationId;
                 if (proxyFixtureCompleted) proxyFixturePending = false;
                 if (!Ready) return;
@@ -248,7 +321,7 @@ internal sealed class WebView2QualificationHost
         }
         finally
         {
-            lifecycle.FinishInitialization(success);
+            if (lifecycle.FinishInitialization(success)) Observe(WebView2Diagnostics.Event.OperationReleased);
             if (success && Ready) { Status = "Ready"; Observe(WebView2Diagnostics.Event.Ready); }
             Changed?.Invoke();
         }
@@ -292,7 +365,15 @@ internal sealed class WebView2QualificationHost
             // Only a document GET for the exact fixture-generated loopback URI
             // is allowed to reach the listener. Everything else retains the
             // qualification shell's synthetic/deny response.
-            if (!(lifecycle.State == WebView2Lifecycle.Phase.Ready && (proxyFixtureActive?.Invoke() ?? true) &&
+            if (storageQualification && Ready && storageRequest is { } storage && WebView2StorageResources.IsResourceUrl(e.Request.Uri) &&
+                WebView2StorageResources.TryRespond(e.Request.Uri, e.Request.Method, storage.Operation, storage.Marker,
+                    e.Request.Uri == WebView2StorageResources.ReadUrl ? GetCookieHeader(e) : null, out var synthetic) && synthetic is not null)
+            {
+                e.Response = core!.Environment.CreateWebResourceResponse(new MemoryStream(synthetic.Body), synthetic.StatusCode,
+                    synthetic.StatusCode switch { 200 => "OK", 503 => "Service Unavailable", _ => "Bad Request" }, "Content-Type: " + synthetic.ContentType +
+                    "\r\nCache-Control: no-store\r\n" + synthetic.Headers);
+            }
+            else if (!(lifecycle.State == WebView2Lifecycle.Phase.Ready && (proxyFixtureActive?.Invoke() ?? true) &&
                   ((proxyFixturePending && e.Request.Uri == proxyFixtureTarget) || (loopbackPending &&
                   loopback is not null && e.Request.Uri == loopbackTarget &&
                   (loopbackTarget == loopback.HttpUri.AbsoluteUri || loopbackTarget == loopback.HttpsUri.AbsoluteUri))) &&
@@ -324,6 +405,12 @@ internal sealed class WebView2QualificationHost
         }
     }
 
+    private static string? GetCookieHeader(CoreWebView2WebResourceRequestedEventArgs e)
+    {
+        try { return e.Request.Headers.GetHeader("Cookie"); }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.Runtime.InteropServices.COMException) { return null; }
+    }
+
     private void FailClosed(Exception ex)
     {
         lifecycle.BeginClose();
@@ -342,23 +429,61 @@ internal sealed class WebView2QualificationHost
                 ? "<!doctype html><title>Qualification one</title><h1>Synthetic page one</h1><a href='/two'>Page two</a>"
                 : "<!doctype html><title>Qualification two</title><h1>Synthetic page two</h1><a href='/one'>Page one</a>")
             : "Blocked";
+        var csp = storageQualification && permitted ? WebView2StorageResources.StorageCsp : "default-src 'none'; navigate-to 'self'";
         return core!.Environment.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes(html)), permitted ? 200 : 403,
-            permitted ? "OK" : "Forbidden", "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; navigate-to 'self'\r\n");
+            permitted ? "OK" : "Forbidden", "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: " + csp + "\r\n");
     }
 
     private void Dispatch(Action<CoreWebView2> action)
     {
         AssertOwner();
-        using var work = lifecycle.TryBeginWork(WebView2Lifecycle.WorkKind.ApplicationOperation);
-        if (work is null || core is null || !(proxyFixtureActive?.Invoke() ?? true)) return;
-        try { action(core); }
+        var work = BeginTrackedOperation();
+        if (work is null) return;
+        try { if (core is not null && (proxyFixtureActive?.Invoke() ?? true)) action(core); }
         catch (Exception ex) { Status = "Browser operation failed."; Observe(WebView2Diagnostics.Event.InitializationFailed, ex.HResult); Changed?.Invoke(); }
+        finally { work.Dispose(); }
     }
     internal void Navigate(string uri) { AssertOwner(); if (!WebView2QualificationPolicy.IsAllowedNavigation(uri)) { Status = "Only synthetic qualification pages are supported."; Changed?.Invoke(); return; } Dispatch(c => c.Navigate(uri)); }
     internal void Back() => Dispatch(c => { if (c.CanGoBack) c.GoBack(); });
     internal void Forward() => Dispatch(c => { if (c.CanGoForward) c.GoForward(); });
     internal void Reload() => Dispatch(c => c.Reload());
     internal void Stop() => Dispatch(c => c.Stop());
+
+    // A real application-owned async operation held by an explicit qualification
+    // barrier. Only an explicit release completes it; close/timeout never does.
+    internal bool AcquireScenarioBarrier()
+    {
+        AssertOwner();
+        if (!Ready || scenarioBarrier is not null) return false;
+        var lease = BeginTrackedOperation();
+        if (lease is null) return false;
+        var release = new WebView2ScenarioBarrier();
+        scenarioBarrier = release;
+        Observe(WebView2Diagnostics.Event.ScenarioBarrierAcquired);
+        _ = CompleteScenarioBarrierAsync(release, lease);
+        return true;
+    }
+    private async Task CompleteScenarioBarrierAsync(WebView2ScenarioBarrier release, IDisposable lease)
+    {
+        await release.Completion;
+        AssertOwner();
+        if (ReferenceEquals(scenarioBarrier, release)) scenarioBarrier = null;
+        lease.Dispose();
+        Observe(WebView2Diagnostics.Event.ScenarioBarrierReleased);
+    }
+    internal bool ReleaseScenarioBarrier()
+    {
+        AssertOwner();
+        if (scenarioBarrier is not { } release || !release.TryRelease()) return false;
+        Observe(WebView2Diagnostics.Event.ScenarioBarrierReleaseRequested);
+        return true;
+    }
+    internal Task ScenarioDrainStarted => drainStarted.Task;
+    internal Task ScenarioDrainTimedOut => drainTimedOut.Task;
+    internal bool ScenarioBarrierPending { get { AssertOwner(); return scenarioBarrier is not null; } }
+    internal WebView2Lifecycle.Phase LifecyclePhase { get { AssertOwner(); return lifecycle.State; } }
+    internal (int Operations, int Deferrals, int ObservedNavigations) ScenarioCounts { get { AssertOwner(); return lifecycle.Counts; } }
+    internal bool ScenarioNavigationSettled { get { AssertOwner(); return Ready && committedSource is not null && !Loading; } }
 
     internal void NavigateProxyFixture()
     {
@@ -376,7 +501,7 @@ internal sealed class WebView2QualificationHost
         AssertOwner();
         if (!WebView2QualificationPolicy.IsAllowedZoom(factor))
         { Status = "Zoom must be between 50% and 300%."; Changed?.Invoke(); return false; }
-        using var work = lifecycle.TryBeginWork(WebView2Lifecycle.WorkKind.ApplicationOperation);
+        using var work = BeginTrackedOperation();
         if (work is null || !Ready)
         { Status = "Zoom is unavailable."; Changed?.Invoke(); return false; }
         try { control.ZoomFactor = factor; Changed?.Invoke(); return true; }
@@ -392,7 +517,7 @@ internal sealed class WebView2QualificationHost
         { Status = "Find text is invalid or too long."; Changed?.Invoke(); return false; }
         if (!SupportsFind || findStarting)
         { Status = "Find in page is unavailable."; Changed?.Invoke(); return false; }
-        using var work = lifecycle.TryBeginWork(WebView2Lifecycle.WorkKind.ApplicationOperation);
+        using var work = BeginTrackedOperation();
         if (work is null || core is null)
         { Status = "Find in page is unavailable."; Changed?.Invoke(); return false; }
         findStarting = true;
@@ -425,7 +550,7 @@ internal sealed class WebView2QualificationHost
     private bool FindCommand(Action<CoreWebView2Find> action)
     {
         AssertOwner();
-        using var work = lifecycle.TryBeginWork(WebView2Lifecycle.WorkKind.ApplicationOperation);
+        using var work = BeginTrackedOperation();
         if (work is null || !Ready || !findSupported || !findStarted || findStarting)
         { Status = "Find in page is unavailable."; Changed?.Invoke(); return false; }
         try { action(core!.Find); return true; }
@@ -455,7 +580,7 @@ internal sealed class WebView2QualificationHost
             loopbackTarget = tls ? loopback.HttpsUri.AbsoluteUri : loopback.HttpUri.AbsoluteUri;
             loopbackNavigationId = null;
             loopbackPending = true;
-            using var work = lifecycle.TryBeginWork(WebView2Lifecycle.WorkKind.ApplicationOperation);
+            using var work = BeginTrackedOperation();
             if (work is null) { loopbackPending = false; return; }
             core!.Navigate(loopbackTarget);
             Changed?.Invoke();
@@ -560,13 +685,13 @@ internal sealed class WebView2QualificationHost
         if (!Enum.IsDefined(operation)) throw new ArgumentOutOfRangeException(nameof(operation));
         if (marker == Guid.Empty) throw new ArgumentException("A synthetic marker is required.", nameof(marker));
         if (deadline <= TimeSpan.Zero || deadline > TimeSpan.FromSeconds(30)) throw new ArgumentOutOfRangeException(nameof(deadline));
-        if (!Ready || storageRequest is not null || holdNextResource || heldResource is not null || committedSource is null || core!.Source != committedSource)
+        if (!storageQualification || !Ready || storageRequest is not null || holdNextResource || heldResource is not null || committedSource is null || core!.Source != committedSource)
             return new(StorageProbeStatus.Refused);
         var requestId = Guid.NewGuid();
         var script = WebView2StorageProbe.BuildScript(operation, marker, requestId);
-        var work = lifecycle.TryBeginWork(WebView2Lifecycle.WorkKind.ApplicationOperation);
+        var work = BeginTrackedOperation();
         if (work is null) return new(StorageProbeStatus.Refused);
-        var request = new StorageRequest(requestId, committedSource, navigationGeneration, operation, work);
+        var request = new StorageRequest(requestId, committedSource, navigationGeneration, marker, operation, work);
         storageRequest = request;
         Observe(WebView2Diagnostics.Event.StorageProbeStarted);
         _ = ExecuteStorageScriptAsync(request, script);
@@ -630,7 +755,7 @@ internal sealed class WebView2QualificationHost
             Changed?.Invoke();
             return false;
         }
-        lifecycle.BeginClose();
+        if (!lifecycle.BeginClose()) Observe(WebView2Diagnostics.Event.RepeatedCloseRequested);
         if (holdNextResource)
         {
             holdNextResource = false;
@@ -648,11 +773,13 @@ internal sealed class WebView2QualificationHost
         }
         Observe(WebView2Diagnostics.Event.CloseRequested);
         Observe(WebView2Diagnostics.Event.DrainStarted);
+        drainStarted.TrySetResult();
         var drain = await lifecycle.WaitForDrainAsync(TimeSpan.FromSeconds(10));
         if (drain != WebView2Lifecycle.DrainResult.Drained)
         {
             Observe(drain == WebView2Lifecycle.DrainResult.TimedOut
                 ? WebView2Diagnostics.Event.DrainTimedOut : WebView2Diagnostics.Event.DrainRefused);
+            if (drain == WebView2Lifecycle.DrainResult.TimedOut) drainTimedOut.TrySetResult();
             Status = "Shutdown incomplete; retry close."; return false;
         }
         AssertOwner();

@@ -18,8 +18,9 @@ internal static class Program
             if (selection.Engine == BrowserEngine.WebView2Qualification)
             {
                 WebView2QualificationPolicy.RejectRuntimeOverrides(Environment.GetEnvironmentVariables().Keys.Cast<string>());
-                using var qualification = new WebView2QualificationForm(selection.QualificationProfile);
+                using var qualification = new WebView2QualificationForm(selection.QualificationProfile, selection.Scenario, selection.StorageQualification, selection.StorageInPrivate);
                 Application.Run(qualification);
+                qualification.RecordMessageLoopReturned();
                 return;
             }
             if (selection.Engine == BrowserEngine.WebView2MainExperimental)
@@ -27,6 +28,7 @@ internal static class Program
                 WebView2QualificationPolicy.RejectRuntimeOverrides(Environment.GetEnvironmentVariables().Keys.Cast<string>());
                 using var experimental = new MainForm(selection.QualificationProfile);
                 Application.Run(experimental);
+                experimental.RecordExperimentalMessageLoopReturned();
                 return;
             }
             var root = ProfileCatalog.DefaultRoot;

@@ -7,7 +7,9 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../AegisBrowser/WebView2StorageProbe.cs" Link="WebView2StorageProbe.cs" />
+    <Compile Include="../../AegisBrowser/WebView2StorageResources.cs" Link="WebView2StorageResources.cs" />
     <Compile Include="../../AegisBrowser.Core/BrowserEngineSelection.cs" Link="BrowserEngineSelection.cs" />
+    <Compile Include="../../AegisBrowser.Core/WebView2Scenario.cs" Link="WebView2Scenario.cs" />
     <EmbeddedResource Include="../../scripts/webview2-v42/storage-probe.js" LogicalName="AegisBrowser.WebView2StorageProbe.js" />
   </ItemGroup>
 </Project>
