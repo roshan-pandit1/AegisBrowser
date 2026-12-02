@@ -49,6 +49,7 @@ public sealed partial class MainForm
     private ExperimentalProxyStateTracker? experimentalProxyState;
     private Guid experimentalProxyGeneration;
     private bool experimentalProxyTransition;
+    private DevelopmentNetworkBoundary? experimentalNetworkBoundary;
     private Task? experimentalPendingBrowserExit;
     private WebView2QualificationHost[]? experimentalPendingExitHosts;
 
@@ -56,6 +57,7 @@ public sealed partial class MainForm
     {
         experimentalWebView = true;
         experimentalProfileId = syntheticProfile;
+        experimentalNetworkBoundary = new DevelopmentNetworkBoundary(syntheticProfile);
         experimentalJournal = new WebView2Diagnostics(1024, syntheticProfile);
         // These fields belong to the existing CEF path. They are deliberately
         // not used to apply CEF's global privacy settings in this mode.
@@ -316,6 +318,10 @@ public sealed partial class MainForm
     {
         if (IsDisposed || Disposing) return;
         var current = ExperimentalCurrent;
+        // This observation cannot authorize a protected profile or establish
+        // an OS kill switch; the current gateway shares this process.
+        var boundary = experimentalNetworkBoundary?.Observe(experimentalProxyGeneration,
+            experimentalProxyGateway?.IsRunning == true);
         // Asynchronous browser events must not replace a partially typed URL.
         if (!address.Focused) address.Text = current?.Address ?? "";
         back.Enabled = current?.CanGoBack == true;
@@ -326,6 +332,7 @@ public sealed partial class MainForm
         status.Text = (current?.Status ?? "No tab") +
             (experimentalFullScreen ? " · Full screen (F11 to exit)" : "") +
             (experimentalProxyRequired ? " · Fixture health: " + experimentalHealthStatus : "") +
+            " · " + (boundary?.StatusText ?? "OS network enforcement unavailable") +
             " · Synthetic pages only; privacy and proxy enforcement are not qualified.";
     }
 

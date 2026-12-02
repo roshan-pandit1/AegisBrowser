@@ -27,6 +27,13 @@ The process must not be terminated automatically. A file lock available after
 process exit may have been released by Windows, so it does not independently
 prove an orderly lease release before process exit.
 
+`--settings-socks5-invalid <absolute executable path>` uses a fresh synthetic
+profile and deliberately incorrect synthetic credentials. It observes SOCKS
+authentication rejection during Test and Apply, then checks that the fixture
+destination receives no request and that the synthetic document is absent for
+a two-second observation. It does not establish OS network containment, and it
+does not authenticate request ownership from the observed correlation.
+
 `--settings-ipv6 <absolute executable path>` is a prepared, NOT_RUN mode that
 uses the actual managed proxy settings UI with a fresh synthetic profile, an
 IPv6-only `::1` HTTP upstream listener, synthetic authentication, and a

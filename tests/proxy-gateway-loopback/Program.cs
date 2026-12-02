@@ -40,6 +40,11 @@ if (args.Length == 2 && args[0] == "--settings-socks5")
     await RunSettings(args[1], useSocks: true);
     return;
 }
+if (args.Length == 2 && args[0] == "--settings-socks5-invalid")
+{
+    await RunSettings(args[1], useSocks: true, rejectCredentials: true);
+    return;
+}
 if (args.Length == 2 && args[0] == "--settings-ipv6")
 {
     await RunSettings(args[1], useIpv6Upstream: true);
@@ -693,7 +698,7 @@ static async Task RunMainForm(string executable, bool switchTest, bool unavailab
     }
 }
 
-static async Task RunSettings(string executable, bool useSocks = false, bool useIpv6Upstream = false)
+static async Task RunSettings(string executable, bool useSocks = false, bool useIpv6Upstream = false, bool rejectCredentials = false)
 {
     if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable)) throw new ArgumentException("An existing absolute application executable is required.");
     if (useSocks && useIpv6Upstream) throw new ArgumentException("Select one fixture mode.");
@@ -765,11 +770,30 @@ static async Task RunSettings(string executable, bool useSocks = false, bool use
             var user = Find(dialog!, "New proxy username", ControlType.Edit) ?? throw new InvalidOperationException("Synthetic username input unavailable.");
             var password = Find(dialog!, "New proxy password", ControlType.Edit) ?? throw new InvalidOperationException("Synthetic password input unavailable.");
             ((ValuePattern)user.GetCurrentPattern(ValuePattern.Pattern)).SetValue("u");
-            ((ValuePattern)password.GetCurrentPattern(ValuePattern.Pattern)).SetValue("p");
+            ((ValuePattern)password.GetCurrentPattern(ValuePattern.Pattern)).SetValue(rejectCredentials ? "q" : "p");
         });
         await InvokeButtonAsync(dialog!, "Save proxy configuration");
         await WaitUntil("saved configuration", () => Find(dialog!, "Test proxy connection", ControlType.Button)?.Current.IsEnabled == true);
         Console.WriteLine($"PASS settings saved authenticated synthetic proxy utc={DateTimeOffset.UtcNow:O}");
+        if (rejectCredentials)
+        {
+            var before = origin.Count;
+            await InvokeButtonAsync(dialog!, "Test proxy connection");
+            await WaitUntil("rejected test", () => socks!.RejectedAuthenticationCount >= 1 && Find(dialog!, "Apply proxy", ControlType.Button)?.Current.IsEnabled == true);
+            await InvokeButtonAsync(dialog!, "Apply proxy");
+            await WaitUntil("rejected apply", () => socks!.RejectedAuthenticationCount >= 2 && Find(dialog!, "Apply proxy", ControlType.Button)?.Current.IsEnabled == true);
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            if (origin.Count != before || socks!.AcceptedAuthenticationCount != 0 ||
+                Find(window!, "Qualification one", ControlType.Document) is not null)
+                throw new InvalidOperationException("Invalid authentication did not remain in the expected blocked state.");
+            Console.WriteLine("PASS synthetic SOCKS authentication rejected for Test and Apply; no fixture destination receipt or synthetic document during the bounded observation");
+            await InvokeButtonAsync(dialog!, "Close proxy settings"); dialog = null;
+            if (!await RequestNormalCloseAsync()) throw new InvalidOperationException("Normal application close was not requested.");
+            await process.WaitForExitAsync().WaitAsync(deadline);
+            if (process.ExitCode != 0) throw new InvalidOperationException("Application exited with an error.");
+            Console.WriteLine("PASS invalid-auth application exited normally with code zero");
+            return;
+        }
         await InvokeButtonAsync(dialog!, "Test proxy connection");
         await origin.WaitForCount(2).WaitAsync(deadline);
         await WaitUntil("test route settled", () => AuthenticatedCount() == 1 && Find(dialog!, "Apply proxy", ControlType.Button)?.Current.IsEnabled == true);
@@ -1096,9 +1120,10 @@ sealed class MultiSocksFixture : IAsyncDisposable
     private readonly ConcurrentQueue<int> sourcePorts = new();
     private readonly int targetPort;
     private readonly Task loop;
-    private int accepted;
+    private int accepted, rejected;
     public int Port { get; }
     public int AcceptedAuthenticationCount => Volatile.Read(ref accepted);
+    public int RejectedAuthenticationCount => Volatile.Read(ref rejected);
     public int[] SourcePorts => sourcePorts.ToArray();
 
     public MultiSocksFixture(int targetPort)
@@ -1134,6 +1159,7 @@ sealed class MultiSocksFixture : IAsyncDisposable
                     await stream.ReadExactlyAsync(password, stop.Token);
                     if (username[0] != (byte)'u' || !password.AsSpan().SequenceEqual("p"u8))
                     {
+                        Interlocked.Increment(ref rejected);
                         await stream.WriteAsync(new byte[] { 1, 1 }, stop.Token);
                         continue;
                     }
