@@ -20,6 +20,7 @@
 #include <vector>
 #include "WfpTestProcess.hpp"
 #include "WfpSupervisorPolicy.hpp"
+#include "WfpV44bDenyOnlyPolicy.hpp"
 #include "WfpSupervisorGate.hpp"
 
 #pragma comment(lib, "fwpuclnt.lib")
@@ -209,6 +210,36 @@ static int SelfTest()
     ok = ok && AegisTestPolicy::ExactProvider(&provider, keys) && AegisTestPolicy::ExactSublayer(&sublayer, keys);
     provider.flags |= FWPM_PROVIDER_FLAG_DISABLED; ok = ok && !AegisTestPolicy::ExactProvider(&provider, keys);
     sublayer.weight++; ok = ok && !AegisTestPolicy::ExactSublayer(&sublayer, keys);
+    // These are in-memory shape checks only; the V4.4B deny-only source is not
+    // an active browser backend and this test performs no WFP operations.
+    AegisV44bResearch::DenyKeys deny{ NewGuid(), NewGuid(), { NewGuid(), NewGuid(), NewGuid(), NewGuid() } };
+    ok = ok && AegisV44bResearch::NonNilAndDistinct(deny) && AegisV44bResearch::AppContainerSid(sid);
+    FWPM_FILTER_CONDITION0 d[2]{};
+    d[0].fieldKey = FWPM_CONDITION_ALE_PACKAGE_ID; d[0].matchType = FWP_MATCH_EQUAL;
+    d[0].conditionValue.type = FWP_SID; d[0].conditionValue.sid = static_cast<SID*>(sid);
+    d[1].fieldKey = FWPM_CONDITION_IP_PROTOCOL; d[1].matchType = FWP_MATCH_EQUAL;
+    d[1].conditionValue.type = FWP_UINT8;
+    FWPM_FILTER0 block{}; block.providerKey = &deny.provider; block.subLayerKey = deny.sublayer;
+    block.flags = FWPM_FILTER_FLAG_PERSISTENT; block.action.type = FWP_ACTION_BLOCK;
+    block.numFilterConditions = ARRAYSIZE(d); block.filterCondition = d; block.filterId = 9;
+    for (size_t i = 0; i < deny.filters.size(); ++i) {
+        block.filterKey = deny.filters[i]; block.layerKey = AegisV44bResearch::Layer(i);
+        d[1].conditionValue.uint8 = AegisV44bResearch::Protocol(i);
+        ok = ok && AegisV44bResearch::ExactBlock(&block, deny, sid, i, 9);
+        block.action.type = FWP_ACTION_PERMIT;
+        ok = ok && !AegisV44bResearch::ExactBlock(&block, deny, sid, i, 9);
+        block.action.type = FWP_ACTION_BLOCK;
+        block.filterId = 10; ok = ok && !AegisV44bResearch::ExactBlock(&block, deny, sid, i, 9); block.filterId = 9;
+        block.flags |= FWPM_FILTER_FLAG_DISABLED;
+        ok = ok && !AegisV44bResearch::ExactBlock(&block, deny, sid, i, 9);
+        block.flags = FWPM_FILTER_FLAG_PERSISTENT;
+        d[1].conditionValue.uint8 = static_cast<UINT8>(AegisV44bResearch::Protocol(i) == IPPROTO_TCP ? IPPROTO_UDP : IPPROTO_TCP);
+        ok = ok && !AegisV44bResearch::ExactBlock(&block, deny, sid, i, 9);
+        d[1].conditionValue.uint8 = AegisV44bResearch::Protocol(i);
+        block.layerKey = i < 2 ? FWPM_LAYER_ALE_AUTH_CONNECT_V6 : FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+        ok = ok && !AegisV44bResearch::ExactBlock(&block, deny, sid, i, 9);
+    }
+    deny.filters[1] = deny.filters[0]; ok = ok && !AegisV44bResearch::NonNilAndDistinct(deny);
     LocalFree(sid);
     using AegisTestSupervisor::Gate;
     { Gate gate; bool rejected = false; try { gate.Resumed(); } catch (const std::logic_error&) { rejected = true; } ok = ok && rejected; }

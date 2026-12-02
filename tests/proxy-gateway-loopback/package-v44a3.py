@@ -1,0 +1,120 @@
+"""Build and independently verify one fresh experimental candidate offline."""
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import subprocess
+import sys
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[2]
+OLD_ZIP = ROOT / "artifacts/AegisBrowser-V44A2-development-20261130-r4.zip"
+OLD_HASH = "E7BE605A1352674559C6AD906365F5BDF3EED779E4AEFBEA04DE4C510B508ECC"
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def sources():
+    paths = []
+    for folder in ("AegisBrowser", "AegisBrowser.Core"):
+        paths.extend(p for p in (ROOT / folder).rglob("*")
+                     if p.is_file() and not {"bin", "obj"}.intersection(p.relative_to(ROOT).parts)
+                     and p.suffix.lower() in {".cs", ".csproj", ".resx", ".html"})
+    paths.append(ROOT / "scripts/webview2-v42/storage-probe.js")
+    paths.extend(p for p in (ROOT / "global.json", ROOT / "Directory.Build.props", ROOT / "Directory.Build.targets") if p.is_file())
+    return {p.relative_to(ROOT).as_posix(): {"size": p.stat().st_size, "sha256": digest(p)} for p in sorted(paths)}
+
+
+def main():
+    if len(sys.argv) != 2 or not sys.argv[1].isalnum():
+        raise SystemExit("Supply one fresh alphanumeric candidate identifier.")
+    ident = sys.argv[1]
+    output = ROOT / "artifacts" / ("webview2-v44a3-development-" + ident)
+    archive = ROOT / "artifacts" / ("AegisBrowser-V44A3-development-" + ident + ".zip")
+    if output.exists() or archive.exists():
+        raise SystemExit("Refusing to overwrite candidate evidence.")
+    if digest(OLD_ZIP) != OLD_HASH:
+        raise SystemExit("Prior candidate license source hash mismatch.")
+    before = sources()
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    env = os.environ.copy()
+    env.update(DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_GENERATE_ASPNET_CERTIFICATE="false",
+               DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="false", DOTNET_CLI_HOME=str(ROOT / "artifacts/webview2-v4-cli"))
+    sdk = subprocess.check_output(["dotnet", "--version"], cwd=ROOT, text=True, env=env).strip()
+    output.mkdir()
+    app = output / "app"
+    command = ["dotnet", "build", "AegisBrowser/AegisBrowser.csproj", "-c", "Release", "--no-restore", "-o", str(app)]
+    subprocess.run(command, cwd=ROOT, env=env, check=True)
+    if sources() != before:
+        raise SystemExit("Source changed while building; retain this incomplete output and use a new candidate identifier.")
+    with zipfile.ZipFile(OLD_ZIP) as prior:
+        entries = [entry for entry in prior.infolist() if entry.filename.startswith("third-party-licenses/") and not entry.is_dir()]
+        if not entries:
+            raise SystemExit("No licenses in the verified source archive.")
+        for entry in entries:
+            name = PurePosixPath(entry.filename)
+            if name.is_absolute() or ".." in name.parts or "\\" in entry.filename:
+                raise SystemExit("Unsafe prior license path.")
+            target = app.joinpath(*name.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as f:
+                f.write(prior.read(entry))
+    (app / "V44A3-DEVELOPMENT-README.txt").write_text(
+        "Development-only; not production qualified. Protected profiles remain blocked.\n"
+        "Use only fresh synthetic profiles and authorized loopback fixtures.\n"
+        "Explicit MainForm selector: AegisBrowser.exe --engine=webview2-main --qualification-profile=<fresh GUID>\n"
+        "The experimental proxy fixture also requires test-owned loopback ports supplied by the observer.\n"
+        "Do not use external sites, personal profiles, or infer containment from a health response.\n"
+        "Requires Windows x64, compatible WebView2 Runtime and .NET 10 Windows Desktop runtime.\n",
+        encoding="utf-8")
+    for source, name in (("docs/security/webview2-v44a2-credential-binding.md", "CREDENTIAL-BOUNDARY.md"),
+                         ("docs/security/webview2-v44a3-proxy-health-observations.md", "DEVELOPMENT-STATUS.md")):
+        with (app / name).open("xb") as target:
+            target.write((ROOT / source).read_bytes())
+    if sources() != before:
+        raise SystemExit("Source changed during candidate assembly.")
+    files = sorted(p for p in app.rglob("*") if p.is_file())
+    for required in ("AegisBrowser.exe", "AegisBrowser.dll", "AegisBrowser.Core.dll", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll"):
+        if not (app / required).is_file():
+            raise SystemExit("Missing application dependency: " + required)
+    members = {p.relative_to(app).as_posix(): {"size": p.stat().st_size, "sha256": digest(p)} for p in files}
+    manifest = {"format": "aegis-development-artifact-v1", "developmentOnly": True, "runtimeQualified": False,
+                "head": head, "sdk": sdk, "sourceFiles": before, "files": members,
+                "licenseSourceZipSha256": OLD_HASH}
+    manifest_path = app / "ARTIFACT-MANIFEST.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as z:
+        for p in files + [manifest_path]:
+            z.write(p, p.relative_to(app).as_posix())
+    # Reopen the archive and independently validate every member against both
+    # the manifest and the assembled candidate; duplicate/unsafe names fail.
+    with zipfile.ZipFile(archive) as z:
+        names = z.namelist()
+        if len(names) != len(set(n.lower() for n in names)) or set(names) != set(members) | {"ARTIFACT-MANIFEST.json"}:
+            raise SystemExit("Unexpected or duplicate archive members.")
+        if z.read("ARTIFACT-MANIFEST.json") != manifest_path.read_bytes():
+            raise SystemExit("Manifest differs from packaged copy.")
+        for name, item in members.items():
+            path = PurePosixPath(name)
+            if path.is_absolute() or ".." in path.parts or "\\" in name:
+                raise SystemExit("Unsafe archive path: " + name)
+            data = z.read(name)
+            if len(data) != item["size"] or hashlib.sha256(data).hexdigest().upper() != item["sha256"]:
+                raise SystemExit("Archive member mismatch: " + name)
+            if digest(app.joinpath(*path.parts)) != item["sha256"]:
+                raise SystemExit("Candidate directory mismatch: " + name)
+    if sources() != before:
+        raise SystemExit("Source changed before final verification; candidate is not reproducible from current workspace.")
+    print(json.dumps({"archive": str(archive), "bytes": archive.stat().st_size, "sha256": digest(archive),
+                      "manifestSha256": digest(manifest_path), "executableSha256": digest(app / "AegisBrowser.exe"),
+                      "members": len(members), "sourceFiles": len(before), "head": head}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

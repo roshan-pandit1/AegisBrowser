@@ -13,7 +13,15 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="CefSharp.WinForms.NETCore" Version="154.0.340" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
     <ProjectReference Include="../AegisBrowser.Core/AegisBrowser.Core.csproj" />
     <EmbeddedResource Include="diagnostics.html" />
+    <EmbeddedResource Include="../scripts/webview2-v42/storage-probe.js" LogicalName="AegisBrowser.WebView2StorageProbe.js" />
   </ItemGroup>
+  <!-- The SDK adds a WPF reference even for WinForms-only applications. -->
+  <Target Name="RemoveUnusedWebView2Wpf" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
 </Project>

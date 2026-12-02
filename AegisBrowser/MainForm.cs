@@ -4,14 +4,15 @@ using CefSharp.WinForms;
 
 namespace AegisBrowser;
 
-public sealed class MainForm : Form
+public sealed partial class MainForm : Form
 {
-    private readonly TabControl tabs = new() { Dock = DockStyle.Fill };
+    private readonly TabControl tabs = new() { Dock = DockStyle.Fill, ShowToolTips = true, AccessibleName = "Browser tabs" };
     private readonly TextBox address = new() { Dock = DockStyle.Fill, AccessibleName = "Address" };
     private readonly ToolStripStatusLabel status = new() { Text = "Ready", Spring = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Button back;
     private readonly Button forward;
     private readonly Button reload;
+    private readonly PackageSmokeTrace? packageSmoke;
     private bool closing;
     private bool closeComplete;
     private readonly PrivacySession privacy;
@@ -44,6 +45,7 @@ public sealed class MainForm : Form
     internal MainForm(string profile, string? profilePath, Func<ChromiumWebBrowser, Task<double>>? zoomQuery,
         Action<string>? privacyLoadWarning = null)
     {
+        packageSmoke = PackageSmokeTrace.Create(profile);
         letterboxZoomQuery = zoomQuery ?? (browser =>
             (browser.GetBrowserHost() ?? throw new InvalidOperationException("CEF browser host unavailable.")).GetZoomLevelAsync());
         var configuration = new PrivacyConfiguration();
@@ -83,47 +85,87 @@ public sealed class MainForm : Form
                 ? "\n\nNo browser tabs will open. Disable the setting in Privacy and restart this profile."
                 : "\n\nThe existing Chromium WebRTC policy could not be restored to the default."),
             "WebRTC privacy setting could not be applied");
-        Text = $"Aegis Browser — {profile}";
-        Width = 1250;
-        Height = 850;
-        MinimumSize = new Size(750, 450);
-        var bar = new TableLayoutPanel { Dock = DockStyle.Top, Height = 40, ColumnCount = 11 };
-        for (var i = 0; i < 11; i++)
-            bar.ColumnStyles.Add(new ColumnStyle(i == 3 ? SizeType.Percent : SizeType.Absolute,
-                i == 3 ? 100 : i >= 6 ? 100 : 48));
-        back = MakeButton("←", () => Current?.Back());
-        forward = MakeButton("→", () => Current?.Forward());
-        reload = MakeButton("Reload", () => { if (Current?.IsLoading == true) Current.Stop(); else Current?.Reload(); });
+        Text = $"{PreviewStatus.Label} — Aegis Browser — {profile}";
+        DesktopStyle.Apply(this);
+        ClientSize = new(1150, 740);
+        MinimumSize = new(570, 340);
+
+        var shell = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1, RowCount = 2, Margin = Padding.Empty
+        };
+        shell.RowStyles.Add(new(SizeType.AutoSize));
+        shell.RowStyles.Add(new(SizeType.AutoSize));
+        var tabActions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new(8, 4, 8, 4),
+            WrapContents = false, AutoSize = true, BackColor = DesktopStyle.Header
+        };
+        var newTab = MakeButton("New tab", "New tab (Ctrl+T)", () => NewTab(BrowserPolicy.DiagnosticsUrl));
+        var closeTab = MakeButton("Close tab", "Close current tab (Ctrl+W)", CloseTab);
+        DesktopStyle.Button(newTab, primary: true);
+        closeTab.BackColor = SystemColors.Control;
+        tabActions.Controls.AddRange([newTab, closeTab]);
+        shell.Controls.Add(tabActions, 0, 0);
+
+        var bar = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, ColumnCount = 7, RowCount = 1, Margin = Padding.Empty, AutoSize = true,
+            Padding = new(8, 4, 8, 4), BackColor = DesktopStyle.Surface
+        };
+        for (var i = 0; i < 3; i++) bar.ColumnStyles.Add(new(SizeType.AutoSize));
+        bar.ColumnStyles.Add(new(SizeType.Percent, 100));
+        for (var i = 0; i < 3; i++) bar.ColumnStyles.Add(new(SizeType.AutoSize));
+        back = MakeButton("←", "Back (Alt+Left)", () => Current?.Back());
+        forward = MakeButton("→", "Forward (Alt+Right)", () => Current?.Forward());
+        reload = MakeButton("Reload", "Reload (F5)", () => { if (Current?.IsLoading == true) Current.Stop(); else Current?.Reload(); });
         bar.Controls.Add(back, 0, 0);
         bar.Controls.Add(forward, 1, 0);
         bar.Controls.Add(reload, 2, 0);
+        address.Dock = DockStyle.None;
+        address.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        address.Margin = new(8, 0, 8, 0);
         bar.Controls.Add(address, 3, 0);
-        bar.Controls.Add(MakeButton("+", () => NewTab(BrowserPolicy.DiagnosticsUrl)), 4, 0);
-        bar.Controls.Add(MakeButton("×", CloseTab), 5, 0);
-        bar.Controls.Add(MakeButton("Diagnostics", () => NewTab(BrowserPolicy.DiagnosticsUrl)), 6, 0);
-        bar.Controls.Add(MakeButton("DevTools", () => Current?.ShowDevTools()), 7, 0);
-        bar.Controls.Add(MakeButton("Privacy", () =>
+        bar.Controls.Add(MakeButton("Privacy", "Privacy settings", () =>
         {
             if (privacyWindow is null || privacyWindow.IsDisposed)
                 privacyWindow = new PrivacyForm(privacy, Current?.Address, config => privacy.Apply(config, privacyStore is null ? null : privacyStore.Save), cookiePolicy.Status, letterboxingAtStartup, disableWebGlAtStartup, disableRemoteFontsAtStartup, webRtcPolicy.Status);
             privacyWindow.Show(this); privacyWindow.BringToFront();
-        }), 8, 0);
-        bar.Controls.Add(MakeButton("Search", () =>
+        }), 4, 0);
+        var profiles = MakeButton("Profiles", $"Current profile: {profile}. Open browser profiles", () =>
+        {
+            var manager = new ProfileManagerForm(ProfileCatalog.DefaultRoot);
+            manager.Show(this);
+        });
+        bar.Controls.Add(profiles, 5, 0);
+        var menu = new ContextMenuStrip();
+        var more = MakeButton("More ▾", "More browser actions", () => menu.Show(bar.GetControlFromPosition(6, 0)!, new Point(0, bar.GetControlFromPosition(6, 0)!.Height)));
+        var previewStatus = menu.Items.Add("Preview security status", null, (_, _) =>
+            MessageBox.Show(this, PreviewStatus.Details, PreviewStatus.Label, MessageBoxButtons.OK, MessageBoxIcon.Information));
+        previewStatus.Name = "PreviewSecurityStatus";
+        previewStatus.AccessibleName = "Development preview security status";
+        menu.Items.Add("Diagnostics", null, (_, _) => NewTab(BrowserPolicy.DiagnosticsUrl)).Name = "OpenDiagnostics";
+        menu.Items.Add("Developer tools (F12)", null, (_, _) => Current?.ShowDevTools());
+        menu.Items.Add("Search settings", null, (_, _) =>
         {
             if (searchWindow is null || searchWindow.IsDisposed)
                 searchWindow = new SearchSettingsForm(searchSettings, settings =>
                 {
-                    searchStore?.Save(settings); // Publish only after persistence succeeds.
+                    searchStore?.Save(settings);
                     searchSettings = settings;
                     address.PlaceholderText = "Search " + SearchEngines.Get(settings.EngineId).Name + " or enter address";
                 });
             searchWindow.Show(this); searchWindow.BringToFront();
-        }), 9, 0);
-        bar.Controls.Add(MakeButton("Profiles", () =>
-        {
-            var manager = new ProfileManagerForm(ProfileCatalog.DefaultRoot);
-            manager.Show(this);
-        }), 10, 0);
+        });
+        menu.Items[^1].Name = "OpenSearchSettings";
+        more.Name = "BrowserMore";
+        more.ContextMenuStrip = menu;
+        bar.Controls.Add(more, 6, 0);
+        Disposed += (_, _) => menu.Dispose();
+        shell.Controls.Add(bar, 0, 1);
+        tabs.Margin = Padding.Empty;
+        address.Name = "BrowserAddress";
         address.AccessibleName = "Search or enter address";
         address.PlaceholderText = "Search " + SearchEngines.Get(searchSettings.EngineId).Name + " or enter address";
         address.KeyDown += (_, e) =>
@@ -134,11 +176,17 @@ public sealed class MainForm : Form
         };
         address.Leave += (_, _) => UpdateNavigation();
         var bottom = new StatusStrip();
+        bottom.Items.Add(new ToolStripStatusLabel(PreviewStatus.Label)
+        {
+            Name = "DevelopmentPreviewStatus", AccessibleName = "Development preview",
+            ToolTipText = PreviewStatus.Details
+        });
         bottom.Items.Add(new ToolStripStatusLabel($"Profile: {profile} | Permissions: ask by origin |"));
         bottom.Items.Add(status);
         Controls.Add(tabs);
-        Controls.Add(bar);
+        Controls.Add(shell);
         Controls.Add(bottom);
+        UpdateNavigation();
         tabs.SelectedIndexChanged += (_, _) =>
         {
             UpdateNavigation();
@@ -198,6 +246,8 @@ public sealed class MainForm : Form
     internal bool SubmitAddress(string input)
     {
         var result = AddressInputResolver.Resolve(input, searchSettings.EngineId);
+        packageSmoke?.Record("address_enter",
+            packageSmoke.Matches(result.Url) ? (Current is null ? "no_browser" : "fixture") : "other");
         if (result.Kind == AddressInputKind.Empty) return false;
         if (result.Kind == AddressInputKind.Rejected)
         {
@@ -208,9 +258,11 @@ public sealed class MainForm : Form
         return true;
     }
 
-    private static Button MakeButton(string text, Action action)
+    private static Button MakeButton(string text, string accessibleName, Action action)
     {
-        var button = new Button { Text = text, Dock = DockStyle.Fill, AccessibleName = text };
+        var button = new Button { Text = text, Dock = DockStyle.Fill, AccessibleName = accessibleName, AutoSize = true };
+        DesktopStyle.Button(button);
+        button.Padding = new Padding(4, 0, 4, 0);
         button.Click += (_, _) => action();
         return button;
     }
@@ -377,7 +429,14 @@ public sealed class MainForm : Form
         browser.DownloadHandler = new DenyDownloads(Report);
         browser.KeyboardHandler = new BrowserKeys(key => Post(() => HandleShortcut(key)));
         browser.AddressChanged += (_, _) => Post(() => { if (tabs.SelectedTab == page) UpdateNavigation(); });
-        browser.LoadingStateChanged += (_, _) => Post(() => { if (tabs.SelectedTab == page) UpdateNavigation(); });
+        browser.LoadingStateChanged += (_, e) => Post(() =>
+        {
+            if (tabs.SelectedTab != page) return;
+            UpdateNavigation();
+            if (packageSmoke is not null && !e.IsLoading && !browser.IsLoading &&
+                PackageSmokeTrace.IsHttpControl(browser.Address))
+                packageSmoke.Record("http_ui_settled");
+        });
         browser.TitleChanged += (_, e) => Post(() =>
         {
             if (page.IsDisposed) return;
@@ -388,6 +447,7 @@ public sealed class MainForm : Form
         browser.FrameLoadStart += (_, e) =>
         {
             if (!e.Frame.IsMain) return;
+            if (packageSmoke?.Matches(e.Url) == true) packageSmoke.Record("navigation_start");
             if (letterboxingAtStartup) Post(() =>
             {
                 if (letterboxZoomQueries.TryGetValue(browser, out var query)) query.Invalidate();
@@ -397,11 +457,13 @@ public sealed class MainForm : Form
         browser.FrameLoadEnd += (_, e) =>
         {
             if (!e.Frame.IsMain) return;
+            if (packageSmoke?.Matches(e.Url) == true) packageSmoke.Record("navigation_finish", e.HttpStatusCode.ToString());
             if (e.HttpStatusCode >= 400) Report($"HTTP {e.HttpStatusCode} from {BrowserPolicy.DisplayOrigin(e.Url)}. Reload to retry.");
             else if (e.HttpStatusCode is >= 200 and < 400) Report("Ready");
         };
         browser.LoadError += (_, e) =>
         {
+            if (e.Frame.IsMain && packageSmoke?.Matches(e.FailedUrl) == true) packageSmoke.Record("navigation_error", e.ErrorCode.ToString());
             if (e.Frame.IsMain && e.ErrorCode != CefErrorCode.Aborted) Report($"Load failed: {e.ErrorCode} at {BrowserPolicy.DisplayOrigin(e.FailedUrl)}. Reload to retry.");
         };
         page.Controls.Add(browser);
@@ -414,11 +476,18 @@ public sealed class MainForm : Form
     {
         var browser = Current;
         // Loading events must not overwrite an address the user is typing.
-        if (!address.Focused) address.Text = browser?.Address ?? "";
+        if (!address.Focused)
+        {
+            if (packageSmoke?.Matches(address.Text) == true && !packageSmoke.Matches(browser?.Address))
+                packageSmoke.Record("address_replaced");
+            address.Text = browser?.Address ?? "";
+        }
         status.Text = tabs.SelectedTab?.Tag as string ?? "Ready";
         back.Enabled = browser?.CanGoBack == true;
         forward.Enabled = browser?.CanGoForward == true;
         reload.Text = browser?.IsLoading == true ? "Stop" : "Reload";
+        reload.AccessibleName = browser?.IsLoading == true ? "Stop loading (Esc)" : "Reload (F5)";
+        reload.Enabled = browser is not null;
     }
 
     private void CloseTab()
@@ -435,7 +504,7 @@ public sealed class MainForm : Form
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData) =>
-        HandleShortcut(keyData) || base.ProcessCmdKey(ref msg, keyData);
+        (experimentalWebView ? HandleExperimentalShortcut(keyData) : HandleShortcut(keyData)) || base.ProcessCmdKey(ref msg, keyData);
 
     private bool HandleShortcut(Keys keys)
     {
