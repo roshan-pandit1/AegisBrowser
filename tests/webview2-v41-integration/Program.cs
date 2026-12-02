@@ -7,8 +7,10 @@ int count = 0;
 void Check(bool b) { count++; if (!b) throw new Exception("Check " + count + " failed"); }
 void Reject(string[] args) { try { _ = BrowserEngineSelection.Parse(args); Check(false); } catch (ArgumentException) { Check(true); } }
 var id = Guid.Parse("11111111-1111-1111-1111-111111111111");
-Check(BrowserEngineSelection.Parse([]).Engine == BrowserEngine.CefSharp);
-Check(BrowserEngineSelection.Parse(["--profile=default"]).Engine == BrowserEngine.CefSharp);
+Check(BrowserEngineSelection.Parse([]).Engine == BrowserEngine.WebView2);
+Check(BrowserEngineSelection.Parse(["--profile=default"]).Engine == BrowserEngine.WebView2);
+Check(BrowserEngineSelection.Parse(["--engine=cef-legacy"]).Engine == BrowserEngine.CefSharp);
+Check(BrowserEngineSelection.Parse(["--engine=cef-legacy", "--profile=default"]).Engine == BrowserEngine.CefSharp);
 var chosen = BrowserEngineSelection.Parse(["--engine=webview2", "--qualification-profile=" + id]);
 Check(chosen.Engine == BrowserEngine.WebView2Qualification && chosen.QualificationProfile == id);
 var mainExperiment = BrowserEngineSelection.Parse(["--engine=webview2-main", "--qualification-profile=" + id]);

@@ -25,7 +25,7 @@ public static class ExperimentalProxyCapabilities
                                       ExperimentalProxyCapability.UnauthenticatedSocks5PreferenceConstruction |
                                       ExperimentalProxyCapability.SingleAttemptHttpBasicFixtureHandler,
                                       ExperimentalProxyEvidence.CefFixtureOnly, false),
-        BrowserEngine.WebView2Qualification or BrowserEngine.WebView2MainExperimental =>
+        BrowserEngine.WebView2 or BrowserEngine.WebView2Qualification or BrowserEngine.WebView2MainExperimental =>
             new(ExperimentalProxyCapability.None, ExperimentalProxyEvidence.NotEstablished, false),
         _ => throw new ArgumentOutOfRangeException(nameof(engine))
     };
