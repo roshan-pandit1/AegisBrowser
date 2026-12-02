@@ -32,20 +32,39 @@ internal static class Program
                 return;
             }
             var root = ProfileCatalog.DefaultRoot;
-            // The manager is a regular WinForms window; it never initializes CEF or holds a profile lease.
-            if (args.Length == 1 && args[0].Equals("--profiles", StringComparison.OrdinalIgnoreCase))
+            // The manager is a regular WinForms window; it never initializes WebView2/CEF or holds a profile lease.
+            if (selection.CefArguments.Length == 1 && selection.CefArguments[0].Equals("--profiles", StringComparison.OrdinalIgnoreCase))
             {
                 using var manager = new ProfileManagerForm(root);
                 Application.Run(manager);
                 return;
             }
-            var profile = BrowserPolicy.ReadProfile(args);
+            var profile = BrowserPolicy.ReadProfile(selection.CefArguments);
             var path = BrowserPolicy.ProfilePath(root, profile);
             ProfileRepository.CheckSafeProfilePath(root, profile);
             lease = new ProfileLease(path);
             ProfileSettingsTransactions.EnsureNoPending(root, profile);
             var definition = new ProfileRepository(root).GetOrMigrate(profile, lease);
             new ProxyRepository(root).EnsureRuntimeReady(definition, lease);
+            _ = new PrivacySettingsStore(path, requireExistingDirectory: true).Load();
+
+            if (selection.Engine == BrowserEngine.WebView2)
+            {
+                WebView2QualificationPolicy.RejectRuntimeOverrides(Environment.GetEnvironmentVariables().Keys.Cast<string>());
+                var runtime = WebView2RuntimeProbe.CheckInstalledEvergreenRuntime();
+                if (!runtime.IsAvailable)
+                {
+                    MessageBox.Show(runtime.UserMessage, "Microsoft Edge WebView2 Runtime Required",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    Environment.ExitCode = 1;
+                    return;
+                }
+                var webView2Folder = WebView2StandardProfile.PrepareUserDataFolder(root, profile, lease);
+                using var webViewWindow = new MainForm(profile, path, webView2Folder, lease, runtime.Version!);
+                Application.Run(webViewWindow);
+                return;
+            }
+
             var settings = new CefSettings
             {
                 RootCachePath = path,
@@ -64,7 +83,7 @@ internal static class Program
             using var context = Cef.GetGlobalRequestContext();
             if (!context.RegisterSchemeHandlerFactory("https", "aegis-diagnostics.invalid", new DiagnosticsFactory()))
                 throw new InvalidOperationException("Could not register local diagnostics.");
-            using var window = new MainForm(profile, path);
+            using var window = new MainForm(profile, path, lease);
             Application.Run(window);
         }
         catch (Exception ex)

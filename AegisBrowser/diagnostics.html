@@ -13,8 +13,13 @@
 <small>AEGIS BROWSER / LOCAL DIAGNOSTICS</small>
 <h1>What this browser exposes</h1>
 <p>This embedded page reads browser properties locally. It makes no network requests and stores no report. Values are observations, not an anonymity score. Profiles separate stored browsing data; they do not change your device or network identity.</p>
-<p>Supported secure same-origin camera, microphone, location and notification requests use Chromium consent prompts. Other permissions, screen capture and downloads are denied. This page requests no permissions.</p>
+<p>Supported secure same-origin camera, microphone, location, notification and clipboard requests use native Chromium consent prompts. Other permissions, screen capture and downloads are denied. This page requests no permissions.</p>
 <button id="refresh">Refresh report</button>
+<section aria-labelledby="engine-title">
+<h2 id="engine-title">Active engine &amp; profile boundary</h2>
+<p>Shows the active browser engine, renderer sandboxing posture, profile storage isolation, and startup policy state supplied locally by Aegis Browser.</p>
+<pre id="engine-state" aria-live="polite">Reading local engine boundary…</pre>
+</section>
 <section aria-labelledby="exposure-title">
 <h2 id="exposure-title">Local fingerprint exposure audit</h2>
 <p>This checks which browser APIs are present, without creating a fingerprint hash, requesting permissions, or sending data anywhere. Availability does not mean a site has actually accessed an API, and the report is not an anonymity or security-bypass score.</p>
@@ -23,6 +28,7 @@
 </section>
 <h2>Current browser values</h2>
 <pre id="result" aria-live="polite">Collecting local observations…</pre>
+<script id="aegis-engine-metadata" type="application/json">{"engine":"CefSharp Legacy (Unsandboxed)","rendererSandboxed":false,"runtimeVersion":"CEF 154.0.340","profile":"legacy","userDataIsolation":"Legacy CEF profile root","privacyMode":"Standard","trackingPrevention":"Aegis ABP network filter","viewportLetterboxing":false,"webGlRestricted":false,"remoteFontsBlocked":false,"downloadsPolicy":"Denied (DenyDownloads)","proxyBoundary":"Fail-closed for required-proxy profiles"}</script>
 <script>
 'use strict';
 const read = fn => { try { return fn() ?? 'not exposed'; } catch { return 'unavailable'; } };
@@ -33,6 +39,8 @@ const present = test => {
   catch { return 'Unavailable'; }
 };
 function report() {
+  const engineMeta = read(() => JSON.parse(document.querySelector('#aegis-engine-metadata')?.textContent || '{}'));
+  document.querySelector('#engine-state').textContent = JSON.stringify(engineMeta, null, 2);
   const surfaces = {
     'Canvas 2D': present(() => typeof HTMLCanvasElement !== 'undefined'),
     'WebGL': present(() => typeof WebGLRenderingContext !== 'undefined'),

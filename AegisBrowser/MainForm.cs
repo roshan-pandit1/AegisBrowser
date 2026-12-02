@@ -55,7 +55,8 @@ public sealed partial class MainForm : Form
     internal MainForm(string profile, string profilePath, ProfileLease lease) : this(profile, profilePath, null, null, lease) { }
 
     internal MainForm(string profile, string? profilePath, Func<ChromiumWebBrowser, Task<double>>? zoomQuery,
-        Action<string>? privacyLoadWarning = null, ProfileLease? bookmarkLease = null)
+        Action<string>? privacyLoadWarning = null, ProfileLease? bookmarkLease = null,
+        string? webView2UserDataFolder = null, string? webView2RuntimeVersion = null)
     {
         historyTracker = new HistoryNavigationTracker(sessionHistory);
         if (profilePath is not null && bookmarkLease is not null)
@@ -82,10 +83,25 @@ public sealed partial class MainForm : Form
         letterboxingAtStartup = configuration.LetterboxWebContent;
         disableWebGlAtStartup = configuration.DisableWebGl;
         disableRemoteFontsAtStartup = configuration.DisableRemoteFonts;
-        cookiePolicy = ThirdPartyCookiePolicy.ApplyAtStartup(configuration.BlockThirdPartyCookies);
-        cookiePolicyBlocksTabs = ThirdPartyCookiePolicy.PreventBrowsing(configuration.BlockThirdPartyCookies, cookiePolicy);
-        webRtcPolicy = WebRtcPrivacyPolicy.ApplyAtStartup(configuration.RestrictWebRtcNonProxiedUdp);
-        webRtcPolicyBlocksTabs = WebRtcPrivacyPolicy.PreventBrowsing(configuration.RestrictWebRtcNonProxiedUdp, webRtcPolicy);
+        if (webView2UserDataFolder is not null)
+        {
+            standardWebView = true;
+            standardProfileName = profile;
+            standardWebViewFolder = webView2UserDataFolder;
+            standardWebViewVersion = webView2RuntimeVersion ?? "Evergreen";
+            var webViewSurface = WebView2ParityPolicy.BuildPrivacySurfaceSummary(configuration);
+            cookiePolicy = new(true, webViewSurface.CookiePolicyStatus, null);
+            cookiePolicyBlocksTabs = false;
+            webRtcPolicy = new(true, webViewSurface.WebRtcPolicyStatus, null);
+            webRtcPolicyBlocksTabs = false;
+        }
+        else
+        {
+            cookiePolicy = ThirdPartyCookiePolicy.ApplyAtStartup(configuration.BlockThirdPartyCookies);
+            cookiePolicyBlocksTabs = ThirdPartyCookiePolicy.PreventBrowsing(configuration.BlockThirdPartyCookies, cookiePolicy);
+            webRtcPolicy = WebRtcPrivacyPolicy.ApplyAtStartup(configuration.RestrictWebRtcNonProxiedUdp);
+            webRtcPolicyBlocksTabs = WebRtcPrivacyPolicy.PreventBrowsing(configuration.RestrictWebRtcNonProxiedUdp, webRtcPolicy);
+        }
         if (privacyWarning is not null) Shown += (_, _) =>
         {
             var message = privacyWarning + "\n\nNo browser tabs will open until the settings are repaired or renamed and this profile is restarted. " +
@@ -135,9 +151,21 @@ public sealed partial class MainForm : Form
         for (var i = 0; i < 3; i++) bar.ColumnStyles.Add(new(SizeType.AutoSize));
         bar.ColumnStyles.Add(new(SizeType.Percent, 100));
         for (var i = 0; i < 4; i++) bar.ColumnStyles.Add(new(SizeType.AutoSize));
-        back = MakeButton("←", "Back (Alt+Left)", () => Current?.Back());
-        forward = MakeButton("→", "Forward (Alt+Right)", () => Current?.Forward());
-        reload = MakeButton("Reload", "Reload (F5)", () => { if (Current?.IsLoading == true) Current.Stop(); else Current?.Reload(); });
+        back = MakeButton("←", "Back (Alt+Left)", () => { if (standardWebView) StandardWebViewCurrent?.Back(); else Current?.Back(); });
+        forward = MakeButton("→", "Forward (Alt+Right)", () => { if (standardWebView) StandardWebViewCurrent?.Forward(); else Current?.Forward(); });
+        reload = MakeButton("Reload", "Reload (F5)", () =>
+        {
+            if (standardWebView)
+            {
+                if (StandardWebViewCurrent?.IsLoading == true) StandardWebViewCurrent.Stop();
+                else StandardWebViewCurrent?.Reload();
+            }
+            else
+            {
+                if (Current?.IsLoading == true) Current.Stop();
+                else Current?.Reload();
+            }
+        });
         bar.Controls.Add(back, 0, 0);
         bar.Controls.Add(forward, 1, 0);
         bar.Controls.Add(reload, 2, 0);
@@ -155,8 +183,13 @@ public sealed partial class MainForm : Form
         Disposed += (_, _) => bookmarkTip.Dispose();
         bar.Controls.Add(MakeButton("Privacy", "Privacy settings", () =>
         {
+            var activeAddress = standardWebView ? StandardWebViewCurrent?.Address : Current?.Address;
             if (privacyWindow is null || privacyWindow.IsDisposed)
-                privacyWindow = new PrivacyForm(privacy, Current?.Address, config => privacy.Apply(config, privacyStore is null ? null : privacyStore.Save), cookiePolicy.Status, letterboxingAtStartup, disableWebGlAtStartup, disableRemoteFontsAtStartup, webRtcPolicy.Status);
+                privacyWindow = new PrivacyForm(privacy, activeAddress, config =>
+                {
+                    privacy.Apply(config, privacyStore is null ? null : privacyStore.Save);
+                    if (standardWebView) RefreshStandardWebView2Privacy();
+                }, cookiePolicy.Status, letterboxingAtStartup, disableWebGlAtStartup, disableRemoteFontsAtStartup, webRtcPolicy.Status);
             privacyWindow.Show(this); privacyWindow.BringToFront();
         }), 5, 0);
         var profiles = MakeButton("Profiles", $"Current profile: {profile}. Open browser profiles", () =>
@@ -172,7 +205,7 @@ public sealed partial class MainForm : Form
         previewStatus.Name = "PreviewSecurityStatus";
         previewStatus.AccessibleName = "Development preview security status";
         menu.Items.Add("Diagnostics", null, (_, _) => NewTab(BrowserPolicy.DiagnosticsUrl)).Name = "OpenDiagnostics";
-        menu.Items.Add("Developer tools (F12)", null, (_, _) => Current?.ShowDevTools());
+        menu.Items.Add("Developer tools (F12)", null, (_, _) => { if (standardWebView) StandardWebViewCurrent?.ShowDevTools(); else Current?.ShowDevTools(); });
         menu.Items.Add("Search settings", null, (_, _) =>
         {
             if (searchWindow is null || searchWindow.IsDisposed)
@@ -214,7 +247,8 @@ public sealed partial class MainForm : Form
             Name = "DevelopmentPreviewStatus", AccessibleName = "Development preview",
             ToolTipText = PreviewStatus.Details
         });
-        bottom.Items.Add(new ToolStripStatusLabel($"Profile: {profile} | Permissions: ask by origin |"));
+        var engineSummary = standardWebView ? $"WebView2 ({standardWebViewVersion}) · Sandboxed |" : "";
+        bottom.Items.Add(new ToolStripStatusLabel($"Profile: {profile} | {(string.IsNullOrEmpty(engineSummary) ? "" : engineSummary + " ")}Permissions: ask by origin |"));
         bottom.Items.Add(status);
         Controls.Add(tabs);
         Controls.Add(shell);
@@ -230,7 +264,7 @@ public sealed partial class MainForm : Form
         {
             UpdateNavigation();
             UpdateBookmarkStar();
-            if (letterboxingAtStartup)
+            if (letterboxingAtStartup && !standardWebView)
             {
                 // A result captured before a tab was backgrounded may no
                 // longer reflect its current origin or zoom when reselected.
@@ -240,7 +274,7 @@ public sealed partial class MainForm : Form
                 RefreshLetterboxZoom();
             }
         };
-        if (letterboxingAtStartup)
+        if (letterboxingAtStartup && !standardWebView)
         {
             // CEF has no zoom-changed event in this binding. Poll only the
             // selected live browser, without blocking the WinForms or CEF UI thread.
@@ -258,6 +292,7 @@ public sealed partial class MainForm : Form
         Shown += (_, _) => NewTab(BrowserPolicy.DiagnosticsUrl);
         FormClosing += (_, e) =>
         {
+            if (standardWebView) { OnStandardWebView2Closing(e); return; }
             if (closeComplete) return;
             e.Cancel = true;
             if (closing) return;
@@ -289,15 +324,17 @@ public sealed partial class MainForm : Form
     internal bool SubmitAddress(string input)
     {
         var result = AddressInputResolver.Resolve(input, searchSettings.EngineId);
+        var hasBrowser = standardWebView ? StandardWebViewCurrent is not null : Current is not null;
         packageSmoke?.Record("address_enter",
-            packageSmoke.Matches(result.Url) ? (Current is null ? "no_browser" : "fixture") : "other");
+            packageSmoke.Matches(result.Url) ? (!hasBrowser ? "no_browser" : "fixture") : "other");
         if (result.Kind == AddressInputKind.Empty) return false;
         if (result.Kind == AddressInputKind.Rejected)
         {
             status.Text = "Address rejected. Use HTTP(S), aegis:diagnostics or about:blank; credentials and other schemes are not supported.";
             return false;
         }
-        Current?.Load(result.Url!);
+        if (standardWebView) StandardWebViewCurrent?.Navigate(result.Url!);
+        else Current?.Load(result.Url!);
         return true;
     }
 
@@ -400,6 +437,7 @@ public sealed partial class MainForm : Form
 
     private void NewTab(string url)
     {
+        if (standardWebView) { NewStandardWebView2Tab(url); return; }
         if (closing) return;
         if (privacyLoadBlocksTabs)
         {
@@ -528,6 +566,23 @@ public sealed partial class MainForm : Form
 
     private void UpdateNavigation()
     {
+        if (standardWebView)
+        {
+            var webViewTab = StandardWebViewCurrent;
+            if (!address.Focused)
+            {
+                if (packageSmoke?.Matches(address.Text) == true && !packageSmoke.Matches(webViewTab?.Address))
+                    packageSmoke.Record("address_replaced");
+                address.Text = webViewTab?.Address ?? "";
+            }
+            status.Text = tabs.SelectedTab?.Tag as string ?? "Ready";
+            back.Enabled = webViewTab?.CanGoBack == true;
+            forward.Enabled = webViewTab?.CanGoForward == true;
+            reload.Text = webViewTab?.IsLoading == true ? "Stop" : "Reload";
+            reload.AccessibleName = webViewTab?.IsLoading == true ? "Stop loading (Esc)" : "Reload (F5)";
+            reload.Enabled = webViewTab is not null;
+            return;
+        }
         var browser = Current;
         // Loading events must not overwrite an address the user is typing.
         if (!address.Focused)
@@ -546,6 +601,7 @@ public sealed partial class MainForm : Form
 
     private void CloseTab()
     {
+        if (standardWebView) { CloseStandardWebView2Tab(); return; }
         if (tabs.SelectedTab is not { } page) return;
         var browser = Current!;
         if (!retiring.Add(page)) return;
@@ -627,11 +683,11 @@ public sealed partial class MainForm : Form
                 break;
             case Keys.Control | Keys.T: NewTab(BrowserPolicy.DiagnosticsUrl); break;
             case Keys.Control | Keys.W: CloseTab(); break;
-            case Keys.F12: Current?.ShowDevTools(); break;
-            case Keys.F5: Current?.Reload(); break;
-            case Keys.Escape: Current?.Stop(); break;
-            case Keys.Alt | Keys.Left: Current?.Back(); break;
-            case Keys.Alt | Keys.Right: Current?.Forward(); break;
+            case Keys.F12: if (standardWebView) StandardWebViewCurrent?.ShowDevTools(); else Current?.ShowDevTools(); break;
+            case Keys.F5: if (standardWebView) StandardWebViewCurrent?.Reload(); else Current?.Reload(); break;
+            case Keys.Escape: if (standardWebView) StandardWebViewCurrent?.Stop(); else Current?.Stop(); break;
+            case Keys.Alt | Keys.Left: if (standardWebView) StandardWebViewCurrent?.Back(); else Current?.Back(); break;
+            case Keys.Alt | Keys.Right: if (standardWebView) StandardWebViewCurrent?.Forward(); else Current?.Forward(); break;
             case Keys.Control | Keys.Tab:
                 if (tabs.TabCount > 0) tabs.SelectedIndex = (tabs.SelectedIndex + 1) % tabs.TabCount;
                 break;
