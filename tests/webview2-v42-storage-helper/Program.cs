@@ -32,6 +32,26 @@ var unsupported = mechanisms.ToDictionary(x => x, x => new { status = x == "serv
 Check(Parse(source, JsonSerializer.Serialize(new { id = requestId.ToString("D"), status = "ok", result = unsupported }), WebView2StorageProbe.Operation.Write, out var unsupportedResult) && unsupportedResult!.Observations.Single(x => x.Mechanism == "serviceWorker").Status == "UNSUPPORTED", "worker unsupported preserved");
 var badUnsupported = mechanisms.ToDictionary(x => x, x => new { status = x == "httpOnlyCookie" ? "UNSUPPORTED" : "POSITIVE_CONTROL_PASS" });
 Check(!Parse(source, JsonSerializer.Serialize(new { id = requestId.ToString("D"), status = "ok", result = badUnsupported }), WebView2StorageProbe.Operation.Write, out _), "unexpected unsupported refused");
+foreach (var entry in new[] {
+    ("registration", WebView2StorageProbe.WorkerFailureStage.Registration),
+    ("lookup", WebView2StorageProbe.WorkerFailureStage.Lookup),
+    ("activation", WebView2StorageProbe.WorkerFailureStage.Activation),
+    ("messaging", WebView2StorageProbe.WorkerFailureStage.Messaging),
+    ("worker_execution", WebView2StorageProbe.WorkerFailureStage.WorkerExecution) })
+{
+    var staged = mechanisms.ToDictionary(x => x, x => x == "serviceWorker"
+        ? (object)new { status = "ERROR", failureStage = entry.Item1 } : new { status = "POSITIVE_CONTROL_PASS" });
+    var stagedJson = JsonSerializer.Serialize(new { id = requestId.ToString("D"), status = "ok", result = staged });
+    Check(Parse(source, stagedJson, WebView2StorageProbe.Operation.Write, out var stageReport) &&
+        stageReport!.Observations.Single(x => x.Mechanism == "serviceWorker").FailureStage == entry.Item2,
+        "allowlisted worker failure stage");
+    Check(!Parse(source, stagedJson.Replace(entry.Item1, "https://private.invalid/secret"), WebView2StorageProbe.Operation.Write, out _),
+        "arbitrary worker failure stage rejected");
+}
+var wrongStage = mechanisms.ToDictionary(x => x, x => x == "cookie"
+    ? (object)new { status = "ERROR", failureStage = "registration" } : new { status = "POSITIVE_CONTROL_PASS" });
+Check(!Parse(source, JsonSerializer.Serialize(new { id = requestId.ToString("D"), status = "ok", result = wrongStage }), WebView2StorageProbe.Operation.Write, out _),
+    "stage refused for other mechanism");
 bool Respond(string? uri, string? method, WebView2StorageProbe.Operation op, Guid value, string? cookie, out WebView2StorageResources.Response? r) => WebView2StorageResources.TryRespond(uri, method, op, value, cookie, out r);
 Check(Respond(WebView2StorageResources.WriteUrl, "GET", WebView2StorageProbe.Operation.Write, marker, null, out var set) && set!.StatusCode == 200 && set.Headers.Contains("HttpOnly;", StringComparison.Ordinal) && set.Headers.Contains("Secure;", StringComparison.Ordinal), "fixed HttpOnly response");
 Check(!Respond(WebView2StorageResources.WriteUrl, "GET", WebView2StorageProbe.Operation.Inspect, marker, null, out _), "inspect cannot write cookie");

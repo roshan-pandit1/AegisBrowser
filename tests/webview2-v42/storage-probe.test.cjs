@@ -6,7 +6,7 @@ const { MessageChannel } = require('node:worker_threads');
 // These mocks test probe bookkeeping only. They do not model WebView2 storage.
 const source = fs.readFileSync('scripts/webview2-v42/storage-probe.js', 'utf8');
 function profile() { return { local: new Map(), cookies: new Map(), databases: new Map(), caches: new Map(), httpOnly: null, workerValue: null, workerRegistered: false }; }
-function openPage(p, session = new Map(), workerSupported = true) {
+function openPage(p, session = new Map(), workerSupported = true, workerFailure = null) {
   const store = m => ({ getItem: k => m.has(k) ? m.get(k) : null, setItem: (k,v) => m.set(k,v) });
   const document = {};
   Object.defineProperty(document, 'cookie', {
@@ -40,12 +40,20 @@ function openPage(p, session = new Map(), workerSupported = true) {
     throw new Error('Unexpected synthetic request');
   };
   const worker = { postMessage(message, ports) {
+    if (workerFailure === 'messaging') throw new Error('sensitive exception text must not escape');
+    if (workerFailure === 'worker_execution') { ports[0].postMessage({error:true}); return; }
     if (message.action === 'write') p.workerValue = message.marker;
     ports[0].postMessage({exists:p.workerValue !== null,matches:p.workerValue === message.marker});
   }};
   const navigator = workerSupported ? {serviceWorker: {
-    async register() { p.workerRegistered=true; return {active:worker}; },
-    async getRegistration() { return p.workerRegistered ? {active:worker} : undefined; }
+    async register() {
+      if (workerFailure === 'registration') throw new Error('sensitive registration detail');
+      p.workerRegistered=true; return workerFailure === 'activation' ? {} : {active:worker};
+    },
+    async getRegistration() {
+      if (workerFailure === 'lookup') throw new Error('sensitive lookup detail');
+      return p.workerRegistered ? {active:worker} : undefined;
+    }
   }} : {};
   const context = { document, indexedDB, caches, Response, fetch, navigator, MessageChannel, localStorage: store(p.local), sessionStorage: store(session) };
   vm.runInNewContext(source, context);
@@ -69,6 +77,16 @@ function openPage(p, session = new Map(), workerSupported = true) {
   for (const mechanism of ['cookie','httpOnlyCookie','localStorage','indexedDB','cacheStorage','serviceWorker']) assert.equal(freshTab[mechanism].matches,true);
   const unsupported = await openPage(profile(),new Map(),false).writeWithPositiveControls(markerA);
   assert.equal(unsupported.serviceWorker.status,'UNSUPPORTED');
+  for (const stage of ['registration','activation','messaging','worker_execution']) {
+    const failed = (await openPage(profile(),new Map(),true,stage).writeWithPositiveControls(markerA)).serviceWorker;
+    assert.equal(failed.status,'ERROR');
+    assert.equal(failed.failureStage,stage);
+    assert.equal(Object.keys(failed).length,2);
+    assert.equal(JSON.stringify(failed).includes('sensitive'),false);
+  }
+  const lookup = (await openPage(profile(),new Map(),true,'lookup').inspectForMarker(markerA)).serviceWorker;
+  assert.equal(lookup.status,'ERROR');
+  assert.equal(lookup.failureStage,'lookup');
   await assert.rejects(a1.writeWithPositiveControls('invalid'));
   console.log('PASS: storage probe mock bookkeeping; not browser storage evidence.');
 })().catch(err => { console.error(err); process.exitCode=1; });

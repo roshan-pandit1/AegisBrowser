@@ -59,14 +59,55 @@ public sealed class EnforcementOwnershipJournal : IDisposable
     private static readonly byte[] Magic = "AEGIS-WFP-OWNERSHIP-2\n"u8.ToArray();
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private readonly FileStream file;
+    private readonly EnforcementJournalPathGuard? pathGuard;
     private readonly byte[] key;
     private readonly object gate = new();
     private bool disposed;
     private bool poisoned;
     private EnforcementJournalSnapshot snapshot;
 
-    private EnforcementOwnershipJournal(FileStream file, byte[] key, EnforcementJournalSnapshot snapshot)
-    { this.file = file; this.key = key; this.snapshot = snapshot; }
+    private EnforcementOwnershipJournal(FileStream file, byte[] key, EnforcementJournalSnapshot snapshot,
+        EnforcementJournalPathGuard? pathGuard = null)
+    { this.file = file; this.key = key; this.snapshot = snapshot; this.pathGuard = pathGuard; }
+
+    // Opt-in Windows path strengthening only; not a substitute for a trusted
+    // service-owned ACL, independent anchor, authentication or WFP scope.
+    public static EnforcementOwnershipJournal CreateGuarded(string root, EnforcementOwnershipIdentity identity, byte[] authenticationKey)
+    {
+        ArgumentNullException.ThrowIfNull(identity); identity.Validate();
+        byte[] key = CopyKey(authenticationKey);
+        EnforcementJournalPathGuard? guard = null;
+        try
+        {
+            guard = EnforcementJournalPathGuard.Open(root, identity.OwnerId, true);
+            var file = guard.File;
+            file.Write(Magic); file.Flush(true);
+            var initial = new EnforcementJournalSnapshot(identity, OwnershipPhase.Prepared, 0, new string('0', 64), 0, 0, 0, 0);
+            var journal = new EnforcementOwnershipJournal(file, key, initial, guard);
+            journal.Append(OwnershipPhase.Prepared);
+            return journal;
+        }
+        catch { guard?.Dispose(); CryptographicOperations.ZeroMemory(key); throw; }
+    }
+
+    public static EnforcementOwnershipJournal OpenGuarded(string root, EnforcementOwnershipIdentity expected,
+        byte[] authenticationKey, EnforcementJournalAnchor trustedAnchor)
+    {
+        ArgumentNullException.ThrowIfNull(expected); expected.Validate();
+        if (trustedAnchor.Sequence < 1 || !TryDigest(trustedAnchor.HeadSha256, out _))
+            throw new ArgumentException("An independent durable journal anchor is required.");
+        byte[] key = CopyKey(authenticationKey);
+        EnforcementJournalPathGuard? guard = null;
+        try
+        {
+            guard = EnforcementJournalPathGuard.Open(root, expected.OwnerId, false);
+            var current = ReadAll(guard.File, key, expected);
+            if (current.Sequence != trustedAnchor.Sequence || !FixedHexEquals(current.HeadSha256, trustedAnchor.HeadSha256))
+                throw new IOException("Ownership journal does not match the independent anchor.");
+            return new(guard.File, key, current, guard);
+        }
+        catch { guard?.Dispose(); CryptographicOperations.ZeroMemory(key); throw; }
+    }
 
     public EnforcementJournalSnapshot Snapshot
     {
@@ -152,7 +193,8 @@ public sealed class EnforcementOwnershipJournal : IDisposable
         {
             if (disposed) return;
             disposed = true;
-            try { file.Dispose(); } finally { CryptographicOperations.ZeroMemory(key); }
+            try { if (pathGuard is null) file.Dispose(); else pathGuard.Dispose(); }
+            finally { CryptographicOperations.ZeroMemory(key); }
         }
     }
 

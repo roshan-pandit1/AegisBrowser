@@ -37,6 +37,8 @@ public sealed partial class MainForm
     private int? experimentalProxyUpstreamPort;
     private readonly int? experimentalInitialProxyPort;
     private readonly int? experimentalProxyDestinationPort;
+    private readonly IPAddress experimentalProxyListenerAddress = IPAddress.Loopback;
+    private readonly IPAddress experimentalProxyDestinationAddress = IPAddress.Loopback;
     private readonly int? experimentalAlternateProxyPort;
     private readonly Guid experimentalProfileId;
     private SyntheticProxySettings? experimentalProxySettings;
@@ -68,6 +70,8 @@ public sealed partial class MainForm
         experimentalCloseGate = new SemaphoreSlim(1, 1);
         var upstreamPortText = Environment.GetEnvironmentVariable("AEGIS_EXPERIMENTAL_PROXY_UPSTREAM_PORT");
         var destinationPortText = Environment.GetEnvironmentVariable("AEGIS_EXPERIMENTAL_PROXY_DESTINATION_PORT");
+        experimentalProxyListenerAddress = ExperimentalProxyLoopbackOptions.Address(Environment.GetEnvironmentVariable("AEGIS_EXPERIMENTAL_PROXY_GATEWAY_IPV6"));
+        experimentalProxyDestinationAddress = ExperimentalProxyLoopbackOptions.Address(Environment.GetEnvironmentVariable("AEGIS_EXPERIMENTAL_PROXY_DESTINATION_IPV6"));
         if (destinationPortText is not null)
         {
             if (!int.TryParse(destinationPortText, NumberStyles.None, CultureInfo.InvariantCulture, out var destinationPort) || destinationPort is < 1 or > 65535)
@@ -251,9 +255,9 @@ public sealed partial class MainForm
                         if (closing || closeComplete) return;
                         var draft = new ProxyDraft(ProxyProtocol.Http, "127.0.0.1", upstream, false, null, "Local fixture", true);
                         experimentalProxyGeneration = experimentalProxyState!.Begin(draft, false).Generation;
-                        candidate = LoopbackProxyGateway.Start(draft, [new IPEndPoint(IPAddress.Loopback, destination)]);
+                        candidate = LoopbackProxyGateway.Start(draft, [new IPEndPoint(experimentalProxyDestinationAddress, destination)], listenAddress: experimentalProxyListenerAddress);
                         var health = await ExperimentalProxyHealthProbe.CheckAsync(candidate,
-                            new IPEndPoint(IPAddress.Loopback, destination), TimeSpan.FromSeconds(5), CancellationToken.None);
+                            new IPEndPoint(experimentalProxyDestinationAddress, destination), TimeSpan.FromSeconds(5), CancellationToken.None);
                         if (closing || health.Outcome != ExperimentalProxyProbeOutcome.ResponseObserved || health.HttpStatus is not (>= 200 and < 400))
                         {
                             experimentalProxyState.GatewayFailed(experimentalProxyGeneration, ExperimentalProxyReason.GatewayUnavailable);
@@ -455,9 +459,11 @@ public sealed partial class MainForm
         if (experimentalLifetimeHosts.Count >= MaxExperimentalLifetimeHosts)
         { status.Text = "Browser process observations are at capacity; close the window before creating more tabs."; return null; }
         var page = new TabPage("Initializing");
-        var proxyPort = experimentalProxyGateway?.Endpoint.Port;
-        var proxyArguments = proxyPort is int port ? $"--proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback>" : null;
-        var proxyTarget = experimentalProxyDestinationPort is int destination ? $"http://127.0.0.1:{destination}/" : null;
+        var gatewayEndpoint = experimentalProxyGateway?.Endpoint;
+        var proxyArguments = gatewayEndpoint is not null
+            ? $"--proxy-server={new UriBuilder(Uri.UriSchemeHttp, gatewayEndpoint.Address.ToString(), gatewayEndpoint.Port).Uri.GetLeftPart(UriPartial.Authority)} --proxy-bypass-list=<-loopback>" : null;
+        var proxyTarget = experimentalProxyDestinationPort is int destination
+            ? new UriBuilder(Uri.UriSchemeHttp, experimentalProxyDestinationAddress.ToString(), destination, "/").Uri.AbsoluteUri : null;
         var host = new WebView2QualificationHost(experimentalFolder, experimentalJournal, ++experimentalHostId, mainShell: true,
             proxyArguments, proxyTarget, () => !experimentalProxyTransition && (!experimentalProxyRequired || ExperimentalProxyIsActive()));
         host.AcceleratorRequested += HandleExperimentalAccelerator;
@@ -602,7 +608,7 @@ public sealed partial class MainForm
         experimentalHealthBlocked = false;
         experimentalHealthStatus = "Awaiting periodic check";
         experimentalHealthMonitor = ExperimentalProxyHealthMonitor.Start(gateway,
-            new IPEndPoint(IPAddress.Loopback, destination), generation, observation =>
+            new IPEndPoint(experimentalProxyDestinationAddress, destination), generation, observation =>
             {
                 try
                 {
@@ -701,7 +707,7 @@ public sealed partial class MainForm
             throw new NotSupportedException("Only a separately configured loopback fixture and literal loopback upstream are supported.");
         using var credentials = selected.Settings.AuthenticationRequired
             ? SyntheticProxyCredentialBinding.Create(settings, selected) : null;
-        return LoopbackProxyGateway.StartBound(selected, [new IPEndPoint(IPAddress.Loopback, destination)], credentials);
+        return LoopbackProxyGateway.StartBound(selected, [new IPEndPoint(experimentalProxyDestinationAddress, destination)], credentials, listenAddress: experimentalProxyListenerAddress);
     }
 
     private async Task<string> TestSavedExperimentalProxyAsync(ProxyConfiguration selected)
@@ -710,7 +716,7 @@ public sealed partial class MainForm
         {
             await using var candidate = StartSavedExperimentalGateway(selected);
             var result = await ExperimentalProxyHealthProbe.CheckAsync(candidate,
-                new IPEndPoint(IPAddress.Loopback, experimentalProxyDestinationPort!.Value), TimeSpan.FromSeconds(5), CancellationToken.None);
+                new IPEndPoint(experimentalProxyDestinationAddress, experimentalProxyDestinationPort!.Value), TimeSpan.FromSeconds(5), CancellationToken.None);
             return result.Outcome == ExperimentalProxyProbeOutcome.ResponseObserved && result.HttpStatus is >= 200 and < 400
                 ? "Controlled fixture response observed. Route and containment are not independently verified."
                 : "Fixture response was unsuccessful or unavailable; no route was verified.";
@@ -780,7 +786,7 @@ public sealed partial class MainForm
             if (generation.State != ExperimentalProxyState.Connecting) return "Saved proxy is invalid or credentials are unavailable; navigation remains blocked.";
             candidate = StartSavedExperimentalGateway(selected);
             var health = await ExperimentalProxyHealthProbe.CheckAsync(candidate,
-                new IPEndPoint(IPAddress.Loopback, experimentalProxyDestinationPort!.Value), TimeSpan.FromSeconds(5), CancellationToken.None);
+                new IPEndPoint(experimentalProxyDestinationAddress, experimentalProxyDestinationPort!.Value), TimeSpan.FromSeconds(5), CancellationToken.None);
             if (health.Outcome != ExperimentalProxyProbeOutcome.ResponseObserved || health.HttpStatus is not (>= 200 and < 400))
             {
                 experimentalProxyState.GatewayFailed(experimentalProxyGeneration, ExperimentalProxyReason.GatewayUnavailable);
@@ -843,9 +849,9 @@ public sealed partial class MainForm
             var next = current == alternate ? experimentalInitialProxyPort!.Value : alternate;
             var draft = new ProxyDraft(ProxyProtocol.Http, "127.0.0.1", next, false, null, "Local fixture", true);
             experimentalProxyGeneration = experimentalProxyState.Begin(draft, false).Generation;
-            experimentalProxyGateway = LoopbackProxyGateway.Start(draft, [new IPEndPoint(IPAddress.Loopback, destination)]);
+            experimentalProxyGateway = LoopbackProxyGateway.Start(draft, [new IPEndPoint(experimentalProxyDestinationAddress, destination)], listenAddress: experimentalProxyListenerAddress);
             var health = await ExperimentalProxyHealthProbe.CheckAsync(experimentalProxyGateway,
-                new IPEndPoint(IPAddress.Loopback, destination), TimeSpan.FromSeconds(5), CancellationToken.None);
+                new IPEndPoint(experimentalProxyDestinationAddress, destination), TimeSpan.FromSeconds(5), CancellationToken.None);
             if (health.Outcome != ExperimentalProxyProbeOutcome.ResponseObserved || health.HttpStatus is not (>= 200 and < 400))
             {
                 experimentalProxyState.GatewayFailed(experimentalProxyGeneration, ExperimentalProxyReason.GatewayUnavailable);

@@ -48,6 +48,11 @@ c.FinishDisposal(true);
 Check(c.State == L.Phase.Closed);
 Check(!c.DisposalFailed);
 var journal = new WebView2Diagnostics(2);
+journal.Add(WebView2Diagnostics.Event.StorageWorkerFailureStage, 3);
+Check(journal.Snapshot().Single().ErrorCode == 3);
+try { journal.Add(WebView2Diagnostics.Event.StorageWorkerFailureStage, 6); Check(false); } catch (ArgumentOutOfRangeException) { Check(true); }
+try { journal.Add(WebView2Diagnostics.Event.StorageWorkerFailureStage); Check(false); } catch (ArgumentOutOfRangeException) { Check(true); }
+journal = new WebView2Diagnostics(2);
 journal.Add(WebView2Diagnostics.Event.Initializing);
 journal.Add(WebView2Diagnostics.Event.Ready);
 journal.Add(WebView2Diagnostics.Event.DisposalFailed, unchecked((int)0x80004005));

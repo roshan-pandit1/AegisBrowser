@@ -59,11 +59,19 @@
     const item = document.cookie.split(";").map(x => x.trim()).find(x => x.startsWith(prefix));
     return item ? item.slice(prefix.length) : undefined;
   }
+  // Fixed stage labels only: exception text and browser-provided data are
+  // deliberately discarded. These observations do not diagnose past runs.
+  class WorkerStageError extends Error {
+    constructor(stage) { super('Synthetic worker operation failed'); this.stage = stage; }
+  }
   async function runEach(callback) {
     const output = {};
     for (const mechanism of ["cookie", "httpOnlyCookie", "localStorage", "sessionStorage", "indexedDB", "cacheStorage", "serviceWorker"]) {
       try { output[mechanism] = await callback(mechanism); }
-      catch (_) { output[mechanism] = { status: "ERROR" }; }
+      catch (error) {
+        output[mechanism] = mechanism === 'serviceWorker' && error instanceof WorkerStageError
+          ? { status: 'ERROR', failureStage: error.stage } : { status: 'ERROR' };
+      }
     }
     return output;
   }
@@ -94,21 +102,28 @@
   }
   async function workerOperation(action, marker) {
     if (!('serviceWorker' in navigator) || typeof MessageChannel === 'undefined') return { unsupported: true };
-    const registration = action === 'write'
-      ? await navigator.serviceWorker.register(workerScript, { scope: workerScope })
-      : await navigator.serviceWorker.getRegistration(workerScope);
+    let registration;
+    try {
+      registration = action === 'write'
+        ? await navigator.serviceWorker.register(workerScript, { scope: workerScope })
+        : await navigator.serviceWorker.getRegistration(workerScope);
+    } catch (_) { throw new WorkerStageError(action === 'write' ? 'registration' : 'lookup'); }
     if (!registration) return { exists: false, matches: false };
-    const worker = await activeWorker(registration);
+    let worker;
+    try { worker = await activeWorker(registration); }
+    catch (_) { throw new WorkerStageError('activation'); }
     const channel = new MessageChannel();
     try {
       return await new Promise((resolve, reject) => {
         channel.port1.onmessage = event => {
           const result = event.data;
-          if (!result || result.error || typeof result.exists !== 'boolean' || typeof result.matches !== 'boolean' || (result.matches && !result.exists)) reject(new Error('Invalid worker observation'));
+          if (result && result.error) reject(new WorkerStageError('worker_execution'));
+          else if (!result || typeof result.exists !== 'boolean' || typeof result.matches !== 'boolean' || (result.matches && !result.exists)) reject(new WorkerStageError('messaging'));
           else resolve(result);
         };
-        channel.port1.onmessageerror = () => reject(new Error('Worker message failed'));
-        worker.postMessage({ action, marker }, [channel.port2]);
+        channel.port1.onmessageerror = () => reject(new WorkerStageError('messaging'));
+        try { worker.postMessage({ action, marker }, [channel.port2]); }
+        catch (_) { reject(new WorkerStageError('messaging')); }
       });
     } finally { channel.port1.close(); channel.port2.close(); }
   }

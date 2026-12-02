@@ -1,6 +1,6 @@
 # Experimental loopback proxy fixtures
 
-This standalone fixture exercises only test-owned IPv4 loopback sockets. It
+This standalone fixture exercises only test-owned IPv4 or IPv6 loopback sockets. It
 records an independent direct canary, upstream and destination observations,
 and source-port correlation. The CONNECT case checks opaque byte tunneling;
 it does not claim that TLS was exercised. SOCKS5 tests use throwaway in-memory
@@ -34,7 +34,7 @@ destination receives no request and that the synthetic document is absent for
 a two-second observation. It does not establish OS network containment, and it
 does not authenticate request ownership from the observed correlation.
 
-`--settings-ipv6 <absolute executable path>` is a prepared, NOT_RUN mode that
+`--settings-ipv6 <absolute executable path>` is a mode that
 uses the actual managed proxy settings UI with a fresh synthetic profile, an
 IPv6-only `::1` HTTP upstream listener, synthetic authentication, and a
 separate IPv4-loopback destination. It requires a fresh page-title response
@@ -56,6 +56,19 @@ An earlier invocation of this observer was blocked by Windows Application
 Control in a restricted context. Do not substitute a launcher or executable
 to work around that decision. Obtain an authorized environment before running
 the mode. No execution-policy or Windows security-policy changes are implied.
+
+`--settings-ipv6-all <absolute executable path>` is a prepared mode for both
+browser-to-gateway and approved destination IPv6 loopback. It starts the actual
+experimental MainForm with `AEGIS_EXPERIMENTAL_PROXY_GATEWAY_IPV6=1` and
+`AEGIS_EXPERIMENTAL_PROXY_DESTINATION_IPV6=1`, a fresh synthetic profile, an
+IPv4 loopback HTTP upstream and an IPv6-only `::1` origin. When each option is
+absent its address stays IPv4; values other than exactly `1` fail initialization.
+No arbitrary gateway or destination address is accepted. A fresh destination
+marker shown in the application UI is correlated with an independently
+observed upstream-to-origin source port. Correlation does not authenticate
+process or dispatch ownership or establish OS network containment. The observer
+leaves a still-running application intact after a failed or uncertain action.
+Execution against the new packaged candidate remains NOT_RUN until observed.
 
 The `--switch-unavailable <absolute executable path>` mode starts two
 test-owned loopback proxy fixtures, confirms the alternate port refuses a

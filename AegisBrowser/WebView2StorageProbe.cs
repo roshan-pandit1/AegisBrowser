@@ -10,7 +10,9 @@ namespace AegisBrowser;
 internal static class WebView2StorageProbe
 {
     internal enum Operation { Write, Inspect }
-    internal sealed record Observation(string Mechanism, string Status, bool? Exists, bool? Matches);
+    internal enum WorkerFailureStage { Registration = 1, Lookup, Activation, Messaging, WorkerExecution }
+    internal sealed record Observation(string Mechanism, string Status, bool? Exists, bool? Matches,
+        WorkerFailureStage? FailureStage = null);
     internal sealed record Report(bool ScriptFailed, IReadOnlyList<Observation> Observations);
 
     internal const string ResourceName = "AegisBrowser.WebView2StorageProbe.js";
@@ -66,13 +68,28 @@ internal static class WebView2StorageProbe
             var observations = new List<Observation>(Mechanisms.Length);
             foreach (var mechanism in Mechanisms)
             {
-                if (!result.TryGetProperty(mechanism, out var item) || !OnlyFields(item, "status", "exists", "matches") ||
+                if (!result.TryGetProperty(mechanism, out var item) || !OnlyFields(item, "status", "exists", "matches", "failureStage") ||
                     !item.TryGetProperty("status", out var itemStatus) || itemStatus.ValueKind != JsonValueKind.String) return false;
                 var value = itemStatus.GetString();
                 if (value == "ERROR" || (mechanism == "serviceWorker" && value == "UNSUPPORTED"))
                 {
-                    if (item.EnumerateObject().Count() != 1) return false;
-                    observations.Add(new(mechanism, value, null, null));
+                    WorkerFailureStage? failureStage = null;
+                    if (item.EnumerateObject().Count() != 1)
+                    {
+                        if (mechanism != "serviceWorker" || value != "ERROR" || item.EnumerateObject().Count() != 2 ||
+                            !item.TryGetProperty("failureStage", out var stage) || stage.ValueKind != JsonValueKind.String) return false;
+                        failureStage = stage.GetString() switch
+                        {
+                            "registration" => WorkerFailureStage.Registration,
+                            "lookup" => WorkerFailureStage.Lookup,
+                            "activation" => WorkerFailureStage.Activation,
+                            "messaging" => WorkerFailureStage.Messaging,
+                            "worker_execution" => WorkerFailureStage.WorkerExecution,
+                            _ => null
+                        };
+                        if (failureStage is null) return false;
+                    }
+                    observations.Add(new(mechanism, value, null, null, failureStage));
                 }
                 else if (operation == Operation.Write && value is "POSITIVE_CONTROL_PASS" or "POSITIVE_CONTROL_FAIL")
                 {

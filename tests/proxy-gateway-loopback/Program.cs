@@ -50,7 +50,12 @@ if (args.Length == 2 && args[0] == "--settings-ipv6")
     await RunSettings(args[1], useIpv6Upstream: true);
     return;
 }
-if (args.Length != 0) throw new ArgumentException("Usage: [--mainform|--switch|--switch-unavailable|--settings|--settings-socks5|--settings-ipv6 <absolute executable path>]");
+if (args.Length == 2 && args[0] == "--settings-ipv6-all")
+{
+    await RunSettings(args[1], useIpv6GatewayAndDestination: true);
+    return;
+}
+if (args.Length != 0) throw new ArgumentException("Usage: [--mainform|--switch|--switch-unavailable|--settings|--settings-socks5|--settings-socks5-invalid|--settings-ipv6|--settings-ipv6-all <absolute executable path>]");
 await using var origin = new OriginFixture();
 await using var proxy = new ForwardingFixture(origin.Port);
 var settings = new ProxyDraft(ProxyProtocol.Http, "127.0.0.1", proxy.Port, false, null, "fixture", true);
@@ -62,6 +67,22 @@ void Check(bool value, string description)
     if (!value) throw new Exception("FAIL: " + description);
     checks++;
     Console.WriteLine($"PASS {description} utc={DateTimeOffset.UtcNow:O}");
+}
+
+Check(ExperimentalProxyLoopbackOptions.Address(null).Equals(IPAddress.Loopback), "default fixture family remains IPv4");
+Check(ExperimentalProxyLoopbackOptions.Address("1").Equals(IPAddress.IPv6Loopback), "explicit fixture IPv6 opt-in");
+foreach (var invalid in new[] { "", "0", "true", "::1", "127.0.0.1" })
+{
+    bool rejected = false;
+    try { _ = ExperimentalProxyLoopbackOptions.Address(invalid); } catch (ArgumentException) { rejected = true; }
+    Check(rejected, "unrecognized fixture family option rejected");
+}
+foreach (var invalid in new[] { IPAddress.Any, IPAddress.IPv6Any, IPAddress.Parse("192.0.2.1"), IPAddress.Parse("::ffff:127.0.0.1") })
+{
+    bool rejected = false;
+    try { await using var unused = LoopbackProxyGateway.Start(settings, [destination], listenAddress: invalid); }
+    catch (ArgumentException) { rejected = true; }
+    Check(rejected, "non-exact listener address rejected");
 }
 
 // Positive direct canary demonstrates that the origin recognizes a connection
@@ -301,6 +322,14 @@ if (ipv6Origin is not null)
         Check(response.StartsWith("HTTP/1.1 200", StringComparison.Ordinal), "IPv6 destination response");
         Check(ipv6Proxy.ForwardCount == 1 && ipv6Origin.SourcePorts.Intersect(ipv6Proxy.SourcePorts).Any(),
             "IPv6 destination and upstream independently matched");
+        await using var ipv6Listener = LoopbackProxyGateway.Start(draft, [new IPEndPoint(IPAddress.IPv6Loopback, ipv6Origin.Port)], listenAddress: IPAddress.IPv6Loopback);
+        using var v6Client = new TcpClient(AddressFamily.InterNetworkV6);
+        await v6Client.ConnectAsync(ipv6Listener.Endpoint.Address, ipv6Listener.Endpoint.Port).WaitAsync(deadline);
+        await Write(v6Client.GetStream(), $"GET http://[::1]:{ipv6Origin.Port}/forward HTTP/1.1\r\nHost: [::1]:{ipv6Origin.Port}\r\nConnection: close\r\n\r\n");
+        var v6Response = await ReadHeaderOrEof(v6Client.GetStream()).WaitAsync(deadline);
+        await ipv6Origin.WaitForCount(2).WaitAsync(deadline);
+        Check(ipv6Listener.Endpoint.Address.Equals(IPAddress.IPv6Loopback) && v6Response.StartsWith("HTTP/1.1 200", StringComparison.Ordinal), "IPv6 gateway listener reaches approved IPv6 destination");
+        Check(ipv6Proxy.ForwardCount == 2 && ipv6Origin.SourcePorts.Intersect(ipv6Proxy.SourcePorts).Count() == 2, "IPv6 gateway route independently observed");
     }
 }
 
@@ -698,21 +727,22 @@ static async Task RunMainForm(string executable, bool switchTest, bool unavailab
     }
 }
 
-static async Task RunSettings(string executable, bool useSocks = false, bool useIpv6Upstream = false, bool rejectCredentials = false)
+static async Task RunSettings(string executable, bool useSocks = false, bool useIpv6Upstream = false, bool rejectCredentials = false, bool useIpv6GatewayAndDestination = false)
 {
     if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable)) throw new ArgumentException("An existing absolute application executable is required.");
     if (useSocks && useIpv6Upstream) throw new ArgumentException("Select one fixture mode.");
     var deadline = TimeSpan.FromSeconds(40);
-    await using var origin = new OriginFixture(markResponses: true);
+    var destinationAddress = useIpv6GatewayAndDestination ? IPAddress.IPv6Loopback : IPAddress.Loopback;
+    await using var origin = new OriginFixture(destinationAddress, markResponses: true);
     await using var proxy = useSocks ? null : new ForwardingFixture(origin.Port, requireAuthentication: true,
-        listenAddress: useIpv6Upstream ? IPAddress.IPv6Loopback : IPAddress.Loopback);
+        targetAddress: destinationAddress, listenAddress: useIpv6Upstream ? IPAddress.IPv6Loopback : IPAddress.Loopback);
     await using var socks = useSocks ? new MultiSocksFixture(origin.Port) : null;
     int upstreamPort = socks?.Port ?? proxy!.Port;
     int AuthenticatedCount() => socks?.AcceptedAuthenticationCount ?? proxy!.AcceptedAuthenticationCount;
     int[] UpstreamSourcePorts() => socks?.SourcePorts ?? proxy!.SourcePorts;
-    using (var canary = new TcpClient())
+    using (var canary = new TcpClient(destinationAddress.AddressFamily))
     {
-        await canary.ConnectAsync(IPAddress.Loopback, origin.Port).WaitAsync(deadline);
+        await canary.ConnectAsync(destinationAddress, origin.Port).WaitAsync(deadline);
         var source = ((IPEndPoint)canary.Client.LocalEndPoint!).Port;
         await Write(canary.GetStream(), "GET /canary HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         await ReadHeader(canary.GetStream()).WaitAsync(deadline);
@@ -727,6 +757,11 @@ static async Task RunSettings(string executable, bool useSocks = false, bool use
     start.ArgumentList.Add("--engine=webview2-main");
     start.ArgumentList.Add("--qualification-profile=" + profileId.ToString("D"));
     start.Environment["AEGIS_EXPERIMENTAL_PROXY_DESTINATION_PORT"] = origin.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    if (useIpv6GatewayAndDestination)
+    {
+        start.Environment["AEGIS_EXPERIMENTAL_PROXY_GATEWAY_IPV6"] = "1";
+        start.Environment["AEGIS_EXPERIMENTAL_PROXY_DESTINATION_IPV6"] = "1";
+    }
     using var process = Process.Start(start) ?? throw new InvalidOperationException("Application process did not start.");
     Console.WriteLine($"OBSERVED settings application pid={process.Id} startUtc={process.StartTime.ToUniversalTime():O} syntheticProfile={profileId:D}");
     AutomationElement? window = null;
@@ -942,7 +977,9 @@ sealed class OriginFixture : IAsyncDisposable
     {
         this.reply407 = reply407;
         this.markResponses = markResponses;
-        listener = new TcpListener(address ?? IPAddress.Loopback, 0);
+        var bindAddress = address ?? IPAddress.Loopback;
+        listener = new TcpListener(bindAddress, 0);
+        if (bindAddress.AddressFamily == AddressFamily.InterNetworkV6) listener.Server.DualMode = false;
         listener.Start(); Port = ((IPEndPoint)listener.LocalEndpoint).Port; loop = Run();
     }
     private async Task Run()

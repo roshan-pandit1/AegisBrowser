@@ -739,6 +739,8 @@ internal sealed class WebView2QualificationHost
     private void FinishStorageRequestIfObserved(StorageRequest request)
     {
         if (!ReferenceEquals(storageRequest, request) || !request.ScriptReturned || request.Report is null) return;
+        var workerStage = request.Report.Observations.FirstOrDefault(x => x.Mechanism == "serviceWorker")?.FailureStage;
+        if (workerStage is { } stage) Observe(WebView2Diagnostics.Event.StorageWorkerFailureStage, (int)stage);
         storageRequest = null;
         request.Work.Dispose();
         Observe(WebView2Diagnostics.Event.StorageProbeCompleted);

@@ -21,7 +21,10 @@ public sealed class WebView2Diagnostics
         ScenarioRequested, ScenarioPreconditionsMet, ScenarioPreconditionsFailed,
         ScenarioCompleted, ScenarioIncomplete, InjectedInitializationFailure,
         ScenarioBarrierAcquired, ScenarioBarrierReleaseRequested, ScenarioBarrierReleased,
-        BrowserProcessExitObserved
+        BrowserProcessExitObserved,
+        // ErrorCode contains only WorkerFailureStage (1..5), never exception
+        // text, URLs, marker values or content.
+        StorageWorkerFailureStage
     }
     public readonly record struct Record(long Sequence, Event Kind, int? ErrorCode,
         DateTimeOffset TimestampUtc, long MonotonicTicks, int ManagedThreadId,
@@ -48,6 +51,8 @@ public sealed class WebView2Diagnostics
         (int Operations, int Deferrals, int ObservedNavigations)? counts = null, int? hostId = null)
     {
         if (!Enum.IsDefined(kind)) throw new ArgumentOutOfRangeException(nameof(kind));
+        if (kind == Event.StorageWorkerFailureStage && errorCode is not (>= 1 and <= 5))
+            throw new ArgumentOutOfRangeException(nameof(errorCode));
         lock (gate)
         {
             if (records.Count == capacity) records.Dequeue();

@@ -4,6 +4,7 @@
     <Compile Include="../../AegisBrowser.Core/NetworkEnforcementPolicy.cs" Link="NetworkEnforcementPolicy.cs" />
     <Compile Include="../../AegisBrowser.Core/NetworkKillSwitch.cs" Link="NetworkKillSwitch.cs" />
     <Compile Include="../../AegisBrowser.Core/EnforcementOwnershipJournal.cs" Link="EnforcementOwnershipJournal.cs" />
+    <Compile Include="../../AegisBrowser.Core/EnforcementJournalPathGuard.cs" Link="EnforcementJournalPathGuard.cs" />
     <Compile Include="../../AegisBrowser.Core/JournaledResearchBackend.cs" Link="JournaledResearchBackend.cs" />
   </ItemGroup>
 </Project>

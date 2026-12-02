@@ -123,7 +123,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     private int lastFailure;
 
     private LoopbackProxyGateway(IPEndPoint upstream, ProxyProtocol protocol, HashSet<IPEndPoint> destinations, int connectionLimit,
-        TimeSpan handshakeTimeout, TimeSpan idleTimeout, (byte[] Username, byte[] Password)? credentials, int? controlledHostnamePort)
+        TimeSpan handshakeTimeout, TimeSpan idleTimeout, (byte[] Username, byte[] Password)? credentials, int? controlledHostnamePort, IPAddress listenAddress)
     {
         this.upstream = upstream;
         this.protocol = protocol;
@@ -134,7 +134,8 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
         this.handshakeTimeout = handshakeTimeout;
         this.idleTimeout = idleTimeout;
         slots = new SemaphoreSlim(connectionLimit, connectionLimit);
-        listener = new TcpListener(IPAddress.Loopback, 0);
+        listener = new TcpListener(listenAddress, 0);
+        if (listenAddress.AddressFamily == AddressFamily.InterNetworkV6) listener.Server.DualMode = false;
         listener.Start(connectionLimit);
         Endpoint = (IPEndPoint)listener.LocalEndpoint;
         if (upstream.Equals(Endpoint) || destinations.Contains(Endpoint) || destinations.Contains(upstream) ||
@@ -159,20 +160,24 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
 
     public static LoopbackProxyGateway StartBound(ProxyConfiguration configuration, IEnumerable<IPEndPoint> approvedDestinations,
         ProxyBoundCredentials? credentials = null, int connectionLimit = 16, TimeSpan? connectTimeout = null, TimeSpan? idleTimeout = null,
-        int? controlledHostnamePort = null)
+        int? controlledHostnamePort = null, IPAddress? listenAddress = null)
     {
         ArgumentNullException.ThrowIfNull(configuration);
         if (configuration.ProfileId == Guid.Empty || configuration.Id == Guid.Empty || configuration.Revision < 1)
             throw new ArgumentException("A saved profile proxy configuration is required.", nameof(configuration));
         if (credentials is not null && !credentials.Matches(configuration))
             throw new ArgumentException("Credentials do not match this proxy configuration revision.", nameof(credentials));
-        return Start(configuration.Settings, approvedDestinations, connectionLimit, connectTimeout, credentials?.Material, idleTimeout, controlledHostnamePort);
+        return Start(configuration.Settings, approvedDestinations, connectionLimit, connectTimeout, credentials?.Material, idleTimeout, controlledHostnamePort, listenAddress);
     }
 
     public static LoopbackProxyGateway Start(ProxyDraft upstream, IEnumerable<IPEndPoint> approvedDestinations,
         int connectionLimit = 16, TimeSpan? connectTimeout = null, Socks5FixtureCredentials? credentials = null, TimeSpan? idleTimeout = null,
-        int? controlledHostnamePort = null)
+        int? controlledHostnamePort = null, IPAddress? listenAddress = null)
     {
+        listenAddress ??= IPAddress.Loopback;
+        if (!listenAddress.Equals(IPAddress.Loopback) && !listenAddress.Equals(IPAddress.IPv6Loopback))
+            throw new ArgumentException("The gateway listener must use an exact loopback address.", nameof(listenAddress));
+        listenAddress = new IPAddress(listenAddress.GetAddressBytes());
         ProxyValidation.Validate(upstream);
         if (upstream.Protocol is not (ProxyProtocol.Http or ProxyProtocol.Https or ProxyProtocol.Socks5) ||
             !IPAddress.TryParse(upstream.Host, out var upstreamAddress) || !IPAddress.IsLoopback(upstreamAddress))
@@ -204,7 +209,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
             if (upstream.Protocol is ProxyProtocol.Http or ProxyProtocol.Https && copied is { } c &&
                 (c.Username.Any(b => b is < 32 or 127 or (byte)':') || c.Password.Any(b => b is < 32 or 127)))
                 throw new ArgumentException("HTTP Basic credentials contain unsupported characters.");
-            return new LoopbackProxyGateway(new IPEndPoint(upstreamAddress, upstream.Port), upstream.Protocol, approved, connectionLimit, timeout, idle, copied, controlledHostnamePort);
+            return new LoopbackProxyGateway(new IPEndPoint(upstreamAddress, upstream.Port), upstream.Protocol, approved, connectionLimit, timeout, idle, copied, controlledHostnamePort, listenAddress);
         }
         catch
         {
