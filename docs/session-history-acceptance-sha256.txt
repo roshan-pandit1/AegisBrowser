@@ -1,0 +1,10 @@
+# Offline handoff file hashes; the last seven are not part of commit 8304e6f.
+# Verify paths and hashes before transferring only these test-owned artifacts.
+BC8012D98D41B949BF1A429081C192E7F2BA794ED010FEA7EBD589EAB823626A  tests/acceptance/session-history-accessibility.ps1
+43D874E945DEA4ED9E4A48A87ED0019B80376F416FEA4FB556C83596DC5706FB  tests/acceptance/session-history-privacy.ps1
+3861A9D7B4BBB53F29B1655535E3B92F6335762D9CC3C38AB2BC70D2091C6762  tests/acceptance/session-history-privacy-scan.ps1
+C213B88F301BB0988BF629308F157940BCDE34D5F068910BE55693DC6E980CC8  tests/acceptance/session-history-privacy-scan-tests.ps1
+31A13706B3A0F5EF3BE7EF9A1A8CF375D5A34954ABAAE7691FD9AF73D111A998  docs/session-history-display-acceptance.md
+9AE9AD39347E277735DD3FF46DDE9431F7834F6D7BF16AE8BC04667610CA3EE4  docs/session-history-https-acceptance.md
+AA68C8E61A21BE72EB434ACF2BB7C1A0999553E032B383715C6785A8CAFEE83F  docs/session-history-privacy-acceptance.md
+5FE7FEAA63EF8C9822B397A72AA72A67B04E5792B6432764596D0A2B432C272E  docs/session-history-final-acceptance.md
