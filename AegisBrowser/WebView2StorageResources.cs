@@ -23,6 +23,17 @@ internal static class WebView2StorageResources
 
     internal static bool IsResourceUrl(string? uri) => uri is WriteUrl or ReadUrl or WorkerUrl;
 
+    // The worker script itself contains no marker and must remain available to
+    // Chromium's service-worker script loader and soft-update checks whenever a
+    // storage-qualification control is active, even between probe invocations.
+    internal static bool TryRespondWorkerScript(string? uri, string? method, out Response? response)
+    {
+        response = null;
+        if (method != "GET" || uri != WorkerUrl) return false;
+        response = new(200, "text/javascript; charset=utf-8", "Service-Worker-Allowed: /__aegis-v42/\r\n", Encoding.UTF8.GetBytes(WorkerScript));
+        return true;
+    }
+
     // Call only while an application-owned storage operation is outstanding.
     // URI matching is routing for synthetic content; it is not proof that an
     // observed browser request belongs to an authenticated dispatch.
@@ -55,12 +66,7 @@ internal static class WebView2StorageResources
                 Encoding.UTF8.GetBytes($"{{\"exists\":{exists.ToString().ToLowerInvariant()},\"matches\":{matches.ToString().ToLowerInvariant()}}}"));
             return true;
         }
-        if (uri == WorkerUrl)
-        {
-            response = new(200, "text/javascript; charset=utf-8", "Service-Worker-Allowed: /__aegis-v42/\r\n", Encoding.UTF8.GetBytes(WorkerScript));
-            return true;
-        }
-        return false;
+        return TryRespondWorkerScript(uri, method, out response);
     }
 
     private static bool InspectCookie(string? header, Guid marker, out bool exists, out bool matches, out bool sentinel)

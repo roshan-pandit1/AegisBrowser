@@ -223,6 +223,20 @@ internal sealed class WebView2QualificationHost
                 };
             }
             core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+            if (storageQualification)
+            {
+                // The two-argument filter intercepts only document-context requests and misses
+                // Chromium's service-worker script loader. Scope the ServiceWorker source-kind
+                // filter strictly to the fixed synthetic worker script URL on storage hosts.
+                try
+                {
+                    core.AddWebResourceRequestedFilter(
+                        WebView2StorageResources.WorkerUrl,
+                        CoreWebView2WebResourceContext.All,
+                        CoreWebView2WebResourceRequestSourceKinds.Document | CoreWebView2WebResourceRequestSourceKinds.ServiceWorker);
+                }
+                catch (Exception) { }
+            }
             core.WebResourceRequested += ResourceRequested;
             core.NavigationStarting += (_, e) =>
             {
@@ -365,7 +379,12 @@ internal sealed class WebView2QualificationHost
             // Only a document GET for the exact fixture-generated loopback URI
             // is allowed to reach the listener. Everything else retains the
             // qualification shell's synthetic/deny response.
-            if (storageQualification && Ready && storageRequest is { } storage && WebView2StorageResources.IsResourceUrl(e.Request.Uri) &&
+            if (storageQualification && Ready && WebView2StorageResources.TryRespondWorkerScript(e.Request.Uri, e.Request.Method, out var workerScript) && workerScript is not null)
+            {
+                e.Response = core!.Environment.CreateWebResourceResponse(new MemoryStream(workerScript.Body), workerScript.StatusCode,
+                    "OK", "Content-Type: " + workerScript.ContentType + "\r\nCache-Control: no-store\r\n" + workerScript.Headers);
+            }
+            else if (storageQualification && Ready && storageRequest is { } storage && WebView2StorageResources.IsResourceUrl(e.Request.Uri) &&
                 WebView2StorageResources.TryRespond(e.Request.Uri, e.Request.Method, storage.Operation, storage.Marker,
                     e.Request.Uri == WebView2StorageResources.ReadUrl ? GetCookieHeader(e) : null, out var synthetic) && synthetic is not null)
             {

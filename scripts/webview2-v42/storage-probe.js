@@ -87,17 +87,29 @@
     if (visible) throw new Error('HttpOnly cookie was script-visible');
     return result;
   }
+  function withStageTimeout(promise, stage) {
+    const ms = typeof globalThis.__aegisWorkerStageTimeoutMs === 'number' && globalThis.__aegisWorkerStageTimeoutMs > 0
+      ? globalThis.__aegisWorkerStageTimeoutMs : 8000;
+    if (typeof setTimeout !== 'function' || typeof clearTimeout !== 'function') return promise;
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new WorkerStageError(stage)), ms);
+    });
+    return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+  }
   async function activeWorker(registration) {
-    if (registration.active) return registration.active;
-    const worker = registration.installing || registration.waiting;
+    if (registration.active && (!registration.active.state || registration.active.state === 'activated'))
+      return registration.active;
+    const worker = registration.active || registration.waiting || registration.installing;
     if (!worker) throw new Error('Worker not available');
-    await new Promise((resolve, reject) => {
+    if (worker.state === 'activated') return worker;
+    await withStageTimeout(new Promise((resolve, reject) => {
       function changed() {
         if (worker.state === 'activated') { worker.removeEventListener('statechange', changed); resolve(); }
         else if (worker.state === 'redundant') { worker.removeEventListener('statechange', changed); reject(new Error('Worker redundant')); }
       }
       worker.addEventListener('statechange', changed); changed();
-    });
+    }), 'activation');
     return registration.active || worker;
   }
   async function workerOperation(action, marker) {
@@ -107,14 +119,17 @@
       registration = action === 'write'
         ? await navigator.serviceWorker.register(workerScript, { scope: workerScope })
         : await navigator.serviceWorker.getRegistration(workerScope);
-    } catch (_) { throw new WorkerStageError(action === 'write' ? 'registration' : 'lookup'); }
+    } catch (err) {
+      if (err && typeof err === 'object' && err.name === 'SecurityError') return { unsupported: true };
+      throw new WorkerStageError(action === 'write' ? 'registration' : 'lookup');
+    }
     if (!registration) return { exists: false, matches: false };
     let worker;
     try { worker = await activeWorker(registration); }
     catch (_) { throw new WorkerStageError('activation'); }
     const channel = new MessageChannel();
     try {
-      return await new Promise((resolve, reject) => {
+      return await withStageTimeout(new Promise((resolve, reject) => {
         channel.port1.onmessage = event => {
           const result = event.data;
           if (result && result.error) reject(new WorkerStageError('worker_execution'));
@@ -124,7 +139,7 @@
         channel.port1.onmessageerror = () => reject(new WorkerStageError('messaging'));
         try { worker.postMessage({ action, marker }, [channel.port2]); }
         catch (_) { reject(new WorkerStageError('messaging')); }
-      });
+      }), 'messaging');
     } finally { channel.port1.close(); channel.port2.close(); }
   }
   async function read(mechanism) {

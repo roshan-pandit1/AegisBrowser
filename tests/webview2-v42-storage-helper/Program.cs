@@ -67,6 +67,19 @@ Check(Respond(WebView2StorageResources.ReadUrl, "GET", WebView2StorageProbe.Oper
 Check(Respond(WebView2StorageResources.ReadUrl, "GET", WebView2StorageProbe.Operation.Inspect, marker, cookie + "; " + WebView2StorageResources.CookieName + "=x", out var dup) && dup!.StatusCode == 400, "duplicate cookie rejected");
 Check(Respond(WebView2StorageResources.ReadUrl, "GET", WebView2StorageProbe.Operation.Inspect, marker, new string('a', 8193), out var tooLong) && tooLong!.StatusCode == 400, "oversized header rejected");
 Check(Respond(WebView2StorageResources.WorkerUrl, "GET", WebView2StorageProbe.Operation.Write, marker, null, out var worker) && worker!.ContentType.StartsWith("text/javascript", StringComparison.Ordinal), "fixed worker script served");
+Check(WebView2StorageResources.TryRespondWorkerScript(WebView2StorageResources.WorkerUrl, "GET", out var betweenProbes) &&
+    betweenProbes!.StatusCode == 200 &&
+    betweenProbes.Headers.Contains("Service-Worker-Allowed: /__aegis-v42/", StringComparison.Ordinal),
+    "worker script remains available for Chromium update checks between probes");
+Check(!WebView2StorageResources.TryRespondWorkerScript(WebView2StorageResources.ReadUrl, "GET", out _) &&
+    !WebView2StorageResources.TryRespondWorkerScript(WebView2StorageResources.WorkerUrl, "POST", out _),
+    "worker-only helper rejects non-worker endpoints and methods");
+var inspectUnsupported = mechanisms.ToDictionary(x => x, x => x == "serviceWorker"
+    ? (object)new { status = "UNSUPPORTED" } : new { status = "OBSERVED", exists = false, matches = false });
+Check(Parse(source, JsonSerializer.Serialize(new { id = requestId.ToString("D"), status = "ok", result = inspectUnsupported }),
+    WebView2StorageProbe.Operation.Inspect, out var inspectUnsupportedReport) &&
+    inspectUnsupportedReport!.Observations.Single(x => x.Mechanism == "serviceWorker").Status == "UNSUPPORTED",
+    "worker unsupported preserved during inspect (e.g. InPrivate SecurityError)");
 Check(!Respond("https://example.com/__aegis-v42/sw.js", "GET", WebView2StorageProbe.Operation.Write, marker, null, out _), "external origin rejected");
 Check(WebView2StorageResources.IsResourceUrl(WebView2StorageResources.ReadUrl) && !WebView2StorageResources.IsResourceUrl(WebView2StorageResources.ReadUrl + "?x=1"), "only exact storage endpoints classified");
 Check(WebView2StorageResources.StorageCsp.Contains("default-src 'none'", StringComparison.Ordinal) &&
