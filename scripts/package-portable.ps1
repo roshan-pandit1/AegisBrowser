@@ -13,7 +13,6 @@ if ($env:GITHUB_ACTIONS -eq 'true' -and [string]::IsNullOrWhiteSpace($env:P403_P
     throw 'Hosted packaging requires the disposable HTTPS package fixture.'
 }
 $source = (Resolve-Path $PublishDirectory).Path
-./tests/acceptance/verify-cef-notices.ps1 -PublishDirectory $source -CreditsFile 'third-party-licenses/CEF-CREDITS.html'
 ./tests/acceptance/verify-dotnet-notices.ps1 -PublishDirectory $source -NoticeDirectory 'third-party-licenses'
 ./tests/acceptance/verify-webview2-notices.ps1 -PublishDirectory $source -NoticeDirectory 'third-party-licenses'
 $output = [IO.Path]::GetFullPath($OutputDirectory).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
@@ -31,7 +30,7 @@ if ($output.Equals($sourceRoot, [StringComparison]::OrdinalIgnoreCase) -or
 $pendingName = '.aegis-package-' + [guid]::NewGuid().ToString('N')
 $pending = Join-Path $outputParent $pendingName
 New-Item -ItemType Directory -Path $pending -ErrorAction Stop | Out-Null
-$zip = Join-Path $pending 'AegisBrowser-DEVELOPMENT-PREVIEW-win-x64.zip'
+$zip = Join-Path $pending 'AegisBrowser-Release-A-RC-win-x64-unsigned.zip'
 $sidecar = "$zip.sha256"
 $published = $false
 try {
@@ -50,7 +49,7 @@ Copy-Item docs/production-release.md (Join-Path $bundle 'production-release.md')
 Copy-Item docs/search.md (Join-Path $bundle 'SEARCH.md')
 Copy-Item docs/profile-manager.md (Join-Path $bundle 'PROFILE-MANAGER.md')
 Copy-Item BUILD-STATUS.md (Join-Path $bundle 'BUILD-STATUS.md')
-# Include the unmodified notices for the pinned WebView2, .NET, CEF and CefSharp packages.
+# Include the unmodified notices for the pinned WebView2, .NET, and SQLitePCLRaw packages.
 # Keep the accompanying attribution file next to the distributed notices.
 Copy-Item -LiteralPath 'third-party-licenses' -Destination (Join-Path $bundle 'third-party-licenses') -Recurse
 $verificationBundle = Join-Path $bundle 'verification'
@@ -63,13 +62,12 @@ foreach ($vScript in @('tests/acceptance/windows-smoke.ps1', 'tests/acceptance/v
 $revision = git rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Could not record source revision' }
 @(
-    "Aegis Browser DEVELOPMENT PREVIEW - production NO_GO (pending Day 2/3 Windows 11 VM acceptance)",
+    "Aegis Browser RELEASE CANDIDATE (UNSIGNED PORTABLE) - Release A core candidate; Release B protected-proxy NO_GO",
     "Source checkout commit: $revision",
-    "Target: win-x64, self-contained .NET 10.0.15",
-    "Default engine: Microsoft Edge WebView2 Evergreen Runtime (sandboxed renderer, isolated per-profile webview2-data).",
-    "Legacy CefSharp 154 remains behind explicit --engine=cef-legacy only and is scheduled for Day 3 removal.",
-    "Required-proxy profiles remain blocked by EnsureRuntimeReady; OS network containment is not enabled in Release A.",
-    "Read PORTABLE-CANDIDATE.md and release-rc1.md. Disposable Windows 11 VM verification remains required."
+    "Target: win-x64, self-contained .NET 10.0.15 (Authenticode signing not configured)",
+    "Engine: Microsoft Edge WebView2 Evergreen Runtime (sandboxed renderer, isolated per-profile webview2-data; legacy CefSharp removed).",
+    "Downloads remain disabled (DownloadStarting canceled) and required-proxy profiles remain blocked by EnsureRuntimeReady.",
+    "Read INSTALL-WINDOWS.md, PRIVACY.md, and PORTABLE-CANDIDATE.md for SmartScreen guidance and documented WebView2 runtime caveats."
 ) | Set-Content (Join-Path $bundle 'VERSION.txt')
 ./scripts/write-deterministic-zip.ps1 -SourceDirectory $bundle -ArchivePath $zip
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -86,12 +84,6 @@ foreach ($file in $expected) {
     if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash $restored).Hash) { throw "ZIP content mismatch: $relative" }
 }
 ./tests/acceptance/verify-published-runtime.ps1 -PublishDirectory $unpacked -ExpectedRuntimeVersion '10.0.15'
-./tests/acceptance/verify-cef-runtime-manifest.ps1 -PublishDirectory $unpacked
-if ((Get-FileHash -LiteralPath (Join-Path $unpacked 'third-party-licenses/CEF-RUNTIME-HASHES.json') -Algorithm SHA256).Hash -cne
-    (Get-FileHash -LiteralPath 'third-party-licenses/CEF-RUNTIME-HASHES.json' -Algorithm SHA256).Hash) {
-    throw 'CEF_COMPONENT_MANIFEST_MISMATCH: packaged manifest differs from the source manifest.'
-}
-./tests/acceptance/verify-cef-notices.ps1 -PublishDirectory $unpacked -CreditsFile (Join-Path $unpacked 'third-party-licenses/CEF-CREDITS.html')
 ./tests/acceptance/verify-dotnet-notices.ps1 -PublishDirectory $unpacked -NoticeDirectory (Join-Path $unpacked 'third-party-licenses')
 ./tests/acceptance/verify-webview2-notices.ps1 -PublishDirectory $unpacked -NoticeDirectory (Join-Path $unpacked 'third-party-licenses')
 if (-not $AllowOfflinePackageWithoutSmoke) {

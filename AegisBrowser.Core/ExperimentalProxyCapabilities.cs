@@ -11,7 +11,7 @@ public enum ExperimentalProxyCapability
     SingleAttemptHttpBasicFixtureHandler = 4
 }
 
-public enum ExperimentalProxyEvidence { NotEstablished, CefFixtureOnly }
+public enum ExperimentalProxyEvidence { NotEstablished }
 
 public readonly record struct ExperimentalProxyEngineCapabilities(
     ExperimentalProxyCapability BuildingBlocks, ExperimentalProxyEvidence Evidence,
@@ -21,10 +21,6 @@ public static class ExperimentalProxyCapabilities
 {
     public static ExperimentalProxyEngineCapabilities ForEngine(BrowserEngine engine) => engine switch
     {
-        BrowserEngine.CefSharp => new(ExperimentalProxyCapability.HttpPreferenceConstruction |
-                                      ExperimentalProxyCapability.UnauthenticatedSocks5PreferenceConstruction |
-                                      ExperimentalProxyCapability.SingleAttemptHttpBasicFixtureHandler,
-                                      ExperimentalProxyEvidence.CefFixtureOnly, false),
         BrowserEngine.WebView2 or BrowserEngine.WebView2Qualification or BrowserEngine.WebView2MainExperimental =>
             new(ExperimentalProxyCapability.None, ExperimentalProxyEvidence.NotEstablished, false),
         _ => throw new ArgumentOutOfRangeException(nameof(engine))

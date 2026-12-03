@@ -14,22 +14,18 @@ void RejectArgs(string[] args, string name)
     catch (ArgumentException) { checks++; }
 }
 
-// 1. Default WebView2 engine selection & legacy opt-in rules
+// 1. Default WebView2 engine selection & legacy CefSharp rejection rules
 var defaultLaunch = BrowserEngineSelection.Parse([]);
-Check(defaultLaunch.Engine == BrowserEngine.WebView2 && defaultLaunch.CefArguments.Length == 0, "default launch uses WebView2");
+Check(defaultLaunch.Engine == BrowserEngine.WebView2 && defaultLaunch.ProfileArguments.Length == 0, "default launch uses WebView2");
 
 var namedLaunch = BrowserEngineSelection.Parse(["--profile=Personal"]);
-Check(namedLaunch.Engine == BrowserEngine.WebView2 && namedLaunch.CefArguments.SequenceEqual(["--profile=Personal"]), "named profile uses WebView2");
+Check(namedLaunch.Engine == BrowserEngine.WebView2 && namedLaunch.ProfileArguments.SequenceEqual(["--profile=Personal"]), "named profile uses WebView2");
 
 var managerLaunch = BrowserEngineSelection.Parse(["--profiles"]);
-Check(managerLaunch.Engine == BrowserEngine.WebView2 && managerLaunch.CefArguments.SequenceEqual(["--profiles"]), "profile manager arg preserved");
+Check(managerLaunch.Engine == BrowserEngine.WebView2 && managerLaunch.ProfileArguments.SequenceEqual(["--profiles"]), "profile manager arg preserved");
 
-var legacyDefault = BrowserEngineSelection.Parse(["--engine=cef-legacy"]);
-Check(legacyDefault.Engine == BrowserEngine.CefSharp && legacyDefault.CefArguments.Length == 0, "explicit cef-legacy default profile");
-
-var legacyNamed = BrowserEngineSelection.Parse(["--engine=cef-legacy", "--profile=Personal"]);
-Check(legacyNamed.Engine == BrowserEngine.CefSharp && legacyNamed.CefArguments.SequenceEqual(["--profile=Personal"]), "explicit cef-legacy named profile");
-
+RejectArgs(["--engine=cef-legacy"], "removed cef-legacy flag rejected");
+RejectArgs(["--engine=cef-legacy", "--profile=Personal"], "removed cef-legacy with profile rejected");
 RejectArgs(["--engine=cefsharp"], "unrecognized cefsharp flag rejected");
 RejectArgs(["--engine=cef-legacy", "--engine=cef-legacy"], "duplicate engine flag rejected");
 RejectArgs(["--engine=cef-legacy", "--no-sandbox"], "unsafe flag under cef-legacy rejected");
@@ -253,5 +249,8 @@ Check(standardTabSource.Contains("permArgs.Handled = true;", StringComparison.Or
     "Subframe PermissionRequested sets Handled=true and evaluates the subframe's navigated origin even under Chromium permission delegation");
 Check(WebView2ParityPolicy.EvaluatePermission("Geolocation", "http://127.0.0.1:50002/cross-frame", "http://127.0.0.1:50001/oauth-start").Decision == WebView2PermissionDecision.Deny,
     "different loopback ports are distinct origins and cross-origin geolocation is denied");
+var appCsproj = File.ReadAllText(Path.Combine(repoRoot, "AegisBrowser", "AegisBrowser.csproj"), Encoding.UTF8);
+Check(!appCsproj.Contains("CefSharp", StringComparison.OrdinalIgnoreCase),
+    "AegisBrowser.csproj contains zero CefSharp package references");
 
 Console.WriteLine($"RELEASE_A_WEBVIEW2_PARITY_CHECKS={checks}");

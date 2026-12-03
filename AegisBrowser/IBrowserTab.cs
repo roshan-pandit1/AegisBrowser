@@ -1,5 +1,4 @@
 using AegisBrowser.Core;
-using CefSharp;
 
 namespace AegisBrowser;
 
@@ -41,7 +40,7 @@ internal interface IBrowserTab
     bool CanGoForward { get; }
     double? ZoomFactor { get; }
     BrowserTabCapabilities Capabilities { get; }
-    // CefSharp can raise Changed off-thread; consumers must marshal to UI.
+    // Implementations may raise Changed off-thread; consumers must marshal to UI.
     event Action? Changed;
     Task InitializeAsync();
     // True means an allowed request was admitted for dispatch, not that it loaded.
@@ -57,100 +56,6 @@ internal interface IBrowserTab
     bool StopFind();
     // False keeps the tab and its native parent alive for resolution or retry.
     Task<bool> CloseAsync();
-}
-
-// This wraps the already-parented native CEF view; it does not install or
-// replace handlers, move the control, or alter CefSharp's shutdown protocol.
-// The supplied close delegate must use the existing SafePopups / BrowserView
-// sequence and return true only after native ownership has ended.
-internal sealed class CefBrowserTab : IBrowserTab
-{
-    private readonly BrowserView browser;
-    private readonly Func<Task<bool>> closeNative;
-    private string title = "New tab";
-    private string? navigationError;
-    private bool closed;
-    private bool closeRequested;
-    private Task<bool>? closeTask;
-
-    internal CefBrowserTab(BrowserView browser, Func<Task<bool>> closeNative)
-    {
-        this.browser = browser ?? throw new ArgumentNullException(nameof(browser));
-        this.closeNative = closeNative ?? throw new ArgumentNullException(nameof(closeNative));
-        browser.AddressChanged += OnAddressChanged;
-        browser.TitleChanged += OnTitleChanged;
-        browser.LoadingStateChanged += OnLoadingStateChanged;
-        browser.LoadError += OnLoadError;
-    }
-
-    public Control View => browser;
-    public string Address => browser.IsDisposed ? "" : browser.Address ?? "";
-    public string Title => Volatile.Read(ref title);
-    public string? NavigationError => Volatile.Read(ref navigationError);
-    public string Status => browser.IsDisposed ? "Closed" : browser.IsLoading ? "Loading" : NavigationError ?? "Ready";
-    public bool IsLoading => !browser.IsDisposed && browser.IsLoading;
-    private bool CanOperate => !closeRequested && !closed && !browser.IsDisposed;
-    public bool CanGoBack => CanOperate && browser.CanGoBack;
-    public bool CanGoForward => CanOperate && browser.CanGoForward;
-    public double? ZoomFactor => null;
-    public BrowserTabCapabilities Capabilities => BrowserTabCapabilities.Navigation | BrowserTabCapabilities.HistoryNavigation |
-        BrowserTabCapabilities.LoadingState | BrowserTabCapabilities.PageTitle | BrowserTabCapabilities.Permissions |
-        BrowserTabCapabilities.Popups | BrowserTabCapabilities.Diagnostics | BrowserTabCapabilities.DevTools |
-        BrowserTabCapabilities.PrivacyConfiguration;
-    public event Action? Changed;
-
-    // ChromiumWebBrowser initializes when parented; do not start a second host.
-    public Task InitializeAsync() => Task.CompletedTask;
-    public bool TryNavigate(string address)
-    {
-        if (!CanOperate ||
-            !(BrowserPolicy.IsWebUrl(address) || address == "about:blank")) return false;
-        browser.Load(address);
-        return true;
-    }
-    public void Back() { if (CanOperate) browser.Back(); }
-    public void Forward() { if (CanOperate) browser.Forward(); }
-    public void Reload() { if (CanOperate) browser.Reload(); }
-    public void Stop() { if (CanOperate) browser.Stop(); }
-    public bool TrySetZoom(double factor) => false;
-    public Task<bool> StartFindAsync(string text) => Task.FromResult(false);
-    public bool FindNext() => false;
-    public bool FindPrevious() => false;
-    public bool StopFind() => false;
-    public Task<bool> CloseAsync()
-    {
-        closeRequested = true;
-        return closed ? Task.FromResult(true) :
-            closeTask is { IsCompleted: false } pending ? pending : closeTask = CloseCoreAsync();
-    }
-
-    private async Task<bool> CloseCoreAsync()
-    {
-        if (!await closeNative()) return false;
-        closed = true;
-        browser.AddressChanged -= OnAddressChanged;
-        browser.TitleChanged -= OnTitleChanged;
-        browser.LoadingStateChanged -= OnLoadingStateChanged;
-        browser.LoadError -= OnLoadError;
-        return true;
-    }
-    private void OnAddressChanged(object? sender, AddressChangedEventArgs e) => Changed?.Invoke();
-    private void OnLoadingStateChanged(object? sender, LoadingStateChangedEventArgs e)
-    {
-        if (e.IsLoading) Volatile.Write(ref navigationError, null);
-        Changed?.Invoke();
-    }
-    private void OnLoadError(object? sender, LoadErrorEventArgs e)
-    {
-        if (e.Frame.IsMain && e.ErrorCode != CefErrorCode.Aborted)
-            Volatile.Write(ref navigationError, "Load failed: " + e.ErrorCode);
-        Changed?.Invoke();
-    }
-    private void OnTitleChanged(object? sender, TitleChangedEventArgs e)
-    {
-        Volatile.Write(ref title, string.IsNullOrWhiteSpace(e.Title) ? "New tab" : e.Title);
-        Changed?.Invoke();
-    }
 }
 
 // The WebView2 surface remains bound to its synthetic-profile lease by its

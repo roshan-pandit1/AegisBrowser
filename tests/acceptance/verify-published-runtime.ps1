@@ -49,13 +49,19 @@ function Assert-RuntimeComponent([string] $Name, [string] $Framework) {
     Write-Output "PUBLISHED_RUNTIME_COMPONENT: $Name product=$product sha256=$actualHash reference=$Framework/$ExpectedRuntimeVersion"
 }
 
-foreach ($file in @('AegisBrowser.exe', 'WebView2Loader.dll', 'CefSharp.BrowserSubprocess.exe', 'libcef.dll', 'coreclr.dll', 'hostfxr.dll', 'hostpolicy.dll')) {
+foreach ($file in @('AegisBrowser.exe', 'WebView2Loader.dll', 'coreclr.dll', 'hostfxr.dll', 'hostpolicy.dll')) {
     Assert-X64Pe $file
 }
 $null = Get-RequiredFile 'Microsoft.Web.WebView2.Core.dll'
 $null = Get-RequiredFile 'Microsoft.Web.WebView2.WinForms.dll'
-$null = Get-RequiredFile 'CefSharp.BrowserSubprocess.Core.dll'
 $null = Get-RequiredFile 'AegisBrowser.deps.json'
+
+$legacyCefFiles = @(Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object {
+    $_.Name -ieq 'libcef.dll' -or $_.Name -ilike 'CefSharp*' -or $_.Name -ieq 'chrome_elf.dll'
+})
+if ($legacyCefFiles.Count -gt 0) {
+    throw "Legacy CEF/CefSharp binaries must not be present in Release A publish output: $($legacyCefFiles[0].Name)"
+}
 
 $configPath = Get-RequiredFile 'AegisBrowser.runtimeconfig.json'
 $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
@@ -71,16 +77,8 @@ foreach ($name in @('Microsoft.NETCore.App', 'Microsoft.WindowsDesktop.App')) {
 }
 if ($included.Count -ne 2) { throw 'Unexpected additional bundled framework in the app runtime configuration.' }
 
-# CefSharp 154's self-contained package targets intentionally exclude the
-# subprocess runtimeconfig so the supplied subprocess uses the bundled runtime.
-# A changed subprocess runtimeconfig is rejected rather than guessed compatible.
-$subConfig = Join-Path $root 'CefSharp.BrowserSubprocess.runtimeconfig.json'
-if (Test-Path -LiteralPath $subConfig) {
-    throw 'Unexpected subprocess runtime configuration; its runtime binding requires independent verification.'
-}
-
 Assert-RuntimeComponent 'coreclr.dll' 'Microsoft.NETCore.App'
 Assert-RuntimeComponent 'System.Private.CoreLib.dll' 'Microsoft.NETCore.App'
 Assert-RuntimeComponent 'System.Windows.Forms.dll' 'Microsoft.WindowsDesktop.App'
-Write-Output "PASS: self-contained .NET $ExpectedRuntimeVersion metadata, required native files and AMD64 PE headers verified."
-Write-Output 'INCONCLUSIVE: file metadata alone does not establish subprocess runtime loading, native CEF behavior, navigation, or shutdown.'
+Write-Output "PASS: self-contained .NET $ExpectedRuntimeVersion metadata, WebView2 SDK binaries, zero legacy CEF files, and AMD64 PE headers verified."
+Write-Output 'INCONCLUSIVE: file metadata alone does not establish live WebView2 Evergreen Runtime loading, navigation, or shutdown.'

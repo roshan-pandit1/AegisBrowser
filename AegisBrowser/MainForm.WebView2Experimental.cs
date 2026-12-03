@@ -61,15 +61,9 @@ public sealed partial class MainForm
         experimentalProfileId = syntheticProfile;
         experimentalNetworkBoundary = new DevelopmentNetworkBoundary(syntheticProfile);
         experimentalJournal = new WebView2Diagnostics(1024, syntheticProfile);
-        // These fields belong to the existing CEF path. They are deliberately
-        // not used to apply CEF's global privacy settings in this mode.
         privacy = new PrivacySession();
-        historyTracker = new HistoryNavigationTracker(sessionHistory);
         bookmarkStar = new Button { Visible = false };
         Disposed += (_, _) => bookmarkStar.Dispose();
-        cookiePolicy = default;
-        webRtcPolicy = default;
-        letterboxZoomQuery = _ => Task.FromException<double>(new NotSupportedException());
         experimentalCloseGate = new SemaphoreSlim(1, 1);
         var upstreamPortText = Environment.GetEnvironmentVariable("AEGIS_EXPERIMENTAL_PROXY_UPSTREAM_PORT");
         var destinationPortText = Environment.GetEnvironmentVariable("AEGIS_EXPERIMENTAL_PROXY_DESTINATION_PORT");

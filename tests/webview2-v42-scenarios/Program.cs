@@ -7,7 +7,7 @@ void Check(bool value) { if (!value) throw new Exception("Scenario check failed:
 void Reject(params string[] args) { try { BrowserEngineSelection.Parse(args); } catch (ArgumentException) { count++; return; } throw new Exception("Expected scenario refusal: " + (count + 1)); }
 var profile = Guid.NewGuid();
 var profileArg = "--qualification-profile=" + profile.ToString("D");
-Check(BrowserEngineSelection.Parse([]).Engine == BrowserEngine.CefSharp);
+Check(BrowserEngineSelection.Parse([]).Engine == BrowserEngine.WebView2);
 Check(BrowserEngineSelection.Parse(["--engine=webview2", profileArg]).Scenario is null);
 foreach (var scenario in Enum.GetValues<WebView2Scenario>())
     Check(BrowserEngineSelection.Parse(["--engine=webview2", profileArg, "--lifecycle-scenario=" + scenario]).Scenario == scenario);

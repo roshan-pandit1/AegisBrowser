@@ -9,8 +9,8 @@ void Reject(string[] args) { try { _ = BrowserEngineSelection.Parse(args); Check
 var id = Guid.Parse("11111111-1111-1111-1111-111111111111");
 Check(BrowserEngineSelection.Parse([]).Engine == BrowserEngine.WebView2);
 Check(BrowserEngineSelection.Parse(["--profile=default"]).Engine == BrowserEngine.WebView2);
-Check(BrowserEngineSelection.Parse(["--engine=cef-legacy"]).Engine == BrowserEngine.CefSharp);
-Check(BrowserEngineSelection.Parse(["--engine=cef-legacy", "--profile=default"]).Engine == BrowserEngine.CefSharp);
+Reject(["--engine=cef-legacy"]);
+Reject(["--engine=cef-legacy", "--profile=default"]);
 var chosen = BrowserEngineSelection.Parse(["--engine=webview2", "--qualification-profile=" + id]);
 Check(chosen.Engine == BrowserEngine.WebView2Qualification && chosen.QualificationProfile == id);
 var mainExperiment = BrowserEngineSelection.Parse(["--engine=webview2-main", "--qualification-profile=" + id]);

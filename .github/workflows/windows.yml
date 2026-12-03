@@ -446,14 +446,16 @@ jobs:
         run: dotnet publish AegisBrowser/AegisBrowser.csproj -c Release -r win-x64 --self-contained true --no-build --no-restore -o artifacts/win-x64
       - name: Check release payload
         run: |
-          foreach ($file in @('AegisBrowser.exe', 'CefSharp.BrowserSubprocess.exe', 'libcef.dll', 'coreclr.dll')) {
+          foreach ($file in @('AegisBrowser.exe', 'WebView2Loader.dll', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'coreclr.dll')) {
             if (!(Get-ChildItem artifacts/win-x64 -Recurse -Filter $file)) { throw "Missing $file" }
           }
+          if (Get-ChildItem artifacts/win-x64 -Recurse -Include 'libcef.dll','CefSharp*') {
+            throw 'Legacy CEF/CefSharp files must not appear in Release A publish output.'
+          }
           ./tests/acceptance/verify-published-runtime.ps1 -PublishDirectory artifacts/win-x64 -ExpectedRuntimeVersion '10.0.15'
-          ./tests/acceptance/test-cef-runtime-manifest.ps1 -PublishDirectory artifacts/win-x64
           ./tests/acceptance/test-deterministic-zip.ps1
-          ./tests/acceptance/test-cef-notices.ps1 -PublishDirectory artifacts/win-x64
           ./tests/acceptance/test-dotnet-notices.ps1 -PublishDirectory artifacts/win-x64
+          ./tests/acceptance/test-webview2-notices.ps1 -PublishDirectory artifacts/win-x64
       - name: Reject unverified and pre-existing portable outputs
         timeout-minutes: 5
         run: ./tests/acceptance/test-package-publication.ps1 -PublishDirectory artifacts/win-x64

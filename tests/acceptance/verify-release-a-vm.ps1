@@ -420,7 +420,7 @@ $sandboxWv2Dir = Join-Path $sandboxProfileDir 'webview2-data'
 $procA = Start-Process -FilePath $exePath -ArgumentList "--profile=$sandboxProfile" -PassThru
 $hwndA = [IntPtr]::Zero
 try {
-    $expectedTitleA = 'DEVELOPMENT PREVIEW ' + [char]0x2014 + ' Aegis Browser ' + [char]0x2014 + ' ' + $sandboxProfile.ToLowerInvariant()
+    $expectedTitleA = 'RELEASE CANDIDATE (UNSIGNED) ' + [char]0x2014 + ' Aegis Browser ' + [char]0x2014 + ' ' + $sandboxProfile.ToLowerInvariant()
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while ([DateTime]::UtcNow -lt $deadline) {
         $procA.Refresh()
@@ -586,7 +586,7 @@ body { font-family: 'AegisVmFont', sans-serif; }
 "@
 
     $procB = Start-Process -FilePath $exePath -ArgumentList "--profile=$privSlug" -PassThru
-    $expectedTitleB = 'DEVELOPMENT PREVIEW ' + [char]0x2014 + ' Aegis Browser ' + [char]0x2014 + ' ' + $privSlug
+    $expectedTitleB = 'RELEASE CANDIDATE (UNSIGNED) ' + [char]0x2014 + ' Aegis Browser ' + [char]0x2014 + ' ' + $privSlug
     $hwndB = [IntPtr]::Zero
     $deadlineB = [DateTime]::UtcNow.AddSeconds(30)
     while ([DateTime]::UtcNow -lt $deadlineB) {
@@ -824,7 +824,7 @@ if (window.opener) {
 "@
 
     $procOauth = Start-Process -FilePath $exePath -ArgumentList "--profile=$oauthSlug" -PassThru
-    $expectedTitleOauth = 'DEVELOPMENT PREVIEW ' + [char]0x2014 + ' Aegis Browser ' + [char]0x2014 + ' ' + $oauthSlug
+    $expectedTitleOauth = 'RELEASE CANDIDATE (UNSIGNED) ' + [char]0x2014 + ' Aegis Browser ' + [char]0x2014 + ' ' + $oauthSlug
     $hwndOauth = [IntPtr]::Zero
     $dlOauth = [DateTime]::UtcNow.AddSeconds(30)
     while ([DateTime]::UtcNow -lt $dlOauth) {
@@ -937,7 +937,7 @@ try {
 </body>
 "@
     $procCold = Start-Process -FilePath $exePath -ArgumentList "--profile=$coldSlug" -PassThru
-    $expectedTitleCold = 'DEVELOPMENT PREVIEW ' + [char]0x2014 + ' Aegis Browser ' + [char]0x2014 + ' ' + $coldSlug
+    $expectedTitleCold = 'RELEASE CANDIDATE (UNSIGNED) ' + [char]0x2014 + ' Aegis Browser ' + [char]0x2014 + ' ' + $coldSlug
     $hwndCold = [IntPtr]::Zero
     $dlCold = [DateTime]::UtcNow.AddSeconds(30)
     while ([DateTime]::UtcNow -lt $dlCold) {

@@ -28,7 +28,7 @@
 </section>
 <h2>Current browser values</h2>
 <pre id="result" aria-live="polite">Collecting local observations…</pre>
-<script id="aegis-engine-metadata" type="application/json">{"engine":"CefSharp Legacy (Unsandboxed)","rendererSandboxed":false,"runtimeVersion":"CEF 154.0.340","profile":"legacy","userDataIsolation":"Legacy CEF profile root","privacyMode":"Standard","trackingPrevention":"Aegis ABP network filter","viewportLetterboxing":false,"webGlRestricted":false,"remoteFontsBlocked":false,"downloadsPolicy":"Denied (DenyDownloads)","proxyBoundary":"Fail-closed for required-proxy profiles"}</script>
+<script id="aegis-engine-metadata" type="application/json">{"engine":"Microsoft Edge WebView2 (Sandboxed Renderer)","rendererSandboxed":true,"runtimeVersion":"Evergreen","profile":"default","userDataIsolation":"Isolated per-profile folder (webview2-data)","privacyMode":"Standard","trackingPrevention":"Aegis ABP network filter + WebView2 Balanced","viewportLetterboxing":false,"webGlRestricted":false,"remoteFontsBlocked":false,"downloadsPolicy":"Denied (DownloadStarting canceled)","proxyBoundary":"Fail-closed for required-proxy profiles (EnsureRuntimeReady)"}</script>
 <script>
 'use strict';
 const read = fn => { try { return fn() ?? 'not exposed'; } catch { return 'unavailable'; } };

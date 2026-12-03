@@ -1,7 +1,7 @@
 namespace AegisBrowser.Core;
 
-public enum BrowserEngine { WebView2, CefSharp, WebView2Qualification, WebView2MainExperimental }
-public sealed record BrowserLaunch(BrowserEngine Engine, Guid QualificationProfile, string[] CefArguments,
+public enum BrowserEngine { WebView2, WebView2Qualification, WebView2MainExperimental }
+public sealed record BrowserLaunch(BrowserEngine Engine, Guid QualificationProfile, string[] ProfileArguments,
     WebView2Scenario? Scenario = null, bool StorageQualification = false, bool StorageInPrivate = false);
 
 public sealed record WebView2RuntimeStatus(bool IsAvailable, string? Version, string UserMessage);
@@ -27,7 +27,7 @@ public static class WebView2RuntimeAvailability
 public static class BrowserEngineSelection
 {
     // Standard desktop launches (--profile=<Name> or default) use sandboxed WebView2.
-    // Unsandboxed CefSharp requires explicit --engine=cef-legacy for legacy test harnesses.
+    // Legacy unsandboxed CefSharp support has been removed in Release A.
     // Qualification profiles remain isolated from application profiles.
     public static BrowserLaunch Parse(string[] args)
     {
@@ -39,13 +39,10 @@ public static class BrowserEngineSelection
             ValidateStandardProfileArgs(args);
             return new(BrowserEngine.WebView2, Guid.Empty, args);
         }
-        if (args[0].Equals("--engine=cef-legacy", StringComparison.OrdinalIgnoreCase))
+        if (args[0].Equals("--engine=cef-legacy", StringComparison.OrdinalIgnoreCase) ||
+            args[0].Equals("--engine=cefsharp", StringComparison.OrdinalIgnoreCase))
         {
-            var remaining = args[1..];
-            if (remaining.Any(a => a.StartsWith("--engine=", StringComparison.OrdinalIgnoreCase)))
-                throw new ArgumentException("Only one --engine option may be specified.");
-            ValidateStandardProfileArgs(remaining);
-            return new(BrowserEngine.CefSharp, Guid.Empty, remaining);
+            throw new ArgumentException("Legacy CefSharp engine support has been removed; standard profiles run on sandboxed WebView2.");
         }
         if (args.Length < 2 || args.Length > 5 ||
             !(args[0].Equals("--engine=webview2", StringComparison.OrdinalIgnoreCase) ||

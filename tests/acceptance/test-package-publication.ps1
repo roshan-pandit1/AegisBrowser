@@ -14,9 +14,9 @@ $originalTrust = $env:P403_PACKAGE_TRUST_DIR
 try {
     $source = Join-Path $root 'incomplete-publish'
     New-Item -ItemType Directory -Path $source -ErrorAction Stop | Out-Null
-    # Supply the genuine pinned CEF and runtime inputs, but omit the app exe.
+    # Supply the genuine pinned WebView2 and .NET runtime inputs, but omit the app exe.
     # The package passes the preflight notice checks and must fail after extraction.
-    foreach ($name in @('libcef.dll', 'coreclr.dll', 'System.Private.CoreLib.dll', 'System.Windows.Forms.dll', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll')) {
+    foreach ($name in @('coreclr.dll', 'System.Private.CoreLib.dll', 'System.Windows.Forms.dll', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll')) {
         Copy-Item -LiteralPath (Join-Path $PublishDirectory $name) -Destination (Join-Path $source $name) -ErrorAction Stop
     }
     $env:RUNNER_TEMP = $root
@@ -36,7 +36,7 @@ try {
 
     $existing = Join-Path $root 'existing-output'
     New-Item -ItemType Directory -Path $existing -ErrorAction Stop | Out-Null
-    $oldZip = Join-Path $existing 'AegisBrowser-DEVELOPMENT-PREVIEW-win-x64.zip'
+    $oldZip = Join-Path $existing 'AegisBrowser-Release-A-RC-win-x64-unsigned.zip'
     $oldChecksum = "$oldZip.sha256"
     [IO.File]::WriteAllText($oldZip, 'existing ZIP sentinel')
     [IO.File]::WriteAllText($oldChecksum, 'existing checksum sentinel')

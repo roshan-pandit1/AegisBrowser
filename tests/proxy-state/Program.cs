@@ -8,11 +8,9 @@ void Check(bool value)
 }
 
 var profile = Guid.NewGuid();
-var cefCapabilities = ExperimentalProxyCapabilities.ForEngine(BrowserEngine.CefSharp);
+var standardCapabilities = ExperimentalProxyCapabilities.ForEngine(BrowserEngine.WebView2);
 var webCapabilities = ExperimentalProxyCapabilities.ForEngine(BrowserEngine.WebView2MainExperimental);
-Check(cefCapabilities.BuildingBlocks.HasFlag(ExperimentalProxyCapability.HttpPreferenceConstruction));
-Check(cefCapabilities.BuildingBlocks.HasFlag(ExperimentalProxyCapability.UnauthenticatedSocks5PreferenceConstruction));
-Check(cefCapabilities.Evidence == ExperimentalProxyEvidence.CefFixtureOnly && !cefCapabilities.ProtectedBrowsingAuthorized);
+Check(standardCapabilities.BuildingBlocks == ExperimentalProxyCapability.None && standardCapabilities.Evidence == ExperimentalProxyEvidence.NotEstablished && !standardCapabilities.ProtectedBrowsingAuthorized);
 Check(webCapabilities.BuildingBlocks == ExperimentalProxyCapability.None && webCapabilities.Evidence == ExperimentalProxyEvidence.NotEstablished && !webCapabilities.ProtectedBrowsingAuthorized);
 Check(ExperimentalProxyCapabilities.ForEngine(BrowserEngine.WebView2Qualification) == webCapabilities);
 try { ExperimentalProxyCapabilities.ForEngine((BrowserEngine)int.MaxValue); throw new InvalidOperationException("Invalid engine accepted."); }

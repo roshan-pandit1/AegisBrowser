@@ -3,17 +3,14 @@ param(
     [Parameter(Mandatory)][string]$ArtifactZip,
     [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ExpectedZipSha256,
     [Parameter(Mandatory)][string]$PackageEvidence,
-    [Parameter(Mandatory)][string]$OutputFile
+    [Parameter(Mandatory)][string]$OutputFile,
+    [string]$ExpectedSourceCommit = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$pr90ZipSha256 = '8A95CE41A2FD16684810376A80D2C4C1FED8E02FBAFEA15630FBBD2B84D7263B'
-if ($ExpectedZipSha256 -ine $pr90ZipSha256) {
-    throw 'SBOM_SCOPE_MISMATCH: this generator is scoped to the recorded PR #90 ZIP.'
-}
 $zipPath = (Resolve-Path -LiteralPath $ArtifactZip).Path
 if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ine $ExpectedZipSha256) {
     throw 'SBOM_INPUT_MISMATCH: artifact ZIP differs from the expected hash.'
@@ -53,9 +50,16 @@ try {
     if ($null -eq $versionEntry -or $null -eq $depsEntry) { throw 'SBOM_IDENTITY_MISSING' }
     $reader = [IO.StreamReader]::new($versionEntry.Open())
     try { $versionText = $reader.ReadToEnd() } finally { $reader.Dispose() }
-    if ($versionText -notmatch '(?m)^Aegis Browser DEVELOPMENT PREVIEW' -or
-        $versionText -notmatch '(?m)^Source checkout commit: 1ee1dd284d2f6ad3ccb66593ce2984d56843063a\r?$') {
-        throw 'SBOM_IDENTITY_MISMATCH: package source self-report differs from PR #90 evidence.'
+    if ($versionText -notmatch '(?m)^Aegis Browser (DEVELOPMENT PREVIEW|RELEASE CANDIDATE)') {
+        throw 'SBOM_IDENTITY_MISMATCH: package VERSION.txt header is missing or unrecognized.'
+    }
+    $commitMatch = [regex]::Match($versionText, '(?m)^Source checkout commit:\s*([0-9a-f]{40})\r?$')
+    if (-not $commitMatch.Success) {
+        throw 'SBOM_IDENTITY_MISMATCH: package VERSION.txt does not record a 40-hex source commit.'
+    }
+    $observedCommit = $commitMatch.Groups[1].Value
+    if (-not [string]::IsNullOrEmpty($ExpectedSourceCommit) -and $observedCommit -ine $ExpectedSourceCommit) {
+        throw "SBOM_IDENTITY_MISMATCH: package commit '$observedCommit' differs from expected '$ExpectedSourceCommit'."
     }
     $reader = [IO.StreamReader]::new($depsEntry.Open())
     try { $deps = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
@@ -144,7 +148,7 @@ foreach ($file in $files) {
     })
 }
 
-$rootRef = 'aegis:preview:1ee1dd284d2f6ad3ccb66593ce2984d56843063a'
+$rootRef = 'aegis:rc:' + $observedCommit
 $rootDeps = @($packageComponents | ForEach-Object { $_['bom-ref'] }) + @($fileComponents | ForEach-Object { $_['bom-ref'] })
 $bom = [ordered]@{
     bomFormat = 'CycloneDX'
@@ -153,13 +157,13 @@ $bom = [ordered]@{
     metadata = @{
         component = @{
             type = 'application'
-            name = 'AegisBrowser DEVELOPMENT PREVIEW'
+            name = 'AegisBrowser Release Candidate (Unsigned Portable)'
             version = '1.0.0'
             'bom-ref' = $rootRef
             properties = @(
-                @{ name = 'aegis:source-commit'; value = 'Artifact VERSION.txt self-reports 1ee1dd284d2f6ad3ccb66593ce2984d56843063a; this is not independent source attestation' }
+                @{ name = 'aegis:source-commit'; value = "Artifact VERSION.txt self-reports $observedCommit; this is not independent source attestation" }
                 @{ name = 'aegis:artifact-sha256'; value = $ExpectedZipSha256.ToUpperInvariant() }
-                @{ name = 'aegis:scope'; value = 'PR #90 portable ZIP; file inventory and examined packages, not a complete embedded-component or legal analysis' }
+                @{ name = 'aegis:scope'; value = 'Release A portable ZIP (CefSharp removed, WebView2 Evergreen default); file inventory and examined NuGet packages, not a complete embedded-component or legal analysis' }
             )
         }
     }

@@ -5,18 +5,12 @@ namespace AegisBrowser;
 
 public sealed partial class MainForm
 {
-    private readonly bool standardWebView;
     private readonly string? standardProfileName;
     private readonly string? standardWebViewFolder;
     private readonly string? standardWebViewVersion;
     private readonly Dictionary<TabPage, WebView2StandardTab> standardWebViewTabs = new();
     private Task<CoreWebView2Environment>? standardEnvironmentTask;
     private TaskCompletionSource? standardBrowserExited;
-
-    public MainForm(string profile, string profilePath, string webView2UserDataFolder, ProfileLease lease, string webView2RuntimeVersion)
-        : this(profile, profilePath, null, null, lease, webView2UserDataFolder, webView2RuntimeVersion)
-    {
-    }
 
     private WebView2StandardTab? StandardWebViewCurrent =>
         tabs.SelectedTab is { } page && standardWebViewTabs.TryGetValue(page, out var tab) ? tab : null;
@@ -177,7 +171,6 @@ public sealed partial class MainForm
         closing = true;
         historyWindow?.Close();
         bookmarksWindow?.Close();
-        historyTracker.Close();
         sessionHistory.Clear();
 
         var hadTabs = standardWebViewTabs.Count > 0;

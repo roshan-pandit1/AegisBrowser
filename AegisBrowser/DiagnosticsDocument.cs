@@ -9,8 +9,8 @@ internal static class DiagnosticsDocument
     internal const string ContentSecurityPolicy =
         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
-    private const string LegacyMetadataTag =
-        "<script id=\"aegis-engine-metadata\" type=\"application/json\">{\"engine\":\"CefSharp Legacy (Unsandboxed)\",\"rendererSandboxed\":false,\"runtimeVersion\":\"CEF 154.0.340\",\"profile\":\"legacy\",\"userDataIsolation\":\"Legacy CEF profile root\",\"privacyMode\":\"Standard\",\"trackingPrevention\":\"Aegis ABP network filter\",\"viewportLetterboxing\":false,\"webGlRestricted\":false,\"remoteFontsBlocked\":false,\"downloadsPolicy\":\"Denied (DenyDownloads)\",\"proxyBoundary\":\"Fail-closed for required-proxy profiles\"}</script>";
+    private const string DefaultMetadataTag =
+        "<script id=\"aegis-engine-metadata\" type=\"application/json\">{\"engine\":\"Microsoft Edge WebView2 (Sandboxed Renderer)\",\"rendererSandboxed\":true,\"runtimeVersion\":\"Evergreen\",\"profile\":\"default\",\"userDataIsolation\":\"Isolated per-profile folder (webview2-data)\",\"privacyMode\":\"Standard\",\"trackingPrevention\":\"Aegis ABP network filter + WebView2 Balanced\",\"viewportLetterboxing\":false,\"webGlRestricted\":false,\"remoteFontsBlocked\":false,\"downloadsPolicy\":\"Denied (DownloadStarting canceled)\",\"proxyBoundary\":\"Fail-closed for required-proxy profiles (EnsureRuntimeReady)\"}</script>";
 
     internal static string LoadTemplate()
     {
@@ -46,8 +46,8 @@ internal static class DiagnosticsDocument
             proxyBoundary = "Fail-closed for required-proxy profiles (EnsureRuntimeReady)"
         });
         var replacement = "<script id=\"aegis-engine-metadata\" type=\"application/json\">" + metadataJson + "</script>";
-        var html = template.Contains(LegacyMetadataTag, StringComparison.Ordinal)
-            ? template.Replace(LegacyMetadataTag, replacement, StringComparison.Ordinal)
+        var html = template.Contains(DefaultMetadataTag, StringComparison.Ordinal)
+            ? template.Replace(DefaultMetadataTag, replacement, StringComparison.Ordinal)
             : template;
         return Encoding.UTF8.GetBytes(html);
     }
