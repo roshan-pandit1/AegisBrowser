@@ -6,8 +6,14 @@ $resolvedPublish = (Resolve-Path $PublishDirectory).Path
 $exe = Join-Path $resolvedPublish 'AegisBrowser.exe'
 $appDll = Join-Path $resolvedPublish 'AegisBrowser.dll'
 if (!(Test-Path -LiteralPath $appDll -PathType Leaf)) { throw 'Published AegisBrowser.dll is missing.' }
-$dllText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($appDll))
-if (!$dllText.Contains('id="engine-state"') -or !$dllText.Contains('Microsoft Edge WebView2 (Sandboxed Renderer)')) {
+$dllBytes = [IO.File]::ReadAllBytes($appDll)
+$dllUtf8 = [Text.Encoding]::UTF8.GetString($dllBytes)
+$dllUtf16 = [Text.Encoding]::Unicode.GetString($dllBytes)
+$diagFile = Join-Path $resolvedPublish 'diagnostics.html'
+$diagText = if (Test-Path -LiteralPath $diagFile -PathType Leaf) { [IO.File]::ReadAllText($diagFile, [Text.Encoding]::UTF8) } else { '' }
+$hasEngineState = $dllUtf8.Contains('id="engine-state"') -or $dllUtf16.Contains('id="engine-state"') -or $diagText.Contains('id="engine-state"')
+$hasWv2Marker = $dllUtf8.Contains('Microsoft Edge WebView2 (Sandboxed Renderer)') -or $dllUtf16.Contains('Microsoft Edge WebView2 (Sandboxed Renderer)')
+if (-not $hasEngineState -or -not $hasWv2Marker) {
     throw 'Published AegisBrowser.dll does not contain the expected WebView2 #engine-state diagnostics markers.'
 }
 $profile = 'smoke-' + [guid]::NewGuid().ToString('N')

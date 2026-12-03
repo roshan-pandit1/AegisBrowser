@@ -333,7 +333,11 @@ public sealed partial class MainForm : Form
             status.Text = "Address rejected. Use HTTP(S), aegis:diagnostics or about:blank; credentials and other schemes are not supported.";
             return false;
         }
-        if (standardWebView) StandardWebViewCurrent?.Navigate(result.Url!);
+        if (standardWebView)
+        {
+            StandardWebViewCurrent?.Navigate(result.Url!);
+            StandardWebViewCurrent?.FocusView();
+        }
         else Current?.Load(result.Url!);
         return true;
     }

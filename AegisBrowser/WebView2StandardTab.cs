@@ -167,6 +167,11 @@ internal sealed class WebView2StandardTab : IDisposable
         if (!closing && !disposed) core?.Stop();
     }
 
+    internal void FocusView()
+    {
+        if (!closing && !disposed && !control.IsDisposed) control.Focus();
+    }
+
     internal void ShowDevTools()
     {
         if (!closing && !disposed && core is not null)
@@ -335,20 +340,42 @@ internal sealed class WebView2StandardTab : IDisposable
         {
             var result = WebView2ParityPolicy.EvaluatePermission(e.PermissionKind.ToString(), e.Uri, webView.Source);
             e.SavesInProfile = result.SavesInProfile;
-            e.State = result.Decision == WebView2PermissionDecision.Prompt
-                ? CoreWebView2PermissionState.Default
-                : CoreWebView2PermissionState.Deny;
+            if (result.Decision == WebView2PermissionDecision.Prompt)
+            {
+                e.State = CoreWebView2PermissionState.Default;
+            }
+            else
+            {
+                e.State = CoreWebView2PermissionState.Deny;
+                e.Handled = true;
+            }
             reportStatus(result.StatusMessage);
         };
 
         webView.FrameCreated += (_, frameArgs) =>
         {
-            frameArgs.Frame.PermissionRequested += (_, permArgs) =>
+            var frame = frameArgs.Frame;
+            string? frameUri = null;
+            frame.NavigationStarting += (_, navArgs) =>
             {
-                var result = WebView2ParityPolicy.EvaluatePermission(permArgs.PermissionKind.ToString(), permArgs.Uri, webView.Source);
-                permArgs.State = result.Decision == WebView2PermissionDecision.Prompt
-                    ? CoreWebView2PermissionState.Default
-                    : CoreWebView2PermissionState.Deny;
+                if (WebView2ParityPolicy.IsDiagnosticsUrl(navArgs.Uri) || !WebView2ParityPolicy.IsAllowedNavigation(navArgs.Uri))
+                    navArgs.Cancel = true;
+                else
+                    frameUri = navArgs.Uri;
+            };
+            frame.PermissionRequested += (_, permArgs) =>
+            {
+                var effectiveUri = !string.IsNullOrEmpty(frameUri) ? frameUri : permArgs.Uri;
+                var result = WebView2ParityPolicy.EvaluatePermission(permArgs.PermissionKind.ToString(), effectiveUri, webView.Source);
+                if (result.Decision == WebView2PermissionDecision.Prompt)
+                {
+                    permArgs.State = CoreWebView2PermissionState.Default;
+                }
+                else
+                {
+                    permArgs.State = CoreWebView2PermissionState.Deny;
+                    permArgs.Handled = true;
+                }
                 reportStatus(result.StatusMessage);
             };
         };
@@ -384,6 +411,7 @@ internal sealed class WebView2StandardTab : IDisposable
                 popup = new WebView2PopupWindow(
                     ownerForm,
                     webView.Environment,
+                    e.Uri,
                     profileName,
                     runtimeVersion,
                     privacy,
@@ -393,6 +421,7 @@ internal sealed class WebView2StandardTab : IDisposable
                     reportStatus);
                 popups.Add(popup);
                 popup.FormClosed += (_, _) => popups.Remove(popup);
+                popup.Show(ownerForm);
                 await popup.InitializeAsync();
                 if (closing || disposed || popup.IsDisposed || popup.Core is null)
                 {
@@ -402,13 +431,12 @@ internal sealed class WebView2StandardTab : IDisposable
                 }
                 e.NewWindow = popup.Core;
                 e.Handled = true;
-                popup.Show(ownerForm);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 e.Handled = true;
                 popup?.Close();
-                reportStatus("Popup could not be opened.");
+                reportStatus("Popup could not be opened: " + ex.GetType().Name);
             }
             finally
             {
@@ -507,6 +535,7 @@ internal sealed class WebView2StandardTab : IDisposable
 internal sealed class WebView2PopupWindow : Form
 {
     private readonly CoreWebView2Environment environment;
+    private readonly string? initialUri;
     private readonly string profileName;
     private readonly string runtimeVersion;
     private readonly PrivacySession privacy;
@@ -521,6 +550,7 @@ internal sealed class WebView2PopupWindow : Form
     private long activeHistoryGeneration;
     private string? committedHistoryUrl;
     private ulong? activeNavigationId;
+    private bool mainDocumentPending = true;
     private bool closing;
 
     internal CoreWebView2? Core { get; private set; }
@@ -528,6 +558,7 @@ internal sealed class WebView2PopupWindow : Form
     internal WebView2PopupWindow(
         Form owner,
         CoreWebView2Environment environment,
+        string? initialUri,
         string profileName,
         string runtimeVersion,
         PrivacySession privacy,
@@ -537,6 +568,7 @@ internal sealed class WebView2PopupWindow : Form
         Action<string> reportStatus)
     {
         this.environment = environment;
+        this.initialUri = initialUri;
         this.profileName = profileName;
         this.runtimeVersion = runtimeVersion;
         this.privacy = privacy;
@@ -545,6 +577,7 @@ internal sealed class WebView2PopupWindow : Form
         this.disableRemoteFonts = disableRemoteFonts;
         this.reportStatus = reportStatus;
 
+        originBox.Text = initialUri ?? "";
         Text = $"{PreviewStatus.Label} — Popup — {profileName}";
         DesktopStyle.Apply(this);
         StartPosition = FormStartPosition.CenterParent;
@@ -574,7 +607,11 @@ internal sealed class WebView2PopupWindow : Form
         WebView2StandardTab.ApplyTrackingPrevention(webView, privacy.Configuration);
         WebView2StandardTab.RegisterResourceFilter(webView);
 
-        webView.WindowCloseRequested += (_, _) => Close();
+        webView.WindowCloseRequested += (_, _) =>
+        {
+            if (!closing && !IsDisposed && IsHandleCreated)
+                BeginInvoke((Action)(() => { if (!IsDisposed) Close(); }));
+        };
         webView.SourceChanged += (_, _) => originBox.Text = webView.Source;
         webView.DocumentTitleChanged += (_, _) =>
         {
@@ -590,9 +627,11 @@ internal sealed class WebView2PopupWindow : Form
             if (WebView2ParityPolicy.IsDiagnosticsUrl(e.Uri) || !WebView2ParityPolicy.IsAllowedNavigation(e.Uri))
             {
                 e.Cancel = true;
+                mainDocumentPending = false;
                 reportStatus("Popup navigation blocked: unsupported scheme or embedded credentials.");
                 return;
             }
+            mainDocumentPending = true;
             originBox.Text = e.Uri;
             activeNavigationId = e.NavigationId;
             activeHistoryGeneration = sessionHistory.BeginNavigation(historyTabId);
@@ -600,6 +639,7 @@ internal sealed class WebView2PopupWindow : Form
         };
         webView.NavigationCompleted += (_, e) =>
         {
+            mainDocumentPending = false;
             originBox.Text = webView.Source;
             if (activeNavigationId == e.NavigationId)
             {
@@ -624,11 +664,18 @@ internal sealed class WebView2PopupWindow : Form
         webView.WebResourceRequested += (_, e) =>
         {
             var isMain = e.ResourceContext == CoreWebView2WebResourceContext.Document &&
-                         string.Equals(e.Request.Uri, originBox.Text, StringComparison.Ordinal);
+                         (mainDocumentPending ||
+                          string.Equals(e.Request.Uri, initialUri, StringComparison.Ordinal) ||
+                          string.Equals(e.Request.Uri, originBox.Text, StringComparison.Ordinal));
+            var topUrl = isMain
+                ? e.Request.Uri
+                : (!string.IsNullOrEmpty(webView.Source) && webView.Source != "about:blank"
+                    ? webView.Source
+                    : (string.IsNullOrEmpty(originBox.Text) ? initialUri : originBox.Text));
             var eval = WebView2ParityPolicy.EvaluateResourceRequest(
                 e.Request.Uri,
                 e.Request.Method,
-                webView.Source,
+                topUrl,
                 e.ResourceContext.ToString(),
                 isMain,
                 disableRemoteFonts,
@@ -646,10 +693,43 @@ internal sealed class WebView2PopupWindow : Form
         {
             var result = WebView2ParityPolicy.EvaluatePermission(e.PermissionKind.ToString(), e.Uri, webView.Source);
             e.SavesInProfile = result.SavesInProfile;
-            e.State = result.Decision == WebView2PermissionDecision.Prompt
-                ? CoreWebView2PermissionState.Default
-                : CoreWebView2PermissionState.Deny;
+            if (result.Decision == WebView2PermissionDecision.Prompt)
+            {
+                e.State = CoreWebView2PermissionState.Default;
+            }
+            else
+            {
+                e.State = CoreWebView2PermissionState.Deny;
+                e.Handled = true;
+            }
             reportStatus(result.StatusMessage);
+        };
+        webView.FrameCreated += (_, frameArgs) =>
+        {
+            var frame = frameArgs.Frame;
+            string? frameUri = null;
+            frame.NavigationStarting += (_, navArgs) =>
+            {
+                if (WebView2ParityPolicy.IsDiagnosticsUrl(navArgs.Uri) || !WebView2ParityPolicy.IsAllowedNavigation(navArgs.Uri))
+                    navArgs.Cancel = true;
+                else
+                    frameUri = navArgs.Uri;
+            };
+            frame.PermissionRequested += (_, permArgs) =>
+            {
+                var effectiveUri = !string.IsNullOrEmpty(frameUri) ? frameUri : permArgs.Uri;
+                var result = WebView2ParityPolicy.EvaluatePermission(permArgs.PermissionKind.ToString(), effectiveUri, webView.Source);
+                if (result.Decision == WebView2PermissionDecision.Prompt)
+                {
+                    permArgs.State = CoreWebView2PermissionState.Default;
+                }
+                else
+                {
+                    permArgs.State = CoreWebView2PermissionState.Deny;
+                    permArgs.Handled = true;
+                }
+                reportStatus(result.StatusMessage);
+            };
         };
         webView.DownloadStarting += (_, e) =>
         {

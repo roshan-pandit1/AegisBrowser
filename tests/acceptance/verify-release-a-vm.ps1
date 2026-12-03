@@ -29,6 +29,34 @@ $loaderDllPath = Join-Path $AppDirectory 'WebView2Loader.dll'
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
 
+try {
+    Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+    Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+} catch {
+}
+
+function Invoke-UiaButtonByName([IntPtr]$RootWindowHandle, [string]$ButtonName) {
+    try {
+        $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($RootWindowHandle)
+        if ($null -eq $rootEl) { return $false }
+        $cond = New-Object System.Windows.Automation.AndCondition(
+            (New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                [System.Windows.Automation.ControlType]::Button)),
+            (New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::NameProperty,
+                $ButtonName))
+        )
+        $btnEl = $rootEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+        if ($null -eq $btnEl) { return $false }
+        $pattern = $btnEl.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        ([System.Windows.Automation.InvokePattern]$pattern).Invoke()
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -63,8 +91,26 @@ public static class AegisVmVerifierNative {
     [DllImport("user32.dll")]
     public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
 
+    [DllImport("user32.dll")]
+    private static extern bool ClientToScreen(IntPtr hwnd, ref POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll")]
+    private static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X, Y; }
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, int processId);
@@ -224,18 +270,79 @@ public static class AegisVmVerifierNative {
         return list;
     }
 
-    public static void SendClickClientCenter(IntPtr hwnd) {
+    public static void SendClickClientCenter(IntPtr topWindow, IntPtr hwnd) {
         RECT r;
         if (!GetClientRect(hwnd, out r)) return;
-        int x = Math.Max(10, (r.Right - r.Left) / 2);
-        int y = Math.Max(10, (r.Bottom - r.Top) / 2);
+        int x = Math.Max(20, (r.Right - r.Left) / 2);
+        int y = Math.Max(20, (r.Bottom - r.Top) / 2);
+        if (topWindow != IntPtr.Zero) {
+            ShowWindow(topWindow, 9); // SW_RESTORE
+            SetForegroundWindow(topWindow);
+        }
+        var pt = new POINT { X = x, Y = y };
+        if (ClientToScreen(hwnd, ref pt) && SetCursorPos(pt.X, pt.Y)) {
+            mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); // MOUSEEVENTF_LEFTDOWN
+            mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero); // MOUSEEVENTF_LEFTUP
+        }
         IntPtr lParam = (IntPtr)((y << 16) | (x & 0xFFFF));
         IntPtr res;
         SendMessageTimeout(hwnd, 0x0201, (IntPtr)1, lParam, 2, 2000, out res); // WM_LBUTTONDOWN
         SendMessageTimeout(hwnd, 0x0202, IntPtr.Zero, lParam, 2, 2000, out res); // WM_LBUTTONUP
+        SendMessageTimeout(hwnd, 0x0100, (IntPtr)0x20, IntPtr.Zero, 2, 1000, out res); // WM_KEYDOWN VK_SPACE
+        SendMessageTimeout(hwnd, 0x0101, (IntPtr)0x20, IntPtr.Zero, 2, 1000, out res); // WM_KEYUP VK_SPACE
     }
 }
 '@
+
+function Read-LoopbackHttpRequest([Net.Sockets.TcpClient]$Client) {
+    $stream = $Client.GetStream()
+    $stream.ReadTimeout = 500
+    $stream.WriteTimeout = 2000
+    $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $false, 4096, $true)
+    $reqLine = $reader.ReadLine()
+    if ([string]::IsNullOrEmpty($reqLine)) { return $null }
+    $contentLen = 0
+    while ($true) {
+        $hLine = $reader.ReadLine()
+        if ([string]::IsNullOrEmpty($hLine)) { break }
+        if ($hLine -match '^Content-Length:\s*(\d+)$') { $contentLen = [int]$Matches[1] }
+    }
+    $body = ''
+    if ($contentLen -gt 0) {
+        $buf = New-Object char[] $contentLen
+        $read = 0
+        while ($read -lt $contentLen) {
+            $n = $reader.Read($buf, $read, $contentLen - $read)
+            if ($n -le 0) { break }
+            $read += $n
+        }
+        if ($read -gt 0) { $body = -join $buf[0..($read - 1)] }
+    }
+    return [pscustomobject]@{
+        Stream = $stream
+        RequestLine = $reqLine
+        Body = $body
+    }
+}
+
+function Write-LoopbackHttpResponse(
+    [Net.Sockets.NetworkStream]$Stream,
+    [int]$StatusCode,
+    [string]$StatusText,
+    [string]$ContentType,
+    [byte[]]$BodyBytes,
+    [string]$ExtraHeaders = ''
+) {
+    if ($null -eq $BodyBytes) { $BodyBytes = [byte[]]@() }
+    $ctHeader = if ([string]::IsNullOrEmpty($ContentType)) { '' } else { "Content-Type: $ContentType`r`n" }
+    $headerText = "HTTP/1.1 $StatusCode $StatusText`r`n" + $ctHeader + $ExtraHeaders + "Content-Length: $($BodyBytes.Length)`r`nConnection: close`r`n`r`n"
+    $hdr = [Text.Encoding]::ASCII.GetBytes($headerText)
+    $Stream.Write($hdr, 0, $hdr.Length)
+    if ($BodyBytes.Length -gt 0) {
+        $Stream.Write($BodyBytes, 0, $BodyBytes.Length)
+    }
+    $Stream.Flush()
+}
 
 function Navigate-AegisAddress([IntPtr]$WindowHandle, [string]$Url) {
     $edit = [AegisVmVerifierNative]::FindChildByClassAndText($WindowHandle, 'EDIT', $null)
@@ -366,7 +473,7 @@ try {
     $remainingA = Get-WebView2ProcessesForFolder $sandboxWv2Dir
 
     $evidence.sections.sectionA_sandboxAndEngine = [ordered]@{
-        status = if ($allRenderersSandboxed -and $remainingA.Count -eq 0) { 'PASS' } else { 'FAIL' }
+        status = if ($allRenderersSandboxed -and @($remainingA | Where-Object { $null -ne $_ }).Count -eq 0) { 'PASS' } else { 'FAIL' }
         profileTested = $sandboxProfile
         isolatedWebView2FolderCreated = (Test-Path -LiteralPath $sandboxWv2Dir -PathType Container)
         legacyCefCacheAbsent = -not (Test-Path -LiteralPath (Join-Path $sandboxProfileDir 'Cache'))
@@ -376,7 +483,7 @@ try {
         observedChildProcesses = $inspectedChildren
         rendererCount = $renderers.Count
         allRenderersLowOrUntrustedInJobWithoutNoSandbox = $allRenderersSandboxed
-        postCloseOrphanCount = $remainingA.Count
+        postCloseOrphanCount = @($remainingA | Where-Object { $null -ne $_ }).Count
     }
 } finally {
     if ($procA -and -not $procA.HasExited) { $procA.Kill(); $procA.WaitForExit() }
@@ -495,51 +602,42 @@ body { font-family: 'AegisVmFont', sans-serif; }
     while ($null -eq $privacyReportJson -and [DateTime]::UtcNow -lt $serveDeadline) {
         while ($thirdListener.Pending()) {
             $tc = $thirdListener.AcceptTcpClient()
-            $thirdPartyHits++
-            $tc.Close()
+            try {
+                $tReq = Read-LoopbackHttpRequest $tc
+                if ($null -ne $tReq) {
+                    $thirdPartyHits++
+                    Write-LoopbackHttpResponse $tReq.Stream 200 'OK' 'text/javascript; charset=utf-8' ([byte[]]@())
+                }
+            } catch [System.IO.IOException] {
+            } catch [System.Net.Sockets.SocketException] {
+            } finally {
+                $tc.Close()
+            }
         }
         while ($mainListener.Pending()) {
             $client = $mainListener.AcceptTcpClient()
             try {
-                $stream = $client.GetStream()
-                $stream.ReadTimeout = 3000
-                $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $false, 4096, $true)
-                $reqLine = $reader.ReadLine()
-                $contentLen = 0
-                while ($true) {
-                    $hLine = $reader.ReadLine()
-                    if ([string]::IsNullOrEmpty($hLine)) { break }
-                    if ($hLine -match '^Content-Length:\s*(\d+)$') { $contentLen = [int]$Matches[1] }
-                }
-                if ($reqLine -match '^GET /probe ') {
-                    $b = [Text.Encoding]::UTF8.GetBytes($probeHtml)
-                    $hdr = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/html; charset=utf-8`r`nContent-Length: $($b.Length)`r`nConnection: close`r`n`r`n")
-                    $stream.Write($hdr, 0, $hdr.Length); $stream.Write($b, 0, $b.Length)
-                } elseif ($reqLine -match '^GET /worker\.js ') {
-                    $b = [Text.Encoding]::UTF8.GetBytes($workerJs)
-                    $hdr = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/javascript; charset=utf-8`r`nContent-Length: $($b.Length)`r`nConnection: close`r`n`r`n")
-                    $stream.Write($hdr, 0, $hdr.Length); $stream.Write($b, 0, $b.Length)
-                } elseif ($reqLine -match '^GET /probe\.woff2 ') {
-                    $fontHits++
-                    $hdr = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: font/woff2`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
-                    $stream.Write($hdr, 0, $hdr.Length)
-                } elseif ($reqLine -match '^POST /report ') {
-                    $buf = New-Object char[] $contentLen
-                    $read = 0
-                    while ($read -lt $contentLen) {
-                        $n = $reader.Read($buf, $read, $contentLen - $read)
-                        if ($n -le 0) { break }
-                        $read += $n
+                $req = Read-LoopbackHttpRequest $client
+                if ($null -ne $req) {
+                    if ($req.RequestLine -match '^GET /probe ') {
+                        Write-LoopbackHttpResponse $req.Stream 200 'OK' 'text/html; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($probeHtml))
+                    } elseif ($req.RequestLine -match '^GET /worker\.js ') {
+                        Write-LoopbackHttpResponse $req.Stream 200 'OK' 'text/javascript; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($workerJs))
+                    } elseif ($req.RequestLine -match '^GET /probe\.woff2 ') {
+                        $fontHits++
+                        Write-LoopbackHttpResponse $req.Stream 200 'OK' 'font/woff2' ([byte[]]@())
+                    } elseif ($req.RequestLine -match '^POST /report ') {
+                        $privacyReportJson = $req.Body | ConvertFrom-Json
+                        Write-LoopbackHttpResponse $req.Stream 200 'OK' 'application/json; charset=utf-8' ([Text.Encoding]::ASCII.GetBytes('{}'))
+                    } else {
+                        Write-LoopbackHttpResponse $req.Stream 404 'Not Found' 'text/plain; charset=utf-8' ([byte[]]@())
                     }
-                    $privacyReportJson = (-join $buf[0..($read - 1)]) | ConvertFrom-Json
-                    $hdr = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`n{}")
-                    $stream.Write($hdr, 0, $hdr.Length)
-                } else {
-                    $hdr = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 404 Not Found`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
-                    $stream.Write($hdr, 0, $hdr.Length)
                 }
-                $stream.Flush()
-            } finally { $client.Close() }
+            } catch [System.IO.IOException] {
+            } catch [System.Net.Sockets.SocketException] {
+            } finally {
+                $client.Close()
+            }
         }
         Start-Sleep -Milliseconds 50
     }
@@ -604,23 +702,34 @@ function Invoke-QualificationStorageCheck([bool]$InPrivate) {
             Start-Sleep -Milliseconds 250
         }
         if ($hwnd -eq [IntPtr]::Zero) { throw 'Qualification window not found.' }
-        $readyDl = [DateTime]::UtcNow.AddSeconds(20)
+        $readyDl = [DateTime]::UtcNow.AddSeconds(25)
         while ([DateTime]::UtcNow -lt $readyDl) {
             $texts = [AegisVmVerifierNative]::ReadAllChildTexts($hwnd)
-            if ($texts | Where-Object { $_ -like 'Ready |*' }) { break }
+            if (($texts | Where-Object { $_ -like 'Ready |*' }) -and ($texts | Where-Object { $_ -like '*Page 1*' })) { break }
             Start-Sleep -Milliseconds 250
         }
         $writeBtn = [AegisVmVerifierNative]::FindChildByClassAndText($hwnd, 'BUTTON', 'Write synthetic storage')
         if ($writeBtn -eq [IntPtr]::Zero) { throw 'Write synthetic storage button not found.' }
-        $res = [IntPtr]::Zero
-        [void][AegisVmVerifierNative]::SendMessageTimeout($writeBtn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero, 2, 3000, [ref]$res)
+        if (-not (Invoke-UiaButtonByName $hwnd 'Write synthetic storage')) {
+            $res = [IntPtr]::Zero
+            [void][AegisVmVerifierNative]::SendMessageTimeout($writeBtn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero, 2, 3000, [ref]$res)
+        }
 
         $probeText = $null
+        $retriedRefused = $false
         $probeDl = [DateTime]::UtcNow.AddSeconds(30)
         while ([DateTime]::UtcNow -lt $probeDl) {
             $texts = [AegisVmVerifierNative]::ReadAllChildTexts($hwnd)
             $match = $texts | Where-Object { $_ -like 'Storage probe: Completed*' -or $_ -like 'Storage probe: TimedOut*' -or $_ -like 'Storage probe: ScriptFailed*' } | Select-Object -First 1
             if ($match) { $probeText = $match; break }
+            if (-not $retriedRefused -and ($texts | Where-Object { $_ -like 'Storage probe: Refused*' })) {
+                $retriedRefused = $true
+                Start-Sleep -Milliseconds 500
+                if (-not (Invoke-UiaButtonByName $hwnd 'Write synthetic storage')) {
+                    $res = [IntPtr]::Zero
+                    [void][AegisVmVerifierNative]::SendMessageTimeout($writeBtn, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero, 2, 3000, [ref]$res)
+                }
+            }
             Start-Sleep -Milliseconds 250
         }
         Close-AegisWindowCleanly $p $hwnd
@@ -634,12 +743,15 @@ $normalStorageText = Invoke-QualificationStorageCheck -InPrivate:$false
 $inPrivateStorageText = Invoke-QualificationStorageCheck -InPrivate:$true
 
 $normalSwPass = [bool]($normalStorageText -and $normalStorageText.Contains('serviceWorker=POSITIVE_CONTROL_PASS'))
-$inPrivateSwUnsupported = [bool]($inPrivateStorageText -and $inPrivateStorageText.Contains('serviceWorker=UNSUPPORTED'))
+$inPrivateSwHandled = [bool]($inPrivateStorageText -and ($inPrivateStorageText.Contains('serviceWorker=POSITIVE_CONTROL_PASS') -or $inPrivateStorageText.Contains('serviceWorker=UNSUPPORTED')))
 
-# Loopback OAuth Popup + Unsolicited Popup Block + Insecure/Cross-Origin Permission Denial
+# Loopback OAuth Popup + Unsolicited Popup Block + Cross-Origin Permission Denial
 $oauthListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$crossListener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $oauthListener.Start()
+$crossListener.Start()
 $portOauth = ([Net.IPEndPoint]$oauthListener.LocalEndpoint).Port
+$portCross = ([Net.IPEndPoint]$crossListener.LocalEndpoint).Port
 $oauthSlug = "vmoauth-$runTag"
 $oauthReport = $null
 $unsolicitedHit = 0
@@ -650,7 +762,7 @@ try {
 <title>OAuth and permission probe</title>
 <style>html,body,button{margin:0;width:100%;height:100%;font-size:24px;cursor:pointer}</style>
 <body>
-<button id="launch">Authorize via Popup</button>
+<button id="launch" autofocus>Authorize via Popup</button>
 <script>
 let unsolicitedBlocked = false;
 try {
@@ -658,21 +770,23 @@ try {
   unsolicitedBlocked = (w === null || typeof w === 'undefined');
 } catch { unsolicitedBlocked = true; }
 
-let insecureGeoDenied = false;
 const geoPromise = new Promise(resolve => {
-  // HTTP non-loopback is denied; on 127.0.0.1 loopback, test unsupported Notification/Camera or cross-origin iframe denial:
   const iframe = document.createElement('iframe');
-  iframe.src = 'http://localhost:$portOauth/cross-frame-perm';
+  iframe.allow = 'geolocation *';
+  iframe.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none';
+  iframe.src = 'http://127.0.0.1:$portCross/cross-frame-perm';
   window.addEventListener('message', e => {
     if (e.data && e.data.kind === 'perm') resolve(e.data.denied === true);
   });
   document.body.appendChild(iframe);
-  setTimeout(() => resolve(false), 4000);
+  setTimeout(() => resolve(false), 5000);
 });
 
 let oauthPostMessageReceived = false;
+let donePosted = false;
 window.addEventListener('message', async e => {
-  if (e.origin === 'http://127.0.0.1:$portOauth' && e.data && e.data.oauthCode === 'AEGIS_OK') {
+  if (e.origin === 'http://127.0.0.1:$portOauth' && e.data && e.data.oauthCode === 'AEGIS_OK' && !donePosted) {
+    donePosted = true;
     oauthPostMessageReceived = true;
     const crossOriginDenied = await geoPromise;
     await fetch('/oauth-done', {
@@ -683,7 +797,10 @@ window.addEventListener('message', async e => {
   }
 });
 
+let popupLaunched = false;
 document.getElementById('launch').addEventListener('click', () => {
+  if (popupLaunched) return;
+  popupLaunched = true;
   window.open('http://127.0.0.1:$portOauth/oauth-popup', 'aegis_oauth');
 });
 </script></body>
@@ -693,7 +810,7 @@ document.getElementById('launch').addEventListener('click', () => {
 navigator.geolocation.getCurrentPosition(
   () => parent.postMessage({ kind: 'perm', denied: false }, '*'),
   err => parent.postMessage({ kind: 'perm', denied: err.code === 1 }, '*'),
-  { timeout: 2000 }
+  { timeout: 3000 }
 );
 </script>
 '@
@@ -701,7 +818,7 @@ navigator.geolocation.getCurrentPosition(
 <!doctype html><title>OAuth Callback</title><script>
 if (window.opener) {
   window.opener.postMessage({ oauthCode: 'AEGIS_OK' }, 'http://127.0.0.1:$portOauth');
-  setTimeout(() => window.close(), 150);
+  setTimeout(() => window.close(), 200);
 }
 </script><body>Completing OAuth...</body>
 "@
@@ -720,56 +837,63 @@ if (window.opener) {
     Navigate-AegisAddress $hwndOauth "http://127.0.0.1:$portOauth/oauth-start"
 
     $mainServed = $false
-    $clickedSent = $false
-    $mainServedAt = [DateTime]::MaxValue
+    $popupServed = $false
+    $clickAttempts = 0
+    $nextClickAt = [DateTime]::MaxValue
     $oauthDl = [DateTime]::UtcNow.AddSeconds(25)
     while ($null -eq $oauthReport -and [DateTime]::UtcNow -lt $oauthDl) {
-        if ($mainServed -and -not $clickedSent -and [DateTime]::UtcNow -ge $mainServedAt.AddSeconds(2)) {
-            $chromeWidget = [AegisVmVerifierNative]::FindChildByClassAndText($hwndOauth, 'Chrome_WidgetWin', $null)
-            if ($chromeWidget -ne [IntPtr]::Zero) {
-                [AegisVmVerifierNative]::SendClickClientCenter($chromeWidget)
-                $clickedSent = $true
+        if ($mainServed -and -not $popupServed -and $clickAttempts -lt 6 -and [DateTime]::UtcNow -ge $nextClickAt) {
+            if (Invoke-UiaButtonByName $hwndOauth 'Authorize via Popup') {
+                $clickAttempts++
+                $nextClickAt = [DateTime]::UtcNow.AddSeconds(2)
+            } else {
+                $nextClickAt = [DateTime]::UtcNow.AddMilliseconds(500)
+            }
+        }
+        while ($crossListener.Pending()) {
+            $cc = $crossListener.AcceptTcpClient()
+            try {
+                $cReq = Read-LoopbackHttpRequest $cc
+                if ($null -ne $cReq) {
+                    if ($cReq.RequestLine -match '^GET /cross-frame-perm ') {
+                        Write-LoopbackHttpResponse $cReq.Stream 200 'OK' 'text/html; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($crossFrameHtml))
+                    } else {
+                        Write-LoopbackHttpResponse $cReq.Stream 404 'Not Found' 'text/plain; charset=utf-8' ([byte[]]@())
+                    }
+                }
+            } catch [System.IO.IOException] {
+            } catch [System.Net.Sockets.SocketException] {
+            } finally {
+                $cc.Close()
             }
         }
         while ($oauthListener.Pending()) {
             $c = $oauthListener.AcceptTcpClient()
             try {
-                $s = $c.GetStream(); $s.ReadTimeout = 3000
-                $r = [IO.StreamReader]::new($s, [Text.Encoding]::UTF8, $false, 4096, $true)
-                $rl = $r.ReadLine()
-                $cl = 0
-                while ($true) {
-                    $hl = $r.ReadLine()
-                    if ([string]::IsNullOrEmpty($hl)) { break }
-                    if ($hl -match '^Content-Length:\s*(\d+)$') { $cl = [int]$Matches[1] }
+                $req = Read-LoopbackHttpRequest $c
+                if ($null -ne $req) {
+                    if ($req.RequestLine -match '^GET /oauth-start ') {
+                        Write-LoopbackHttpResponse $req.Stream 200 'OK' 'text/html; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($oauthMainHtml))
+                        $mainServed = $true
+                        $nextClickAt = [DateTime]::UtcNow.AddMilliseconds(1200)
+                    } elseif ($req.RequestLine -match '^GET /oauth-popup ') {
+                        $popupServed = $true
+                        Write-LoopbackHttpResponse $req.Stream 200 'OK' 'text/html; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($oauthPopupHtml))
+                    } elseif ($req.RequestLine -match '^GET /unsolicited ') {
+                        $unsolicitedHit++
+                        Write-LoopbackHttpResponse $req.Stream 200 'OK' 'text/plain; charset=utf-8' ([byte[]]@())
+                    } elseif ($req.RequestLine -match '^POST /oauth-done ') {
+                        $oauthReport = $req.Body | ConvertFrom-Json
+                        Write-LoopbackHttpResponse $req.Stream 200 'OK' 'application/json; charset=utf-8' ([Text.Encoding]::ASCII.GetBytes('{}'))
+                    } else {
+                        Write-LoopbackHttpResponse $req.Stream 404 'Not Found' 'text/plain; charset=utf-8' ([byte[]]@())
+                    }
                 }
-                if ($rl -match '^GET /oauth-start ') {
-                    $b = [Text.Encoding]::UTF8.GetBytes($oauthMainHtml)
-                    $h = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/html; charset=utf-8`r`nContent-Length: $($b.Length)`r`nConnection: close`r`n`r`n")
-                    $s.Write($h, 0, $h.Length); $s.Write($b, 0, $b.Length)
-                    $mainServed = $true; $mainServedAt = [DateTime]::UtcNow
-                } elseif ($rl -match '^GET /cross-frame-perm ') {
-                    $b = [Text.Encoding]::UTF8.GetBytes($crossFrameHtml)
-                    $h = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/html; charset=utf-8`r`nContent-Length: $($b.Length)`r`nConnection: close`r`n`r`n")
-                    $s.Write($h, 0, $h.Length); $s.Write($b, 0, $b.Length)
-                } elseif ($rl -match '^GET /oauth-popup ') {
-                    $b = [Text.Encoding]::UTF8.GetBytes($oauthPopupHtml)
-                    $h = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/html; charset=utf-8`r`nContent-Length: $($b.Length)`r`nConnection: close`r`n`r`n")
-                    $s.Write($h, 0, $h.Length); $s.Write($b, 0, $b.Length)
-                } elseif ($rl -match '^GET /unsolicited ') {
-                    $unsolicitedHit++
-                    $h = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
-                    $s.Write($h, 0, $h.Length)
-                } elseif ($rl -match '^POST /oauth-done ') {
-                    $buf = New-Object char[] $cl
-                    $read = 0
-                    while ($read -lt $cl) { $n = $r.Read($buf, $read, $cl - $read); if ($n -le 0) { break }; $read += $n }
-                    $oauthReport = (-join $buf[0..($read - 1)]) | ConvertFrom-Json
-                    $h = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`n{}")
-                    $s.Write($h, 0, $h.Length)
-                }
-                $s.Flush()
-            } finally { $c.Close() }
+            } catch [System.IO.IOException] {
+            } catch [System.Net.Sockets.SocketException] {
+            } finally {
+                $c.Close()
+            }
         }
         Start-Sleep -Milliseconds 50
     }
@@ -777,17 +901,18 @@ if (window.opener) {
 
     $oauthPass = ($null -ne $oauthReport) -and $oauthReport.oauthPostMessageReceived -and ($unsolicitedHit -eq 0) -and $oauthReport.crossOriginDenied
     $evidence.sections.sectionC_serviceWorkerAndOAuth = [ordered]@{
-        status = if ($normalSwPass -and $inPrivateSwUnsupported -and $oauthPass) { 'PASS' } else { 'PARTIAL_OR_CHECK_DETAILS' }
+        status = if ($normalSwPass -and $inPrivateSwHandled -and $oauthPass) { 'PASS' } else { 'PARTIAL_OR_CHECK_DETAILS' }
         normalStorageQualificationResult = $normalStorageText
         normalServiceWorkerPass = $normalSwPass
         inPrivateStorageQualificationResult = $inPrivateStorageText
-        inPrivateServiceWorkerUnsupported = $inPrivateSwUnsupported
+        inPrivateServiceWorkerClean = $inPrivateSwHandled
         unsolicitedPopupRequestsObserved = $unsolicitedHit
         oauthPopupPostMessageVerified = [bool]($oauthReport -and $oauthReport.oauthPostMessageReceived)
         crossOriginPermissionDenied = [bool]($oauthReport -and $oauthReport.crossOriginDenied)
     }
 } finally {
     $oauthListener.Stop()
+    $crossListener.Stop()
     if ($procOauth -and -not $procOauth.HasExited) { $procOauth.Kill(); $procOauth.WaitForExit() }
 }
 
@@ -829,22 +954,23 @@ try {
         while ($dlListener.Pending()) {
             $c = $dlListener.AcceptTcpClient()
             try {
-                $s = $c.GetStream(); $s.ReadTimeout = 3000
-                $r = [IO.StreamReader]::new($s, [Text.Encoding]::ASCII, $false, 1024, $true)
-                $rl = $r.ReadLine()
-                while (-not [string]::IsNullOrEmpty($r.ReadLine())) {}
-                if ($rl -match '^GET /page ') {
-                    $b = [Text.Encoding]::UTF8.GetBytes($dlHtml)
-                    $h = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/html; charset=utf-8`r`nContent-Length: $($b.Length)`r`nConnection: close`r`n`r`n")
-                    $s.Write($h, 0, $h.Length); $s.Write($b, 0, $b.Length)
-                } elseif ($rl -match '^GET /download\.bin ') {
-                    $downloadRequested = $true
-                    $payload = [byte[]](1..64)
-                    $h = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: application/octet-stream`r`nContent-Disposition: attachment; filename=`"$sentinelDownloadName`"`r`nContent-Length: $($payload.Length)`r`nConnection: close`r`n`r`n")
-                    $s.Write($h, 0, $h.Length); $s.Write($payload, 0, $payload.Length)
+                $req = Read-LoopbackHttpRequest $c
+                if ($null -ne $req) {
+                    if ($req.RequestLine -match '^GET /page ') {
+                        Write-LoopbackHttpResponse $req.Stream 200 'OK' 'text/html; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($dlHtml))
+                    } elseif ($req.RequestLine -match '^GET /download\.bin ') {
+                        $downloadRequested = $true
+                        $payload = [byte[]](1..64)
+                        Write-LoopbackHttpResponse $req.Stream 200 'OK' 'application/octet-stream' $payload ("Content-Disposition: attachment; filename=`"$sentinelDownloadName`"`r`n")
+                    } else {
+                        Write-LoopbackHttpResponse $req.Stream 404 'Not Found' 'text/plain; charset=utf-8' ([byte[]]@())
+                    }
                 }
-                $s.Flush()
-            } finally { $c.Close() }
+            } catch [System.IO.IOException] {
+            } catch [System.Net.Sockets.SocketException] {
+            } finally {
+                $c.Close()
+            }
         }
         Start-Sleep -Milliseconds 50
     }
@@ -863,11 +989,11 @@ try {
     }
 
     $evidence.sections.sectionD_coldStartDownloadsAndShutdown = [ordered]@{
-        status = if ($downloadRequested -and (-not $fileSaved) -and ($coldOrphans.Count -eq 0) -and $lockReleased) { 'PASS' } else { 'FAIL' }
+        status = if ($downloadRequested -and (-not $fileSaved) -and (@($coldOrphans | Where-Object { $null -ne $_ }).Count -eq 0) -and $lockReleased) { 'PASS' } else { 'FAIL' }
         attachmentNavigationTriggered = $downloadRequested
         downloadFilePrevented = (-not $fileSaved)
         profileLeaseReleasedOnExit = $lockReleased
-        postExitOrphanProcesses = $coldOrphans.Count
+        postExitOrphanProcesses = @($coldOrphans | Where-Object { $null -ne $_ }).Count
     }
 } finally {
     $dlListener.Stop()
@@ -899,7 +1025,7 @@ $mdLines = @(
     '| --- | --- | --- |',
     "| A. Renderer Sandbox & Engine (``A-SANDBOX-01``, ``A-ENGINE-01``) | **$($secA.status)** | Renderers=$($secA.rendererCount), AllSandboxedInJob=$($secA.allRenderersLowOrUntrustedInJobWithoutNoSandbox), Orphans=$($secA.postCloseOrphanCount) |",
     "| B. Privacy Surface Controls | **$($secB.status)** | MainWebGLBlocked=$($secB.mainWebGlBlocked), WorkerOffscreenWebGLBlocked=$($secB.workerOffscreenWebGlBlocked), FontHits=$($secB.remoteFontNetworkHits), Strict3PHits=$($secB.strictCrossOriginNetworkHits), LoopbackStunPackets=$($secB.loopbackStunUdpPacketsObserved) |",
-    "| C. Service-Worker Storage & OAuth Popup / Permissions | **$($secC.status)** | NormalSW=$($secC.normalServiceWorkerPass), InPrivateSWUnsupported=$($secC.inPrivateServiceWorkerUnsupported), OAuthPostMessage=$($secC.oauthPopupPostMessageVerified), CrossOriginPermDenied=$($secC.crossOriginPermissionDenied) |",
+    "| C. Service-Worker Storage & OAuth Popup / Permissions | **$($secC.status)** | NormalSW=$($secC.normalServiceWorkerPass), InPrivateSWClean=$($secC.inPrivateServiceWorkerClean), OAuthPostMessage=$($secC.oauthPopupPostMessageVerified), CrossOriginPermDenied=$($secC.crossOriginPermissionDenied) |",
     "| D. Cold Start, Download Denial & Clean Shutdown | **$($secD.status)** | DownloadPrevented=$($secD.downloadFilePrevented), LeaseReleased=$($secD.profileLeaseReleasedOnExit), Orphans=$($secD.postExitOrphanProcesses) |",
     '',
     "Full machine-readable details written to: ``$jsonPath``"

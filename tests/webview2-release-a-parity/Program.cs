@@ -240,4 +240,18 @@ Check(readmeText.Contains("https://thirdpartysource.microsoft.com", StringCompar
       readmeText.Contains("endorse", StringComparison.OrdinalIgnoreCase),
       "third-party-licenses/README.md documents WebView2 SDK, Evergreen Runtime, thirdpartysource URL, and non-endorsement");
 
+// 7. Regression check: WebView2PopupWindow shows owner HWND before EnsureCoreWebView2Async and defers WindowCloseRequested
+var standardTabSource = File.ReadAllText(Path.Combine(repoRoot, "AegisBrowser", "WebView2StandardTab.cs"), Encoding.UTF8);
+var showIdx = standardTabSource.IndexOf("popup.Show(ownerForm);", StringComparison.Ordinal);
+var initIdx = standardTabSource.IndexOf("await popup.InitializeAsync();", StringComparison.Ordinal);
+Check(showIdx > 0 && initIdx > showIdx,
+    "WebView2PopupWindow creates visible HWND via Show(ownerForm) before EnsureCoreWebView2Async");
+Check(standardTabSource.Contains("BeginInvoke((Action)(() => { if (!IsDisposed) Close(); }))", StringComparison.Ordinal),
+    "WebView2PopupWindow defers WindowCloseRequested via BeginInvoke to avoid re-entrant COM teardown");
+Check(standardTabSource.Contains("permArgs.Handled = true;", StringComparison.Ordinal) &&
+      standardTabSource.Contains("var effectiveUri = !string.IsNullOrEmpty(frameUri) ? frameUri : permArgs.Uri;", StringComparison.Ordinal),
+    "Subframe PermissionRequested sets Handled=true and evaluates the subframe's navigated origin even under Chromium permission delegation");
+Check(WebView2ParityPolicy.EvaluatePermission("Geolocation", "http://127.0.0.1:50002/cross-frame", "http://127.0.0.1:50001/oauth-start").Decision == WebView2PermissionDecision.Deny,
+    "different loopback ports are distinct origins and cross-origin geolocation is denied");
+
 Console.WriteLine($"RELEASE_A_WEBVIEW2_PARITY_CHECKS={checks}");
