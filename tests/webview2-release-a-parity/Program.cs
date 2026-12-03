@@ -221,4 +221,23 @@ Check(diagHtml.Contains("Microsoft Edge WebView2 (Sandboxed Renderer)", StringCo
       diagHtml.Contains("default-src 'none'", StringComparison.Ordinal),
       "diagnostics HTML reports sandboxed WebView2 engine and isolated profile state under strict CSP");
 
+// 6. WebView2 SDK redistribution notice integrity check
+var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+var licensePath = Path.Combine(repoRoot, "third-party-licenses", "WEBVIEW2-SDK-LICENSE.txt");
+var noticePath = Path.Combine(repoRoot, "third-party-licenses", "WEBVIEW2-SDK-THIRD-PARTY-NOTICES.txt");
+var readmePath = Path.Combine(repoRoot, "third-party-licenses", "README.md");
+Check(File.Exists(licensePath) &&
+      Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(licensePath))) ==
+      "0AF8F1B807512AAE39C2AC1AA4D0CAE65CABECB6FD554B8439A5162A0D6ECA55",
+      "WEBVIEW2-SDK-LICENSE.txt matches exact Microsoft.Web.WebView2 1.0.4370.26 SHA-256");
+Check(File.Exists(noticePath) &&
+      Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(noticePath))) ==
+      "106423785C5B7EBA0A8E61D1837F2132E9C828E20AD530F565D981C1DF60DD90",
+      "WEBVIEW2-SDK-THIRD-PARTY-NOTICES.txt matches exact Microsoft.Web.WebView2 1.0.4370.26 SHA-256");
+var readmeText = File.ReadAllText(readmePath, Encoding.UTF8);
+Check(readmeText.Contains("https://thirdpartysource.microsoft.com", StringComparison.Ordinal) &&
+      readmeText.Contains("Evergreen Runtime", StringComparison.Ordinal) &&
+      readmeText.Contains("endorse", StringComparison.OrdinalIgnoreCase),
+      "third-party-licenses/README.md documents WebView2 SDK, Evergreen Runtime, thirdpartysource URL, and non-endorsement");
+
 Console.WriteLine($"RELEASE_A_WEBVIEW2_PARITY_CHECKS={checks}");
