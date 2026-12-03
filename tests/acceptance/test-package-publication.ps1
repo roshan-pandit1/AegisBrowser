@@ -3,7 +3,8 @@ param([Parameter(Mandatory)][string]$PublishDirectory)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-if (-not $IsWindows) { throw 'The package publication check requires Windows.' }
+$runningOnWindows = ($env:OS -eq 'Windows_NT') -or ((Get-Variable -Name IsWindows -ValueOnly -ErrorAction SilentlyContinue) -eq $true)
+if (-not $runningOnWindows) { throw 'The package publication check requires Windows.' }
 $runner = if ($env:RUNNER_TEMP) { [IO.Path]::GetFullPath($env:RUNNER_TEMP) } else { [IO.Path]::GetFullPath([IO.Path]::GetTempPath()) }
 $id = [guid]::NewGuid().ToString('N')
 $root = Join-Path $runner ('aegis-package-publication-' + $id)
@@ -15,14 +16,14 @@ try {
     New-Item -ItemType Directory -Path $source -ErrorAction Stop | Out-Null
     # Supply the genuine pinned CEF and runtime inputs, but omit the app exe.
     # The package passes the preflight notice checks and must fail after extraction.
-    foreach ($name in @('libcef.dll', 'coreclr.dll', 'System.Private.CoreLib.dll', 'System.Windows.Forms.dll')) {
+    foreach ($name in @('libcef.dll', 'coreclr.dll', 'System.Private.CoreLib.dll', 'System.Windows.Forms.dll', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll')) {
         Copy-Item -LiteralPath (Join-Path $PublishDirectory $name) -Destination (Join-Path $source $name) -ErrorAction Stop
     }
     $env:RUNNER_TEMP = $root
     if ($env:GITHUB_ACTIONS -eq 'true') { $env:P403_PACKAGE_TRUST_DIR = Join-Path $root 'unused-trust' }
     $output = Join-Path $root 'failed-output'
     $failed = $false
-    try { & ./scripts/package-portable.ps1 -PublishDirectory $source -OutputDirectory $output }
+    try { & ./scripts/package-portable.ps1 -PublishDirectory $source -OutputDirectory $output -AllowOfflinePackageWithoutSmoke }
     catch {
         if ($_.Exception.Message -notlike '*Required publish file is missing: AegisBrowser.exe*') { throw }
         $failed = $true
@@ -42,7 +43,7 @@ try {
     $beforeZip = (Get-FileHash -LiteralPath $oldZip -Algorithm SHA256).Hash
     $beforeChecksum = (Get-FileHash -LiteralPath $oldChecksum -Algorithm SHA256).Hash
     $rejected = $false
-    try { & ./scripts/package-portable.ps1 -PublishDirectory $source -OutputDirectory $existing }
+    try { & ./scripts/package-portable.ps1 -PublishDirectory $source -OutputDirectory $existing -AllowOfflinePackageWithoutSmoke }
     catch {
         if ($_.Exception.Message -notlike 'PACKAGE_OUTPUT_EXISTS:*') { throw }
         $rejected = $true

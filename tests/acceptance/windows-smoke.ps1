@@ -1,9 +1,18 @@
 param([string]$PublishDirectory = "artifacts/win-x64")
 $ErrorActionPreference = 'Stop'
-if (!$IsWindows) { throw 'This test requires PowerShell 7 on Windows.' }
-$exe = Join-Path (Resolve-Path $PublishDirectory) 'AegisBrowser.exe'
+$runningOnWindows = ($env:OS -eq 'Windows_NT') -or ((Get-Variable -Name IsWindows -ValueOnly -ErrorAction SilentlyContinue) -eq $true)
+if (-not $runningOnWindows) { throw 'This test requires Windows.' }
+$resolvedPublish = (Resolve-Path $PublishDirectory).Path
+$exe = Join-Path $resolvedPublish 'AegisBrowser.exe'
+$appDll = Join-Path $resolvedPublish 'AegisBrowser.dll'
+if (!(Test-Path -LiteralPath $appDll -PathType Leaf)) { throw 'Published AegisBrowser.dll is missing.' }
+$dllText = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($appDll))
+if (!$dllText.Contains('id="engine-state"') -or !$dllText.Contains('Microsoft Edge WebView2 (Sandboxed Renderer)')) {
+    throw 'Published AegisBrowser.dll does not contain the expected WebView2 #engine-state diagnostics markers.'
+}
 $profile = 'smoke-' + [guid]::NewGuid().ToString('N')
 $profilePath = Join-Path $env:LOCALAPPDATA "AegisBrowser/Profiles/profile-$profile"
+$webView2DataPath = Join-Path $profilePath 'webview2-data'
 $process = $null
 $listener = $null
 $idlePeer = $null
@@ -155,11 +164,20 @@ public static class AegisSmokeInput {
     } while ([DateTime]::UtcNow -lt $deadline)
     if ($browserHandle -eq [IntPtr]::Zero) { throw 'Expected browser window was not found for the test-owned process.' }
     Add-PackageTrace 'window_ready'
-    # Let asynchronous Chromium startup progress; an early window alone is insufficient.
+    # Let asynchronous WebView2 environment creation and diagnostics startup settle.
     Start-Sleep -Seconds 5
     $process.Refresh()
     if ($process.HasExited) { throw 'Browser exited immediately after showing its window.' }
-    if (!(Test-Path (Join-Path $profilePath 'Cache'))) { throw 'Persistent Chromium cache directory was not created.' }
+    if (!(Test-Path -LiteralPath $webView2DataPath -PathType Container)) {
+        throw 'Persistent WebView2 user-data directory (webview2-data) was not created.'
+    }
+    if (Test-Path -LiteralPath (Join-Path $profilePath 'Cache')) {
+        throw 'Unexpected legacy CefSharp Cache directory was created during a default WebView2 launch.'
+    }
+    foreach ($toolbarCaption in @('Privacy', 'Profiles', ('More ' + [char]0x25BE))) {
+        $btn = [AegisSmokeInput]::FindUniqueChild($browserHandle, $process.Id, 'WindowsForms10.BUTTON.', $toolbarCaption)
+        if ($btn -eq [IntPtr]::Zero) { throw "Expected toolbar button '$toolbarCaption' was not found on MainForm." }
+    }
 
     # Exercise the launched executable itself with a test-owned loopback HTTP
     # endpoint. This is independent evidence of a navigation; it is not a TLS test.
@@ -315,7 +333,18 @@ public static class AegisSmokeInput {
     if (!$process.WaitForExit(15000)) { throw 'Browser did not exit within 15 seconds of normal close.' }
     if ($process.ExitCode -ne 0) { throw "Browser exited with code $($process.ExitCode)" }
     Add-PackageTrace 'browser_exit' $process.ExitCode
-    Write-Output 'PASS: Windows published-app window startup, profile cache creation and normal close.'
+    $orphanDeadline = [DateTime]::UtcNow.AddSeconds(5)
+    $orphans = @()
+    do {
+        $orphans = @(Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($webView2DataPath, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        if ($orphans.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $orphanDeadline)
+    if ($orphans.Count -ne 0) {
+        throw "Orphaned msedgewebview2.exe processes remained for profile ($($orphans.ProcessId -join ','))."
+    }
+    Write-Output 'PASS: Windows published-app WebView2 window startup, isolated webview2-data creation, UI chrome checks, and zero-orphan close.'
     if (!$httpsUrl) { Write-Output 'NOT TESTED: HTTPS/TLS (the hosted-runner fixture was not enabled).' }
     Write-Output 'NOT TESTED: permissions, cookie behavior or visual correctness.'
     if ($httpsHelper) {

@@ -1,8 +1,11 @@
 param([string]$PublishDirectory = 'artifacts/win-x64', [string]$OutputDirectory = 'artifacts/portable',
-    [ValidateRange(1, 20)][int]$SmokeRuns = 1)
-throw 'BLOCKED: portable packaging invokes unaudited native acceptance; no authorization verifier is configured.'
+    [ValidateRange(1, 20)][int]$SmokeRuns = 1, [switch]$AllowOfflinePackageWithoutSmoke)
+if (-not $AllowOfflinePackageWithoutSmoke) {
+    throw 'BLOCKED: portable packaging with live smoke execution requires an isolated VM or -AllowOfflinePackageWithoutSmoke for offline archive preparation.'
+}
 $ErrorActionPreference = 'Stop'
-if (!$IsWindows) { throw 'Packaging verification requires Windows.' }
+$runningOnWindows = ($env:OS -eq 'Windows_NT') -or ((Get-Variable -Name IsWindows -ValueOnly -ErrorAction SilentlyContinue) -eq $true)
+if (-not $runningOnWindows) { throw 'Packaging verification requires Windows.' }
 if ($SmokeRuns -gt 1 -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:P403_PACKAGE_TRUST_DIR)) {
     throw 'Repeated HTTPS smoke runs require the disposable hosted runner and trust fixture.'
 }
@@ -12,6 +15,7 @@ if ($env:GITHUB_ACTIONS -eq 'true' -and [string]::IsNullOrWhiteSpace($env:P403_P
 $source = (Resolve-Path $PublishDirectory).Path
 ./tests/acceptance/verify-cef-notices.ps1 -PublishDirectory $source -CreditsFile 'third-party-licenses/CEF-CREDITS.html'
 ./tests/acceptance/verify-dotnet-notices.ps1 -PublishDirectory $source -NoticeDirectory 'third-party-licenses'
+./tests/acceptance/verify-webview2-notices.ps1 -PublishDirectory $source -NoticeDirectory 'third-party-licenses'
 $output = [IO.Path]::GetFullPath($OutputDirectory).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
 $outputParent = [IO.Path]::GetDirectoryName($output)
 if ([string]::IsNullOrEmpty($outputParent) -or [string]::IsNullOrEmpty([IO.Path]::GetFileName($output))) {
@@ -46,12 +50,27 @@ Copy-Item docs/production-release.md (Join-Path $bundle 'production-release.md')
 Copy-Item docs/search.md (Join-Path $bundle 'SEARCH.md')
 Copy-Item docs/profile-manager.md (Join-Path $bundle 'PROFILE-MANAGER.md')
 Copy-Item BUILD-STATUS.md (Join-Path $bundle 'BUILD-STATUS.md')
-# Include the unmodified notices for the pinned CEF and CefSharp packages.
+# Include the unmodified notices for the pinned WebView2, .NET, CEF and CefSharp packages.
 # Keep the accompanying attribution file next to the distributed notices.
 Copy-Item -LiteralPath 'third-party-licenses' -Destination (Join-Path $bundle 'third-party-licenses') -Recurse
+$verificationBundle = Join-Path $bundle 'verification'
+New-Item -ItemType Directory -Force -Path $verificationBundle | Out-Null
+foreach ($vScript in @('tests/acceptance/windows-smoke.ps1', 'tests/acceptance/verify-release-a-vm.ps1')) {
+    if (Test-Path -LiteralPath $vScript -PathType Leaf) {
+        Copy-Item -LiteralPath $vScript -Destination (Join-Path $verificationBundle ([IO.Path]::GetFileName($vScript)))
+    }
+}
 $revision = git rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Could not record source revision' }
-@("Aegis Browser DEVELOPMENT PREVIEW - production NO_GO", "Source checkout commit: $revision", "Target: win-x64, self-contained .NET 10.0.15", "Chromium security-fix coverage is unqualified; stock CefSharp does not support the CEF renderer sandbox.", "Required-proxy profiles remain blocked; network containment is not established.", "Read PORTABLE-CANDIDATE.md and ENGINE-SELECTION.md. Manual release acceptance remains required.") | Set-Content (Join-Path $bundle 'VERSION.txt')
+@(
+    "Aegis Browser DEVELOPMENT PREVIEW - production NO_GO (pending Day 2/3 Windows 11 VM acceptance)",
+    "Source checkout commit: $revision",
+    "Target: win-x64, self-contained .NET 10.0.15",
+    "Default engine: Microsoft Edge WebView2 Evergreen Runtime (sandboxed renderer, isolated per-profile webview2-data).",
+    "Legacy CefSharp 154 remains behind explicit --engine=cef-legacy only and is scheduled for Day 3 removal.",
+    "Required-proxy profiles remain blocked by EnsureRuntimeReady; OS network containment is not enabled in Release A.",
+    "Read PORTABLE-CANDIDATE.md and release-rc1.md. Disposable Windows 11 VM verification remains required."
+) | Set-Content (Join-Path $bundle 'VERSION.txt')
 ./scripts/write-deterministic-zip.ps1 -SourceDirectory $bundle -ArchivePath $zip
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 $extract = Join-Path $stage 'extracted'
@@ -60,8 +79,9 @@ $unpacked = Join-Path $extract 'AegisBrowser'
 $expected = @(Get-ChildItem $bundle -Recurse -File)
 $actual = @(Get-ChildItem $unpacked -Recurse -File)
 if ($expected.Count -ne $actual.Count) { throw 'ZIP file count mismatch' }
+$bundlePrefix = $bundle.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
 foreach ($file in $expected) {
-    $relative = [IO.Path]::GetRelativePath($bundle, $file.FullName)
+    $relative = $file.FullName.Substring($bundlePrefix.Length)
     $restored = Join-Path $unpacked $relative
     if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash $restored).Hash) { throw "ZIP content mismatch: $relative" }
 }
@@ -73,6 +93,8 @@ if ((Get-FileHash -LiteralPath (Join-Path $unpacked 'third-party-licenses/CEF-RU
 }
 ./tests/acceptance/verify-cef-notices.ps1 -PublishDirectory $unpacked -CreditsFile (Join-Path $unpacked 'third-party-licenses/CEF-CREDITS.html')
 ./tests/acceptance/verify-dotnet-notices.ps1 -PublishDirectory $unpacked -NoticeDirectory (Join-Path $unpacked 'third-party-licenses')
+./tests/acceptance/verify-webview2-notices.ps1 -PublishDirectory $unpacked -NoticeDirectory (Join-Path $unpacked 'third-party-licenses')
+if (-not $AllowOfflinePackageWithoutSmoke) {
 $smokeFailures = 0
 for ($run = 1; $run -le $SmokeRuns; $run++) {
     try {
@@ -96,6 +118,9 @@ for ($run = 1; $run -le $SmokeRuns; $run++) {
 }
 if ($smokeFailures) { throw "PACKAGE_HTTPS_SUMMARY: passed=$($SmokeRuns - $smokeFailures) failed=$smokeFailures" }
 Write-Output "PACKAGE_HTTPS_SUMMARY: passed=$SmokeRuns failed=0"
+} else {
+Write-Output "PACKAGE_SMOKE_DEFERRED: offline package verified; run verification/verify-release-a-vm.ps1 and verification/windows-smoke.ps1 inside disposable Windows 11 VM or Windows Sandbox."
+}
 "$hash  $([IO.Path]::GetFileName($zip))" | Set-Content -LiteralPath $sidecar -ErrorAction Stop
 # A same-parent directory rename publishes both validated files together. The
 # destination must still be absent: Directory.Move never overwrites an existing

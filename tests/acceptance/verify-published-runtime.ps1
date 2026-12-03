@@ -49,9 +49,11 @@ function Assert-RuntimeComponent([string] $Name, [string] $Framework) {
     Write-Output "PUBLISHED_RUNTIME_COMPONENT: $Name product=$product sha256=$actualHash reference=$Framework/$ExpectedRuntimeVersion"
 }
 
-foreach ($file in @('AegisBrowser.exe', 'CefSharp.BrowserSubprocess.exe', 'libcef.dll', 'coreclr.dll', 'hostfxr.dll', 'hostpolicy.dll')) {
+foreach ($file in @('AegisBrowser.exe', 'WebView2Loader.dll', 'CefSharp.BrowserSubprocess.exe', 'libcef.dll', 'coreclr.dll', 'hostfxr.dll', 'hostpolicy.dll')) {
     Assert-X64Pe $file
 }
+$null = Get-RequiredFile 'Microsoft.Web.WebView2.Core.dll'
+$null = Get-RequiredFile 'Microsoft.Web.WebView2.WinForms.dll'
 $null = Get-RequiredFile 'CefSharp.BrowserSubprocess.Core.dll'
 $null = Get-RequiredFile 'AegisBrowser.deps.json'
 
