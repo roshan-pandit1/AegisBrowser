@@ -476,14 +476,26 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                     outbound = CopyDeveloperBodyAsync(stream, upstreamStream, contentLength.GetValueOrDefault(), chunked, relay.Token);
                 if (!tunnel)
                 {
-                    var response = await ReadDeveloperHeaderAsync(upstreamStream, deadline.Token).ConfigureAwait(false);
-                    var responseParts = response.Split("\r\n", 2)[0].Split(' ', 3);
-                    if (responseParts.Length < 2 || responseParts[0] is not ("HTTP/1.0" or "HTTP/1.1") ||
-                        !int.TryParse(responseParts[1], out var status) || status is < 100 or > 599)
-                        throw new InvalidDataException("Invalid upstream response.");
-                    responseStarted = true;
-                    await stream.WriteAsync(Encoding.Latin1.GetBytes(response), deadline.Token).ConfigureAwait(false);
-                    tunnel = (connect && status is >= 200 and < 300) || (!connect && upgrade && status == 101);
+                    for (var informational = 0; ; informational++)
+                    {
+                        if (informational > 16) throw new InvalidDataException("Too many informational responses.");
+                        var response = await ReadDeveloperHeaderAsync(upstreamStream, deadline.Token).ConfigureAwait(false);
+                        var responseParts = response.Split("\r\n", 2)[0].Split(' ', 3);
+                        if (responseParts.Length < 2 || responseParts[0] is not ("HTTP/1.0" or "HTTP/1.1") ||
+                            responseParts[1].Length != 3 || responseParts[1].Any(c => !char.IsAsciiDigit(c)) ||
+                            !int.TryParse(responseParts[1], out var status) || status is < 100 or > 599)
+                            throw new InvalidDataException("Invalid upstream response.");
+                        // Authentication challenges belong to the upstream hop. Do
+                        // not forward them to the browser (or expose their contents).
+                        if (protocol != ProxyProtocol.Socks5 && status == 407)
+                            throw new Http407ObservedException();
+                        var interim = status is >= 100 and < 200 && status != 101;
+                        if (!interim) responseStarted = true;
+                        await stream.WriteAsync(Encoding.Latin1.GetBytes(response), deadline.Token).ConfigureAwait(false);
+                        if (interim) continue;
+                        tunnel = (connect && status is >= 200 and < 300) || (!connect && upgrade && status == 101);
+                        break;
+                    }
                 }
                 deadline.CancelAfter(Timeout.InfiniteTimeSpan);
                 if (tunnel)
@@ -500,7 +512,11 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
             }
             catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or OperationCanceledException or ObjectDisposedException or AuthenticationException)
             {
-                Volatile.Write(ref lastFailure, (int)Failure.TransportError);
+                var failure = ex is Http407ObservedException ? Failure.Http407Observed :
+                    ex is ProxyAuthenticationRejectedException ? Failure.AuthenticationRejected :
+                    ex is OperationCanceledException && !stopping.IsCancellationRequested ? Failure.Timeout :
+                    ex is InvalidDataException ? Failure.InvalidMessage : Failure.TransportError;
+                Volatile.Write(ref lastFailure, (int)failure);
                 if (!responseStarted && !stopping.IsCancellationRequested)
                 {
                     try { await stream.WriteAsync("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), stopping.Token).ConfigureAwait(false); }

@@ -28,8 +28,10 @@ proxy credentials need transport encryption; SOCKS5 itself does not encrypt them
 Forward HTTP requests use a separate connection per request so each request is
 authenticated and routed independently.
 
-The gateway returns HTTP 502 when it cannot establish a response; a connection
-that has already started a response is closed if the upstream drops.
+The gateway returns HTTP 502 when it cannot establish a response. A connection
+that has already started a response is closed if the upstream drops, and a
+connection above the gateway's capacity is closed. Authentication failures do
+not fall back to a direct connection.
 
 This is a standard application proxy with no OS kill switch. Other local
 processes can connect to the loopback listener while it is running. It does not

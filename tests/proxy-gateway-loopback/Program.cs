@@ -138,6 +138,65 @@ using (var developerSecret = ExperimentalProxyLoopbackOptions.DeveloperCredentia
         Check(upstream.SawControlledHostname && upstream.ConnectCount == 1 && !target.SensitiveHeaderSeen,
             "developer SOCKS authenticates and sends hostname to upstream without origin credentials");
     }
+    // Rejected credentials must never cause a direct connection to the origin.
+    using var rejectedSecret = new Socks5FixtureCredentials("u"u8.ToArray(), "bad"u8.ToArray());
+    foreach (var isConnect in new[] { false, true })
+    {
+        await using var target = new OriginFixture();
+        await using var upstream = new ForwardingFixture(target.Port, requireAuthentication: true);
+        await using var developer = LoopbackProxyGateway.StartDeveloper(new Uri($"http://127.0.0.1:{upstream.Port}"), rejectedSecret);
+        using var client = new TcpClient();
+        await client.ConnectAsync(developer.Endpoint.Address, developer.Endpoint.Port).WaitAsync(deadline);
+        var request = isConnect ? $"CONNECT 127.0.0.1:{target.Port}" : $"GET http://127.0.0.1:{target.Port}/forward";
+        await Write(client.GetStream(), $"{request} HTTP/1.1\r\nHost: 127.0.0.1:{target.Port}\r\n\r\n");
+        var response = await ReadHeader(client.GetStream()).WaitAsync(deadline);
+        Check(response.StartsWith("HTTP/1.1 502", StringComparison.Ordinal) &&
+            upstream.RejectedAuthenticationCount == 1 && target.Count == 0 && !response.Contains("bad", StringComparison.Ordinal),
+            "developer HTTP rejects invalid credentials without reaching the origin or exposing credentials");
+    }
+    // Informational responses must not hide a following proxy challenge.
+    foreach (var isConnect in new[] { false, true })
+    {
+        await using var target = new OriginFixture();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            await using var developer = LoopbackProxyGateway.StartDeveloper(new Uri($"http://127.0.0.1:{port}"), developerSecret);
+            using var client = new TcpClient();
+            await client.ConnectAsync(developer.Endpoint.Address, developer.Endpoint.Port).WaitAsync(deadline);
+            var accepting = listener.AcceptTcpClientAsync();
+            var request = isConnect ? $"CONNECT 127.0.0.1:{target.Port}" : $"GET http://127.0.0.1:{target.Port}/forward";
+            await Write(client.GetStream(), $"{request} HTTP/1.1\r\nHost: 127.0.0.1:{target.Port}\r\n\r\n");
+            using var peer = await accepting.WaitAsync(deadline);
+            _ = await ReadHeader(peer.GetStream()).WaitAsync(deadline);
+            await Write(peer.GetStream(), "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=fixture\r\nContent-Length: 0\r\n\r\n");
+            using var received = new MemoryStream();
+            await client.GetStream().CopyToAsync(received).WaitAsync(deadline);
+            var response = Encoding.ASCII.GetString(received.ToArray());
+            Check(response.Contains("HTTP/1.1 502", StringComparison.Ordinal) &&
+                !response.Contains("407", StringComparison.Ordinal) &&
+                !response.Contains("Proxy-Authenticate", StringComparison.OrdinalIgnoreCase) && target.Count == 0,
+                "developer HTTP suppresses a proxy challenge after an informational response");
+        }
+        finally { listener.Stop(); }
+    }
+    foreach (var isConnect in new[] { false, true })
+    {
+        await using var target = new OriginFixture();
+        await using var upstream = new SocksFixture(target.Port, SocksMode.ValidAuthentication, acceptControlledHostname: true);
+        await using var developer = LoopbackProxyGateway.StartDeveloper(new Uri($"socks5h://127.0.0.1:{upstream.Port}"), rejectedSecret);
+        using var client = new TcpClient();
+        await client.ConnectAsync(developer.Endpoint.Address, developer.Endpoint.Port).WaitAsync(deadline);
+        var host = LoopbackProxyGateway.ControlledFixtureHostname;
+        var request = isConnect ? $"CONNECT {host}:{target.Port}" : $"GET http://{host}:{target.Port}/forward";
+        await Write(client.GetStream(), $"{request} HTTP/1.1\r\nHost: {host}:{target.Port}\r\n\r\n");
+        var response = await ReadHeader(client.GetStream()).WaitAsync(deadline);
+        Check(response.StartsWith("HTTP/1.1 502", StringComparison.Ordinal) && upstream.ConnectCount == 0 &&
+            target.Count == 0 && !response.Contains("bad", StringComparison.Ordinal),
+            "developer SOCKS rejects invalid credentials without reaching the origin or exposing credentials");
+    }
 }
 Environment.SetEnvironmentVariable("AEGIS_TEST_PROXY_AUTH", null);
 

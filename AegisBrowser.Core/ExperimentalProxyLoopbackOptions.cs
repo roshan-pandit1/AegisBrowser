@@ -15,10 +15,12 @@ public static class ExperimentalProxyLoopbackOptions
         "1" => IPAddress.IPv6Loopback,
         _ => throw new ArgumentException("The experimental IPv6 option must be omitted or set to 1.")
     };
+
     /// <summary>Read transient user:password material without including its value in errors.</summary>
     public static Socks5FixtureCredentials? DeveloperCredentials(string? variableName)
     {
         if (variableName is null) return null;
+        BrowserEngineSelection.ValidateDeveloperCredentialVariableName(variableName);
         var value = Environment.GetEnvironmentVariable(variableName);
         var separator = value?.IndexOf(':') ?? -1;
         if (separator <= 0 || separator == value!.Length - 1)

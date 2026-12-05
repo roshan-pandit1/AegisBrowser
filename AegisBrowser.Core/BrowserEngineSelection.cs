@@ -49,9 +49,7 @@ public static class BrowserEngineSelection
                 else if (arg.StartsWith("--dev-proxy-auth-env=", StringComparison.OrdinalIgnoreCase) && authEnv is null)
                 {
                     authEnv = arg[21..];
-                    if (authEnv.Length is < 1 or > 128 || !(char.IsAsciiLetter(authEnv[0]) || authEnv[0] == '_') ||
-                        authEnv.Any(c => !(char.IsAsciiLetterOrDigit(c) || c == '_')))
-                        throw new ArgumentException("Invalid developer proxy credential environment variable name.");
+                    ValidateDeveloperCredentialVariableName(authEnv);
                 }
                 else profileArgs.Add(arg);
             }
@@ -93,6 +91,13 @@ public static class BrowserEngineSelection
         if (engine != BrowserEngine.WebView2Qualification && (scenario is not null || storage || inPrivate))
             throw new ArgumentException("Qualification options require the WebView2 qualification shell.");
         return new(engine, id, [], scenario, storage, inPrivate);
+    }
+
+    internal static void ValidateDeveloperCredentialVariableName(string variableName)
+    {
+        if (variableName.Length is < 1 or > 128 || !(char.IsAsciiLetter(variableName[0]) || variableName[0] == '_') ||
+            variableName.Any(c => !(char.IsAsciiLetterOrDigit(c) || c == '_')))
+            throw new ArgumentException("Invalid developer proxy credential environment variable name.");
     }
 
     public static Uri ParseDeveloperProxy(string value)
