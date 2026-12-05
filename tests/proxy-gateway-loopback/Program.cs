@@ -85,6 +85,62 @@ foreach (var invalid in new[] { IPAddress.Any, IPAddress.IPv6Any, IPAddress.Pars
     Check(rejected, "non-exact listener address rejected");
 }
 
+// Exercise the standard developer route with independently observed mock endpoints.
+Environment.SetEnvironmentVariable("AEGIS_TEST_PROXY_AUTH", "do-not-print-test-secret");
+try
+{
+    using var invalidCredentials = ExperimentalProxyLoopbackOptions.DeveloperCredentials("AEGIS_TEST_PROXY_AUTH");
+    throw new InvalidOperationException("Invalid credentials were accepted.");
+}
+catch (ArgumentException error)
+{
+    Check(!error.ToString().Contains("do-not-print-test-secret", StringComparison.Ordinal), "credential errors do not expose environment contents");
+}
+Environment.SetEnvironmentVariable("AEGIS_TEST_PROXY_AUTH", "u:p");
+using (var developerSecret = ExperimentalProxyLoopbackOptions.DeveloperCredentials("AEGIS_TEST_PROXY_AUTH"))
+{
+    foreach (var isConnect in new[] { false, true })
+    {
+        await using var target = new OriginFixture();
+        await using var upstream = new ForwardingFixture(target.Port, requireAuthentication: true);
+        await using var developer = LoopbackProxyGateway.StartDeveloper(new Uri($"http://127.0.0.1:{upstream.Port}"), developerSecret);
+        using var client = new TcpClient();
+        await client.ConnectAsync(developer.Endpoint.Address, developer.Endpoint.Port).WaitAsync(deadline);
+        if (isConnect)
+        {
+            await Write(client.GetStream(), $"CONNECT 127.0.0.1:{target.Port} HTTP/1.1\r\nHost: 127.0.0.1:{target.Port}\r\n\r\n");
+            Check((await ReadHeader(client.GetStream()).WaitAsync(deadline)).StartsWith("HTTP/1.1 200"), "developer authenticated HTTP CONNECT");
+            await Write(client.GetStream(), "GET /tunnel HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        }
+        else await Write(client.GetStream(), $"GET http://127.0.0.1:{target.Port}/forward HTTP/1.1\r\nHost: 127.0.0.1:{target.Port}\r\nConnection: close\r\n\r\n");
+        Check((await ReadHeader(client.GetStream()).WaitAsync(deadline)).StartsWith("HTTP/1.1 200"), "developer authenticated HTTP response");
+        await target.WaitForCount(1).WaitAsync(deadline);
+        Check(upstream.AcceptedAuthenticationCount == 1 && !target.SensitiveHeaderSeen, "developer HTTP credentials reach proxy only");
+    }
+    foreach (var scheme in new[] { "socks5", "socks5h" })
+    foreach (var isConnect in new[] { false, true })
+    {
+        await using var target = new OriginFixture();
+        await using var upstream = new SocksFixture(target.Port, SocksMode.ValidAuthentication, acceptControlledHostname: true);
+        await using var developer = LoopbackProxyGateway.StartDeveloper(new Uri($"{scheme}://127.0.0.1:{upstream.Port}"), developerSecret);
+        using var client = new TcpClient();
+        await client.ConnectAsync(developer.Endpoint.Address, developer.Endpoint.Port).WaitAsync(deadline);
+        var host = LoopbackProxyGateway.ControlledFixtureHostname;
+        if (isConnect)
+        {
+            await Write(client.GetStream(), $"CONNECT {host}:{target.Port} HTTP/1.1\r\nHost: {host}:{target.Port}\r\n\r\n");
+            Check((await ReadHeader(client.GetStream()).WaitAsync(deadline)).StartsWith("HTTP/1.1 200"), "developer SOCKS CONNECT established");
+            await Write(client.GetStream(), "GET /tunnel HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        }
+        else await Write(client.GetStream(), $"GET http://{host}:{target.Port}/forward HTTP/1.1\r\nHost: {host}:{target.Port}\r\nConnection: close\r\n\r\n");
+        Check((await ReadHeader(client.GetStream()).WaitAsync(deadline)).StartsWith("HTTP/1.1 200"), "developer SOCKS response");
+        await target.WaitForCount(1).WaitAsync(deadline);
+        Check(upstream.SawControlledHostname && upstream.ConnectCount == 1 && !target.SensitiveHeaderSeen,
+            "developer SOCKS authenticates and sends hostname to upstream without origin credentials");
+    }
+}
+Environment.SetEnvironmentVariable("AEGIS_TEST_PROXY_AUTH", null);
+
 // Positive direct canary demonstrates that the origin recognizes a connection
 // that was not opened by the upstream fixture.
 using (var direct = new TcpClient())

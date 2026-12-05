@@ -3,7 +3,7 @@ namespace AegisBrowser.Core;
 public enum BrowserEngine { WebView2, WebView2Qualification, WebView2MainExperimental }
 public sealed record BrowserLaunch(BrowserEngine Engine, Guid QualificationProfile, string[] ProfileArguments,
     WebView2Scenario? Scenario = null, bool StorageQualification = false, bool StorageInPrivate = false,
-    bool CompatibilityPreset = false, Uri? DeveloperProxy = null);
+    bool CompatibilityPreset = false, Uri? DeveloperProxy = null, string? DeveloperProxyAuthEnv = null);
 
 public sealed record WebView2RuntimeStatus(bool IsAvailable, string? Version, string UserMessage);
 
@@ -40,15 +40,24 @@ public static class BrowserEngineSelection
             var profileArgs = new List<string>();
             bool compatibility = false;
             Uri? developerProxy = null;
+            string? authEnv = null;
             foreach (var arg in args)
             {
                 if (arg.Equals("--preset=compat", StringComparison.OrdinalIgnoreCase) && !compatibility) compatibility = true;
                 else if (arg.StartsWith("--dev-proxy-url=", StringComparison.OrdinalIgnoreCase) && developerProxy is null)
                     developerProxy = ParseDeveloperProxy(arg[16..]);
+                else if (arg.StartsWith("--dev-proxy-auth-env=", StringComparison.OrdinalIgnoreCase) && authEnv is null)
+                {
+                    authEnv = arg[21..];
+                    if (authEnv.Length is < 1 or > 128 || !(char.IsAsciiLetter(authEnv[0]) || authEnv[0] == '_') ||
+                        authEnv.Any(c => !(char.IsAsciiLetterOrDigit(c) || c == '_')))
+                        throw new ArgumentException("Invalid developer proxy credential environment variable name.");
+                }
                 else profileArgs.Add(arg);
             }
             ValidateStandardProfileArgs(profileArgs.ToArray());
-            return new(BrowserEngine.WebView2, Guid.Empty, profileArgs.ToArray(), CompatibilityPreset: compatibility, DeveloperProxy: developerProxy);
+            if (authEnv is not null && developerProxy is null) throw new ArgumentException("Developer proxy credentials require a proxy URL.");
+            return new(BrowserEngine.WebView2, Guid.Empty, profileArgs.ToArray(), CompatibilityPreset: compatibility, DeveloperProxy: developerProxy, DeveloperProxyAuthEnv: authEnv);
         }
         if (args[0].Equals("--engine=cef-legacy", StringComparison.OrdinalIgnoreCase) ||
             args[0].Equals("--engine=cefsharp", StringComparison.OrdinalIgnoreCase))
@@ -89,11 +98,11 @@ public static class BrowserEngineSelection
     public static Uri ParseDeveloperProxy(string value)
     {
         if (value.Any(char.IsWhiteSpace) || !Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
-            uri.Scheme is not ("http" or "https") || string.IsNullOrEmpty(uri.Host) || uri.UserInfo.Length != 0 ||
+            uri.Scheme is not ("http" or "https" or "socks5" or "socks5h") || string.IsNullOrEmpty(uri.Host) || uri.UserInfo.Length != 0 ||
             uri.Port is < 1 or > 65535 || uri.AbsolutePath != "/" || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
             value.LastIndexOf(':') <= value.IndexOf("://", StringComparison.Ordinal) + 2 ||
             !int.TryParse(value.AsSpan(value.LastIndexOf(':') + 1), out var explicitPort) || explicitPort != uri.Port)
-            throw new ArgumentException("Developer proxy must be an unauthenticated http://host:port or https://host:port URL.");
+            throw new ArgumentException("Developer proxy must be an http, https, socks5 or socks5h URL with an explicit port and no embedded credentials.");
         return uri;
     }
 

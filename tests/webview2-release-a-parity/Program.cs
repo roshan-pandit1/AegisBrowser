@@ -240,12 +240,24 @@ Check(compatLaunch.CompatibilityPreset && compatLaunch.ProfileArguments.Sequence
     "compatibility and developer proxy arguments are parsed independently of profile");
 RejectArgs(["--dev-proxy-url=http://user:secret@localhost:8080"], "proxy credentials rejected");
 RejectArgs(["--dev-proxy-url=http://localhost"], "proxy port required");
+foreach (var scheme in new[] { "http", "https", "socks5", "socks5h" })
+{
+    var launch = BrowserEngineSelection.Parse([$"--dev-proxy-url={scheme}://127.0.0.1:1080", "--dev-proxy-auth-env=AEGIS_PROXY_AUTH"]);
+    Check(launch.DeveloperProxy?.Scheme == scheme && launch.DeveloperProxyAuthEnv == "AEGIS_PROXY_AUTH", "developer proxy scheme and credential reference parsed");
+}
+RejectArgs(["--dev-proxy-auth-env=AEGIS_PROXY_AUTH"], "credentials require a developer proxy");
+RejectArgs(["--dev-proxy-url=socks5://127.0.0.1:1080", "--dev-proxy-auth-env=invalid=name"], "invalid environment variable rejected");
+RejectArgs(["--dev-proxy-url=socks5://127.0.0.1:1080", "--dev-proxy-auth-env=A", "--dev-proxy-auth-env=B"], "duplicate credential reference rejected");
+
 RejectArgs(["--preset=compat", "--preset=compat"], "duplicate preset rejected");
+Environment.SetEnvironmentVariable("AEGIS_TEST_DIAGNOSTIC_SECRET", "user:diagnostic-secret-marker");
 var compatHtml = Encoding.UTF8.GetString(DiagnosticsDocument.RenderWebView2Utf8("personal", "test", compat,
     WebView2TrackingLevel.Basic, false, false, false, "Standard application proxy — no OS kill switch"));
 Check(compatHtml.Contains("\"preset\":\"WebCompatibility\"", StringComparison.Ordinal) &&
       compatHtml.Contains("\"proxyMode\":", StringComparison.Ordinal) && compatHtml.Contains("no OS kill switch", StringComparison.Ordinal),
     "diagnostics report active preset and proxy mode");
+Check(!compatHtml.Contains("diagnostic-secret-marker", StringComparison.Ordinal), "diagnostics omit proxy environment secrets");
+Environment.SetEnvironmentVariable("AEGIS_TEST_DIAGNOSTIC_SECRET", null);
 
 // Loopback-only fixture: the gateway must return a proxy error after its upstream disappears.
 var upstreamListener = new TcpListener(IPAddress.Loopback, 0);
@@ -285,6 +297,67 @@ await using (var gateway = GatewayCore::AegisBrowser.Core.LoopbackProxyGateway.S
     Check(Encoding.ASCII.GetString(responseBuffer, 0, responseLength).StartsWith("HTTP/1.1 502", StringComparison.Ordinal), "dropped upstream produces 502");
 }
 upstreamListener.Stop();
+
+// A pipelined second request must not bypass per-request upstream authentication.
+foreach (var chunkedBody in new[] { false, true })
+{
+var pipelineProxy = new TcpListener(IPAddress.Loopback, 0);
+pipelineProxy.Start();
+var pipelinePort = ((IPEndPoint)pipelineProxy.LocalEndpoint).Port;
+using (var secret = new GatewayCore::AegisBrowser.Core.Socks5FixtureCredentials("u"u8.ToArray(), "p"u8.ToArray()))
+await using (var pipelineGateway = GatewayCore::AegisBrowser.Core.LoopbackProxyGateway.StartDeveloper(new Uri($"http://127.0.0.1:{pipelinePort}"), secret))
+using (var client = new TcpClient())
+{
+    await client.ConnectAsync(IPAddress.Loopback, pipelineGateway.Endpoint.Port);
+    var accepting = pipelineProxy.AcceptTcpClientAsync();
+    var bodyText = chunkedBody ? "3\r\nabc\r\n0\r\n\r\n" : "abc";
+    var framing = chunkedBody ? "Transfer-Encoding: chunked" : "Content-Length: 3";
+    await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes($"POST http://example.invalid/a HTTP/1.1\r\nHost: example.invalid\r\n{framing}\r\n\r\n{bodyText}GET http://other.invalid/b HTTP/1.1\r\nHost: other.invalid\r\n\r\n"));
+    using var peer = await accepting.WaitAsync(TimeSpan.FromSeconds(5));
+    var wire = peer.GetStream();
+    var bytes = new List<byte>();
+    var one = new byte[1];
+    while (bytes.Count < 4096)
+    {
+        await wire.ReadExactlyAsync(one).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        bytes.Add(one[0]);
+        if (bytes.Count >= 4 && bytes[^4] == 13 && bytes[^3] == 10 && bytes[^2] == 13 && bytes[^1] == 10) break;
+    }
+    var sentHeader = Encoding.Latin1.GetString(bytes.ToArray());
+    Check(sentHeader.Contains("Proxy-Authorization: Basic dTpw\r\n", StringComparison.Ordinal), "pipelined request is authenticated at upstream");
+    var body = new byte[bodyText.Length];
+    await wire.ReadExactlyAsync(body).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    Check(Encoding.ASCII.GetString(body) == bodyText, "developer request body forwarded exactly");
+    using var noExtra = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+    var extra = false;
+    try { extra = await wire.ReadAsync(one, noExtra.Token) != 0; } catch (OperationCanceledException) { }
+    Check(!extra, "second pipelined request is not forwarded without authentication");
+    await wire.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray());
+}
+pipelineProxy.Stop();
+}
+
+// A SOCKS upstream that disappears during negotiation must not trigger direct fallback.
+var deadSocks = new TcpListener(IPAddress.Loopback, 0);
+deadSocks.Start();
+var deadSocksPort = ((IPEndPoint)deadSocks.LocalEndpoint).Port;
+await using (var socksGateway = GatewayCore::AegisBrowser.Core.LoopbackProxyGateway.StartDeveloper(new Uri($"socks5h://127.0.0.1:{deadSocksPort}")))
+using (var client = new TcpClient())
+{
+    await client.ConnectAsync(IPAddress.Loopback, socksGateway.Endpoint.Port);
+    var accepted = deadSocks.AcceptTcpClientAsync();
+    await client.GetStream().WriteAsync("GET http://unresolvable.invalid/ HTTP/1.1\r\nHost: unresolvable.invalid\r\n\r\n"u8.ToArray());
+    using (var peer = await accepted.WaitAsync(TimeSpan.FromSeconds(5)))
+    {
+        var greeting = new byte[3];
+        await peer.GetStream().ReadExactlyAsync(greeting).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Check(greeting.AsSpan().SequenceEqual(new byte[] { 5, 1, 0 }), "unauthenticated SOCKS method offered");
+    }
+    var response = new byte[512];
+    var length = await client.GetStream().ReadAsync(response).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    Check(Encoding.ASCII.GetString(response, 0, length).StartsWith("HTTP/1.1 502", StringComparison.Ordinal), "dropped SOCKS upstream produces 502");
+}
+deadSocks.Stop();
 
 var diagHtml = Encoding.UTF8.GetString(DiagnosticsDocument.RenderWebView2Utf8(
     "personal", "158.0.4370.45", new PrivacyConfiguration { Mode = PrivacyMode.Strict },

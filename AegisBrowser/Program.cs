@@ -57,7 +57,8 @@ internal static class Program
                 return;
             }
             var webView2Folder = WebView2StandardProfile.PrepareUserDataFolder(root, profile, lease);
-            var gateway = selection.DeveloperProxy is null ? null : LoopbackProxyGateway.StartDeveloper(selection.DeveloperProxy);
+            using var developerCredentials = ExperimentalProxyLoopbackOptions.DeveloperCredentials(selection.DeveloperProxyAuthEnv);
+            var gateway = selection.DeveloperProxy is null ? null : LoopbackProxyGateway.StartDeveloper(selection.DeveloperProxy, developerCredentials);
             try
             {
                 using var webViewWindow = new MainForm(profile, path, webView2Folder, lease, runtime.Version!, selection.CompatibilityPreset, gateway);
