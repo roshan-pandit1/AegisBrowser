@@ -1,7 +1,7 @@
 namespace AegisBrowser.Core;
 
 /// <summary>Only explicitly selected Aegis settings; never Chromium data.</summary>
-public sealed record ProfileSettingsSnapshot(PrivacyConfiguration? Privacy, SearchSettings? Search);
+public sealed record ProfileSettingsSnapshot(PrivacyConfiguration? Privacy, SearchSettings? Search, QaRegionalSettings? RegionalQa = null);
 
 public static class ProfileSettings
 {
@@ -31,6 +31,7 @@ public static class ProfileSettings
             _ = new RequestFilter(settings.Privacy);
         }
         if (settings.Search is not null) _ = SearchEngines.Get(settings.Search.EngineId);
+        settings.RegionalQa?.Validate();
     }
 
     internal static void Write(string directory, ProfileSettingsSnapshot settings)
@@ -38,6 +39,7 @@ public static class ProfileSettings
         Validate(settings);
         if (settings.Privacy is not null) new PrivacySettingsStore(directory).Save(settings.Privacy);
         if (settings.Search is not null) new SearchSettingsStore(directory).Save(settings.Search);
+        if (settings.RegionalQa is not null) new QaRegionalSettingsStore(directory).Save(settings.RegionalQa);
     }
 
     private static bool IsRegularFile(string path)

@@ -3,7 +3,8 @@ namespace AegisBrowser.Core;
 public enum BrowserEngine { WebView2, WebView2Qualification, WebView2MainExperimental }
 public sealed record BrowserLaunch(BrowserEngine Engine, Guid QualificationProfile, string[] ProfileArguments,
     WebView2Scenario? Scenario = null, bool StorageQualification = false, bool StorageInPrivate = false,
-    bool CompatibilityPreset = false, Uri? DeveloperProxy = null, string? DeveloperProxyAuthEnv = null);
+    bool CompatibilityPreset = false, Uri? DeveloperProxy = null, string? DeveloperProxyAuthEnv = null,
+    string? QaTimezoneId = null, string? QaLocale = null, double? QaLatitude = null, double? QaLongitude = null);
 
 public sealed record WebView2RuntimeStatus(bool IsAvailable, string? Version, string UserMessage);
 
@@ -41,6 +42,8 @@ public static class BrowserEngineSelection
             bool compatibility = false;
             Uri? developerProxy = null;
             string? authEnv = null;
+            string? qaTimezone = null, qaLocale = null;
+            double? qaLat = null, qaLon = null;
             foreach (var arg in args)
             {
                 if (arg.Equals("--preset=compat", StringComparison.OrdinalIgnoreCase) && !compatibility) compatibility = true;
@@ -51,11 +54,20 @@ public static class BrowserEngineSelection
                     authEnv = arg[21..];
                     ValidateDeveloperCredentialVariableName(authEnv);
                 }
+                else if (arg.StartsWith("--qa-timezone=", StringComparison.OrdinalIgnoreCase) && qaTimezone is null)
+                    qaTimezone = QaOptionValue(arg, "--qa-timezone=");
+                else if (arg.StartsWith("--qa-locale=", StringComparison.OrdinalIgnoreCase) && qaLocale is null)
+                    qaLocale = QaOptionValue(arg, "--qa-locale=");
+                else if (arg.StartsWith("--qa-lat=", StringComparison.OrdinalIgnoreCase) && qaLat is null)
+                    qaLat = QaCoordinate(arg, "--qa-lat=", -90, 90);
+                else if (arg.StartsWith("--qa-lon=", StringComparison.OrdinalIgnoreCase) && qaLon is null)
+                    qaLon = QaCoordinate(arg, "--qa-lon=", -180, 180);
                 else profileArgs.Add(arg);
             }
             ValidateStandardProfileArgs(profileArgs.ToArray());
             if (authEnv is not null && developerProxy is null) throw new ArgumentException("Developer proxy credentials require a proxy URL.");
-            return new(BrowserEngine.WebView2, Guid.Empty, profileArgs.ToArray(), CompatibilityPreset: compatibility, DeveloperProxy: developerProxy, DeveloperProxyAuthEnv: authEnv);
+            return new(BrowserEngine.WebView2, Guid.Empty, profileArgs.ToArray(), CompatibilityPreset: compatibility, DeveloperProxy: developerProxy, DeveloperProxyAuthEnv: authEnv,
+                QaTimezoneId: qaTimezone, QaLocale: qaLocale, QaLatitude: qaLat, QaLongitude: qaLon);
         }
         if (args[0].Equals("--engine=cef-legacy", StringComparison.OrdinalIgnoreCase) ||
             args[0].Equals("--engine=cefsharp", StringComparison.OrdinalIgnoreCase))
@@ -93,6 +105,21 @@ public static class BrowserEngineSelection
         return new(engine, id, [], scenario, storage, inPrivate);
     }
 
+    private static string QaOptionValue(string option, string prefix)
+    {
+        var value = option[prefix.Length..];
+        if (value.Length is < 1 or > 128 || value.Any(char.IsControl)) throw new ArgumentException("Invalid regional QA option.");
+        return value;
+    }
+
+    private static double QaCoordinate(string option, string prefix, double minimum, double maximum)
+    {
+        if (!double.TryParse(option.AsSpan(prefix.Length), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value) || value < minimum || value > maximum)
+            throw new ArgumentException("Invalid regional QA coordinate.");
+        return value;
+    }
+
     internal static void ValidateDeveloperCredentialVariableName(string variableName)
     {
         if (variableName.Length is < 1 or > 128 || !(char.IsAsciiLetter(variableName[0]) || variableName[0] == '_') ||
@@ -103,11 +130,11 @@ public static class BrowserEngineSelection
     public static Uri ParseDeveloperProxy(string value)
     {
         if (value.Any(char.IsWhiteSpace) || !Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
-            uri.Scheme is not ("http" or "https" or "socks5" or "socks5h") || string.IsNullOrEmpty(uri.Host) || uri.UserInfo.Length != 0 ||
+            uri.Scheme is not ("http" or "https" or "socks5" or "socks5h") || !System.Net.IPAddress.TryParse(uri.Host.Trim('[', ']'), out _) || uri.UserInfo.Length != 0 ||
             uri.Port is < 1 or > 65535 || uri.AbsolutePath != "/" || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
             value.LastIndexOf(':') <= value.IndexOf("://", StringComparison.Ordinal) + 2 ||
             !int.TryParse(value.AsSpan(value.LastIndexOf(':') + 1), out var explicitPort) || explicitPort != uri.Port)
-            throw new ArgumentException("Developer proxy must be an http, https, socks5 or socks5h URL with an explicit port and no embedded credentials.");
+            throw new ArgumentException("Developer proxy must use an IP literal and explicit port with no embedded credentials.");
         return uri;
     }
 

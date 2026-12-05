@@ -12,10 +12,11 @@ persist the selected settings.
 
 For a single launch, `AegisBrowser.exe --profile=Personal --dev-proxy-url=http://127.0.0.1:8080`
 starts a per-profile loopback gateway. Upstream URLs may use `http`, `https`,
-`socks5`, or `socks5h`, with an explicit port and no embedded credentials.
-HTTPS validates the upstream certificate and hostname. Both SOCKS schemes send
-destination hostnames to the upstream for resolution; the gateway resolves only
-the proxy host locally.
+`socks5`, or `socks5h`, with an explicit port, a literal IPv4 or IPv6 address,
+and no embedded credentials. A proxy hostname is rejected to avoid a local DNS
+lookup. HTTPS validates the upstream certificate against the IP address, which
+must appear in the certificate's subject alternative names. Both SOCKS schemes
+send destination hostnames to the upstream for resolution.
 
 For authentication, set an environment variable to `user:password` and pass its
 name (not its value) with `--dev-proxy-auth-env=AEGIS_PROXY_AUTH`. For example,
@@ -26,7 +27,15 @@ and CONNECT; SOCKS uses username/password authentication. Use HTTPS when HTTP
 proxy credentials need transport encryption; SOCKS5 itself does not encrypt them.
 
 Forward HTTP requests use a separate connection per request so each request is
-authenticated and routed independently.
+authenticated and routed independently. Client-supplied proxy authorization and
+proxy-connection headers are stripped. For HTTP forwarding, the upstream proxy
+must consume the gateway's own Proxy-Authorization header rather than forward it
+to the destination, as required by HTTP proxy semantics.
+
+The browser is launched with host resolver rules blocking names other than the
+loopback gateway and with non-proxied WebRTC UDP disabled. These settings do not
+provide operating-system network containment or prove that all other processes
+and platform services are leak-free.
 
 The gateway returns HTTP 502 when it cannot establish a response. A connection
 that has already started a response is closed if the upstream drops, and a
@@ -36,3 +45,10 @@ not fall back to a direct connection.
 This is a standard application proxy with no OS kill switch. Other local
 processes can connect to the loopback listener while it is running. It does not
 authorize a protected-proxy profile or provide operating-system containment.
+
+Regional QA settings can be edited per profile, and `--qa-timezone=`,
+`--qa-locale=`, `--qa-lat=`, and `--qa-lon=` are parsed as launch overrides.
+Profiles with regional overrides currently cannot start: the installed WebView2
+runtime accepted a locale override while exposing the host Intl locale, and a
+worker override failed in the offline runtime fixture. Main-frame and worker
+parity must be demonstrated before this startup guard can be removed.

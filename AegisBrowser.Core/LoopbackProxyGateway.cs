@@ -174,9 +174,10 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
             !int.TryParse(value.AsSpan(value.LastIndexOf(':') + 1), out var explicitPort) || explicitPort != proxy.Port)
             throw new ArgumentException("Developer proxy must be an HTTP, HTTPS, SOCKS5 or SOCKS5h URL with an explicit port and no embedded credentials.", nameof(proxy));
         var validated = proxy;
-        var address = Dns.GetHostAddresses(validated.DnsSafeHost).FirstOrDefault(a =>
-            a.AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)
-            ?? throw new IOException("Developer proxy host did not resolve.");
+        // Resolving the upstream's hostname here would itself issue local DNS
+        // traffic, before the browser's resolver restrictions take effect.
+        if (!IPAddress.TryParse(validated.Host.Trim('[', ']'), out var address))
+            throw new ArgumentException("Developer proxy host must be a literal IP address.", nameof(proxy));
         var copied = credentials?.Copy();
         try
         {
@@ -402,8 +403,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                 foreach (var line in lines.Skip(1).Take(lines.Length - 3))
                 {
                     var colon = line.IndexOf(':');
-                    if (colon <= 0 || line[0] is ' ' or '\t' || line[..colon].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-') ||
-                        line[..colon].Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase))
+                    if (colon <= 0 || line[0] is ' ' or '\t' || line[..colon].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-'))
                         throw new InvalidDataException("Invalid developer proxy header.");
                     var name = line[..colon];
                     var field = line[(colon + 1)..].Trim();
@@ -424,6 +424,14 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                 }
                 if ((chunked && contentLength is not null) || (connect && (chunked || contentLength.GetValueOrDefault() != 0)))
                     throw new InvalidDataException("Invalid request framing.");
+                // Authentication supplied by the local client belongs to this hop,
+                // not to the destination or to the configured upstream. Likewise,
+                // Proxy-Connection has no meaning on an origin connection.
+                header = lines[0] + "\r\n" + string.Concat(lines.Skip(1).Take(lines.Length - 3)
+                    .Where(line => !line.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase) &&
+                                   !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))
+                    .Select(line => line + "\r\n")) + "\r\n";
+                lines = header.Split("\r\n", StringSplitOptions.None);
                 if (!connect && !upgrade)
                 {
                     // Keep each HTTP request on its own connection so a later request
@@ -431,7 +439,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                     header = lines[0] + "\r\n" + string.Concat(lines.Skip(1).Take(lines.Length - 3)
                         .Where(line => !line.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase) &&
                                        !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))
-                        .Select(line => line + "\r\n")) + "Connection: close\r\nProxy-Connection: close\r\n\r\n";
+                        .Select(line => line + "\r\n")) + "Connection: close\r\n\r\n";
                     lines = header.Split("\r\n", StringSplitOptions.None);
                 }
                 using var remote = new TcpClient(upstream.AddressFamily);
@@ -541,7 +549,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                 count -= read;
             }
         }
-        async Task<string> CopyLine()
+        async Task<string> ReadLine()
         {
             var line = new List<byte>();
             var single = new byte[1];
@@ -553,9 +561,10 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                 {
                     if (line.Count < 2 || line[^2] != 13) throw new InvalidDataException("Invalid chunk framing.");
                     var bytes = line.ToArray();
-                    await destination.WriteAsync(bytes, token).ConfigureAwait(false);
-                    return Encoding.ASCII.GetString(bytes, 0, bytes.Length - 2);
+                    return Encoding.Latin1.GetString(bytes, 0, bytes.Length - 2);
                 }
+                if ((single[0] < 32 && single[0] is not (9 or 13)) || single[0] == 127 ||
+                    (line.Count > 1 && line[^2] == 13)) throw new InvalidDataException("Invalid chunk framing.");
             }
             throw new InvalidDataException("Chunk line too large.");
         }
@@ -564,16 +573,35 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
             if (!chunked) { await CopyBytes(length).ConfigureAwait(false); return; }
             while (true)
             {
-                var line = await CopyLine().ConfigureAwait(false);
+                var line = await ReadLine().ConfigureAwait(false);
                 var sizeText = line.Split(';', 2)[0];
                 if (sizeText.Length == 0 || !long.TryParse(sizeText, System.Globalization.NumberStyles.AllowHexSpecifier,
                         System.Globalization.CultureInfo.InvariantCulture, out var size) || size < 0)
                     throw new InvalidDataException("Invalid chunk size.");
+                await destination.WriteAsync(Encoding.Latin1.GetBytes(line + "\r\n"), token).ConfigureAwait(false);
                 if (size == 0)
                 {
                     var trailers = 0;
-                    while ((await CopyLine().ConfigureAwait(false)).Length != 0)
-                        if (++trailers > MaxHeaderCount) throw new InvalidDataException("Too many trailers.");
+                    var trailerBytes = 0;
+                    while (true)
+                    {
+                        var trailer = await ReadLine().ConfigureAwait(false);
+                        trailerBytes += trailer.Length + 2;
+                        if (trailerBytes > MaxHeaderBytes) throw new InvalidDataException("Trailers too large.");
+                        if (trailer.Length == 0)
+                        {
+                            await destination.WriteAsync("\r\n"u8.ToArray(), token).ConfigureAwait(false);
+                            break;
+                        }
+                        var colon = trailer.IndexOf(':');
+                        if (++trailers > MaxHeaderCount || colon <= 0 ||
+                            trailer[..colon].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-'))
+                            throw new InvalidDataException("Invalid trailer.");
+                        var name = trailer[..colon];
+                        if (!name.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase) &&
+                            !name.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase))
+                            await destination.WriteAsync(Encoding.Latin1.GetBytes(trailer + "\r\n"), token).ConfigureAwait(false);
+                    }
                     return;
                 }
                 await CopyBytes(size).ConfigureAwait(false);

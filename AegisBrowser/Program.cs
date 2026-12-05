@@ -46,6 +46,15 @@ internal static class Program
             var definition = new ProfileRepository(root).GetOrMigrate(profile, lease);
             new ProxyRepository(root).EnsureRuntimeReady(definition, lease);
             _ = new PrivacySettingsStore(path, requireExistingDirectory: true).Load();
+            var qaSettings = new QaRegionalSettingsStore(path).Load().Merge(new QaRegionalSettings
+            {
+                QaTimezoneId = selection.QaTimezoneId,
+                QaLocale = selection.QaLocale,
+                QaLatitude = selection.QaLatitude,
+                QaLongitude = selection.QaLongitude
+            });
+            qaSettings.Validate();
+            qaSettings.RequireQualifiedRuntime();
 
             WebView2QualificationPolicy.RejectRuntimeOverrides(Environment.GetEnvironmentVariables().Keys.Cast<string>());
             var runtime = WebView2RuntimeProbe.CheckInstalledEvergreenRuntime();
@@ -61,7 +70,7 @@ internal static class Program
             var gateway = selection.DeveloperProxy is null ? null : LoopbackProxyGateway.StartDeveloper(selection.DeveloperProxy, developerCredentials);
             try
             {
-                using var webViewWindow = new MainForm(profile, path, webView2Folder, lease, runtime.Version!, selection.CompatibilityPreset, gateway);
+                using var webViewWindow = new MainForm(profile, path, webView2Folder, lease, runtime.Version!, selection.CompatibilityPreset, gateway, qaSettings);
                 Application.Run(webViewWindow);
             }
             finally { if (gateway is not null) gateway.DisposeAsync().AsTask().GetAwaiter().GetResult(); }

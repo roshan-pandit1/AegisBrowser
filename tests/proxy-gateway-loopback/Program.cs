@@ -86,6 +86,13 @@ foreach (var invalid in new[] { IPAddress.Any, IPAddress.IPv6Any, IPAddress.Pars
 }
 
 // Exercise the standard developer route with independently observed mock endpoints.
+foreach (var host in new[] { "localhost", "proxy.example.invalid" })
+{
+    var rejected = false;
+    try { await using var unused = LoopbackProxyGateway.StartDeveloper(new Uri($"http://{host}:8080")); }
+    catch (ArgumentException) { rejected = true; }
+    Check(rejected, "developer upstream hostnames are rejected without DNS resolution");
+}
 Environment.SetEnvironmentVariable("AEGIS_TEST_PROXY_AUTH", "do-not-print-test-secret");
 try
 {
@@ -108,14 +115,14 @@ using (var developerSecret = ExperimentalProxyLoopbackOptions.DeveloperCredentia
         await client.ConnectAsync(developer.Endpoint.Address, developer.Endpoint.Port).WaitAsync(deadline);
         if (isConnect)
         {
-            await Write(client.GetStream(), $"CONNECT 127.0.0.1:{target.Port} HTTP/1.1\r\nHost: 127.0.0.1:{target.Port}\r\n\r\n");
+            await Write(client.GetStream(), $"CONNECT 127.0.0.1:{target.Port} HTTP/1.1\r\nHost: 127.0.0.1:{target.Port}\r\nProxy-Authorization: Basic client-secret\r\nProxy-Connection: keep-alive\r\n\r\n");
             Check((await ReadHeader(client.GetStream()).WaitAsync(deadline)).StartsWith("HTTP/1.1 200"), "developer authenticated HTTP CONNECT");
             await Write(client.GetStream(), "GET /tunnel HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         }
-        else await Write(client.GetStream(), $"GET http://127.0.0.1:{target.Port}/forward HTTP/1.1\r\nHost: 127.0.0.1:{target.Port}\r\nConnection: close\r\n\r\n");
+        else await Write(client.GetStream(), $"GET http://127.0.0.1:{target.Port}/forward HTTP/1.1\r\nHost: 127.0.0.1:{target.Port}\r\nConnection: close\r\nProxy-Authorization: Basic client-secret\r\nProxy-Connection: keep-alive\r\n\r\n");
         Check((await ReadHeader(client.GetStream()).WaitAsync(deadline)).StartsWith("HTTP/1.1 200"), "developer authenticated HTTP response");
         await target.WaitForCount(1).WaitAsync(deadline);
-        Check(upstream.AcceptedAuthenticationCount == 1 && !target.SensitiveHeaderSeen, "developer HTTP credentials reach proxy only");
+        Check(upstream.AcceptedAuthenticationCount == 1 && !upstream.ProxyConnectionHeaderSeen && !target.SensitiveHeaderSeen, "developer HTTP credentials reach proxy only");
     }
     foreach (var scheme in new[] { "socks5", "socks5h" })
     foreach (var isConnect in new[] { false, true })
@@ -128,16 +135,39 @@ using (var developerSecret = ExperimentalProxyLoopbackOptions.DeveloperCredentia
         var host = LoopbackProxyGateway.ControlledFixtureHostname;
         if (isConnect)
         {
-            await Write(client.GetStream(), $"CONNECT {host}:{target.Port} HTTP/1.1\r\nHost: {host}:{target.Port}\r\n\r\n");
+            await Write(client.GetStream(), $"CONNECT {host}:{target.Port} HTTP/1.1\r\nHost: {host}:{target.Port}\r\nProxy-Authorization: Basic client-secret\r\nProxy-Connection: keep-alive\r\n\r\n");
             Check((await ReadHeader(client.GetStream()).WaitAsync(deadline)).StartsWith("HTTP/1.1 200"), "developer SOCKS CONNECT established");
             await Write(client.GetStream(), "GET /tunnel HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         }
-        else await Write(client.GetStream(), $"GET http://{host}:{target.Port}/forward HTTP/1.1\r\nHost: {host}:{target.Port}\r\nConnection: close\r\n\r\n");
+        else await Write(client.GetStream(), $"GET http://{host}:{target.Port}/forward HTTP/1.1\r\nHost: {host}:{target.Port}\r\nConnection: close\r\nProxy-Authorization: Basic client-secret\r\nProxy-Connection: keep-alive\r\n\r\n");
         Check((await ReadHeader(client.GetStream()).WaitAsync(deadline)).StartsWith("HTTP/1.1 200"), "developer SOCKS response");
         await target.WaitForCount(1).WaitAsync(deadline);
         Check(upstream.SawControlledHostname && upstream.ConnectCount == 1 && !target.SensitiveHeaderSeen,
             "developer SOCKS authenticates and sends hostname to upstream without origin credentials");
     }
+    // Chunk trailers are forwarded separately from the request header.
+    var trailerListener = new TcpListener(IPAddress.Loopback, 0);
+    trailerListener.Start();
+    try
+    {
+        var port = ((IPEndPoint)trailerListener.LocalEndpoint).Port;
+        await using var developer = LoopbackProxyGateway.StartDeveloper(new Uri($"http://127.0.0.1:{port}"), developerSecret);
+        using var client = new TcpClient();
+        await client.ConnectAsync(developer.Endpoint.Address, developer.Endpoint.Port).WaitAsync(deadline);
+        var accepting = trailerListener.AcceptTcpClientAsync();
+        await Write(client.GetStream(), "POST http://example.invalid/upload HTTP/1.1\r\nHost: example.invalid\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nProxy-Authorization: trailer-secret\r\nProxy-Connection: keep-alive\r\nX-Trace: preserved\r\n\r\n");
+        using var peer = await accepting.WaitAsync(deadline);
+        _ = await ReadHeader(peer.GetStream()).WaitAsync(deadline);
+        var body = await ReadHeader(peer.GetStream()).WaitAsync(deadline);
+        Check(body.Contains("X-Trace: preserved", StringComparison.Ordinal) &&
+            !body.Contains("trailer-secret", StringComparison.Ordinal) &&
+            !body.Contains("Proxy-Connection", StringComparison.OrdinalIgnoreCase),
+            "proxy fields in chunk trailers are removed while other trailers are preserved");
+        await Write(peer.GetStream(), "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        Check((await ReadHeader(client.GetStream()).WaitAsync(deadline)).StartsWith("HTTP/1.1 200", StringComparison.Ordinal),
+            "chunked request with filtered trailers completes");
+    }
+    finally { trailerListener.Stop(); }
     // Rejected credentials must never cause a direct connection to the origin.
     using var rejectedSecret = new Socks5FixtureCredentials("u"u8.ToArray(), "bad"u8.ToArray());
     foreach (var isConnect in new[] { false, true })
@@ -1106,7 +1136,8 @@ sealed class OriginFixture : IAsyncDisposable
                 using var client = await listener.AcceptTcpClientAsync(stop.Token);
                 int port = ((IPEndPoint)client.Client.RemoteEndPoint!).Port;
                 var request = await ReadRequest(client.GetStream(), stop.Token);
-                if (request.Contains("\r\nProxy-Authorization:", StringComparison.OrdinalIgnoreCase)) Interlocked.Exchange(ref sensitiveHeaderSeen, 1);
+                if (request.Contains("\r\nProxy-Authorization:", StringComparison.OrdinalIgnoreCase) ||
+                    request.Contains("\r\nProxy-Connection:", StringComparison.OrdinalIgnoreCase)) Interlocked.Exchange(ref sensitiveHeaderSeen, 1);
                 ports.Enqueue(port);
                 events.Writer.TryWrite(port);
                 Console.WriteLine($"ORIGIN_EVENT accepted utc={DateTimeOffset.UtcNow:O} sourcePort={port}");
@@ -1166,7 +1197,7 @@ sealed class ForwardingFixture : IAsyncDisposable
     private int hostnameForwardCount, hostnameConnectCount;
     private int unexpectedRequestCount;
     private int acceptedAuthenticationCount, rejectedAuthenticationCount;
-    private int ipv6LoopbackAcceptedCount;
+    private int ipv6LoopbackAcceptedCount, proxyConnectionHeaderSeen;
     public int Port { get; }
     public int ForwardCount => Volatile.Read(ref forwardCount);
     public int ConnectCount => Volatile.Read(ref connectCount);
@@ -1177,6 +1208,7 @@ sealed class ForwardingFixture : IAsyncDisposable
     public int AcceptedAuthenticationCount => Volatile.Read(ref acceptedAuthenticationCount);
     public int RejectedAuthenticationCount => Volatile.Read(ref rejectedAuthenticationCount);
     public int Ipv6LoopbackAcceptedCount => Volatile.Read(ref ipv6LoopbackAcceptedCount);
+    public bool ProxyConnectionHeaderSeen => Volatile.Read(ref proxyConnectionHeaderSeen) != 0;
     public ForwardingFixture(int targetPort, bool requireAuthentication = false, IPAddress? targetAddress = null, string expectedUserPassword = "u:p", bool acceptControlledHostname = false, IPAddress? listenAddress = null)
     {
         this.targetPort = targetPort; this.requireAuthentication = requireAuthentication;
@@ -1200,6 +1232,8 @@ sealed class ForwardingFixture : IAsyncDisposable
                     Interlocked.Increment(ref ipv6LoopbackAcceptedCount);
                 var stream = incoming.GetStream();
                 var header = await OriginFixture.ReadRequest(stream, stop.Token);
+                if (header.Contains("\r\nProxy-Connection:", StringComparison.OrdinalIgnoreCase))
+                    Interlocked.Exchange(ref proxyConnectionHeaderSeen, 1);
                 if (requireAuthentication)
                 {
                     var expected = "Proxy-Authorization: Basic " + Convert.ToBase64String(Encoding.ASCII.GetBytes(expectedUserPassword));

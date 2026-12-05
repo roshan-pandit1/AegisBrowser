@@ -18,6 +18,7 @@ internal sealed class WebView2StandardTab : IDisposable
     private readonly bool disableRemoteFonts;
     private readonly string proxyMode;
     private readonly PrivacyConfiguration startupConfiguration;
+    private readonly QaRegionalSettings qaSettings;
     private readonly Action<string> reportStatus;
     private readonly Action<string> onCommittedUrl;
     private readonly Action<string> onTitleUpdated;
@@ -28,6 +29,7 @@ internal sealed class WebView2StandardTab : IDisposable
     private readonly List<WebView2PopupWindow> popups = [];
 
     private CoreWebView2? core;
+    private WebView2RegionalQa? regionalQa;
     private string pendingInitialUrl;
     private string? pendingMainFrameUrl;
     private bool pendingDiagnosticsMainFrame;
@@ -54,6 +56,7 @@ internal sealed class WebView2StandardTab : IDisposable
         bool disableRemoteFonts,
         string proxyMode,
         PrivacyConfiguration startupConfiguration,
+        QaRegionalSettings qaSettings,
         Action<string> reportStatus,
         Action<string> onCommittedUrl,
         Action<string> onTitleUpdated,
@@ -73,6 +76,7 @@ internal sealed class WebView2StandardTab : IDisposable
         this.disableRemoteFonts = disableRemoteFonts;
         this.proxyMode = proxyMode;
         this.startupConfiguration = startupConfiguration;
+        this.qaSettings = qaSettings;
         this.reportStatus = reportStatus;
         this.onCommittedUrl = onCommittedUrl;
         this.onTitleUpdated = onTitleUpdated;
@@ -106,11 +110,30 @@ internal sealed class WebView2StandardTab : IDisposable
     {
         if (closing || disposed) return;
         await control.EnsureCoreWebView2Async(environment);
-        if (closing || disposed || control.IsDisposed) return;
+        if (closing || disposed || control.IsDisposed)
+        {
+            regionalQa?.Dispose();
+            regionalQa = null;
+            return;
+        }
 
-        core = control.CoreWebView2;
-        ConfigureSettingsAndPolicies(core);
-        await core.AddScriptToExecuteOnDocumentCreatedAsync("(() => { try { if (window.chrome && 'webview' in window.chrome) { delete window.chrome.webview; } } catch {} })();");
+        var webView = control.CoreWebView2;
+        ConfigureSettingsAndPolicies(webView);
+        if (QaCdpProtocol.MainFrameOverrides(qaSettings).Count != 0)
+            regionalQa = await WebView2RegionalQa.ConfigureAsync(webView, qaSettings, () =>
+            {
+                reportStatus("Regional QA override failed; the view was closed.");
+                Dispose();
+            });
+        if (closing || disposed || control.IsDisposed)
+        {
+            regionalQa?.Dispose();
+            regionalQa = null;
+            return;
+        }
+        await webView.AddScriptToExecuteOnDocumentCreatedAsync("(() => { try { if (window.chrome && 'webview' in window.chrome) { delete window.chrome.webview; } } catch {} })();");
+        if (closing || disposed || control.IsDisposed) return;
+        core = webView;
         if (letterboxing) ResizeLetterbox();
 
         var initial = pendingInitialUrl;
@@ -206,6 +229,8 @@ internal sealed class WebView2StandardTab : IDisposable
         closing = true;
         CloseOwnedPopups();
         sessionHistory.CloseTab(historyTabId);
+        regionalQa?.Dispose();
+        regionalQa = null;
         core = null;
         if (!control.IsDisposed) control.Dispose();
     }
@@ -427,6 +452,7 @@ internal sealed class WebView2StandardTab : IDisposable
                     sessionHistory,
                     disableWebGl,
                     disableRemoteFonts,
+                    qaSettings,
                     reportStatus);
                 popups.Add(popup);
                 popup.FormClosed += (_, _) => popups.Remove(popup);
@@ -551,6 +577,8 @@ internal sealed class WebView2PopupWindow : Form
     private readonly SessionHistoryService sessionHistory;
     private readonly bool disableWebGl;
     private readonly bool disableRemoteFonts;
+    private readonly QaRegionalSettings qaSettings;
+    private WebView2RegionalQa? regionalQa;
     private readonly Action<string> reportStatus;
     private readonly TextBox originBox = new() { ReadOnly = true, Dock = DockStyle.Top, AccessibleName = "Popup address" };
     private readonly WebView2 control = new() { Dock = DockStyle.Fill };
@@ -574,6 +602,7 @@ internal sealed class WebView2PopupWindow : Form
         SessionHistoryService sessionHistory,
         bool disableWebGl,
         bool disableRemoteFonts,
+        QaRegionalSettings qaSettings,
         Action<string> reportStatus)
     {
         this.environment = environment;
@@ -584,6 +613,7 @@ internal sealed class WebView2PopupWindow : Form
         this.sessionHistory = sessionHistory;
         this.disableWebGl = disableWebGl;
         this.disableRemoteFonts = disableRemoteFonts;
+        this.qaSettings = qaSettings;
         this.reportStatus = reportStatus;
 
         originBox.Text = initialUri ?? "";
@@ -597,6 +627,8 @@ internal sealed class WebView2PopupWindow : Form
         FormClosing += (_, _) =>
         {
             closing = true;
+            regionalQa?.Dispose();
+            regionalQa = null;
             sessionHistory.CloseTab(historyTabId);
         };
     }
@@ -604,10 +636,27 @@ internal sealed class WebView2PopupWindow : Form
     internal async Task InitializeAsync()
     {
         await control.EnsureCoreWebView2Async(environment);
-        if (closing || IsDisposed || control.IsDisposed) return;
+        if (closing || IsDisposed || control.IsDisposed)
+        {
+            regionalQa?.Dispose();
+            regionalQa = null;
+            return;
+        }
 
         var webView = control.CoreWebView2;
         Core = webView;
+        if (QaCdpProtocol.MainFrameOverrides(qaSettings).Count != 0)
+            regionalQa = await WebView2RegionalQa.ConfigureAsync(webView, qaSettings, () =>
+            {
+                reportStatus("Regional QA override failed; the popup was closed.");
+                Close();
+            });
+        if (closing || IsDisposed || control.IsDisposed)
+        {
+            regionalQa?.Dispose();
+            regionalQa = null;
+            return;
+        }
         webView.Settings.AreDevToolsEnabled = true;
         webView.Settings.AreHostObjectsAllowed = false;
         webView.Settings.IsWebMessageEnabled = false;

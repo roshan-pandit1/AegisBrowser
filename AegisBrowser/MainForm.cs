@@ -37,16 +37,16 @@ public sealed partial class MainForm : Form
     internal string SearchEngineId => searchSettings.EngineId;
 
     public MainForm(string profile, string profilePath, string webView2UserDataFolder, ProfileLease lease, string webView2RuntimeVersion,
-        bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null)
+        bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null, QaRegionalSettings? qaSettings = null)
         : this(profile, profilePath, privacyLoadWarning: null, bookmarkLease: lease,
                webView2UserDataFolder: webView2UserDataFolder, webView2RuntimeVersion: webView2RuntimeVersion,
-               compatibilityPreset: compatibilityPreset, developerGateway: developerGateway)
+               compatibilityPreset: compatibilityPreset, developerGateway: developerGateway, qaSettings: qaSettings)
     {
     }
 
     internal MainForm(string profile, string? profilePath, Action<string>? privacyLoadWarning = null,
         ProfileLease? bookmarkLease = null, string? webView2UserDataFolder = null, string? webView2RuntimeVersion = null,
-        bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null)
+        bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null, QaRegionalSettings? qaSettings = null)
     {
         if (profilePath is not null && bookmarkLease is not null)
         {
@@ -69,6 +69,7 @@ public sealed partial class MainForm : Form
         if (compatibilityPreset) configuration = (configuration with { Mode = PrivacyMode.WebCompatibility }).Effective();
         standardStartupConfiguration = configuration;
         standardDeveloperGateway = developerGateway;
+        standardQaSettings = qaSettings ?? new QaRegionalSettings();
         privacyLoadBlocksTabs = privacyWarning is not null;
         privacy = new(configuration);
         letterboxingAtStartup = configuration.LetterboxWebContent;

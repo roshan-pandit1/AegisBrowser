@@ -13,6 +13,8 @@ public sealed partial class MainForm
     private TaskCompletionSource? standardBrowserExited;
     private readonly PrivacyConfiguration standardStartupConfiguration = new();
     private readonly LoopbackProxyGateway? standardDeveloperGateway;
+    private readonly QaRegionalSettings standardQaSettings = new();
+    private static readonly SemaphoreSlim StandardEnvironmentCreationGate = new(1, 1);
 
     private WebView2StandardTab? StandardWebViewCurrent =>
         tabs.SelectedTab is { } page && standardWebViewTabs.TryGetValue(page, out var tab) ? tab : null;
@@ -26,14 +28,33 @@ public sealed partial class MainForm
     private async Task<CoreWebView2Environment> CreateStandardEnvironmentCoreAsync()
     {
         var arguments = WebView2ParityPolicy.BuildBrowserArguments(standardStartupConfiguration, standardDeveloperGateway?.Endpoint.Port);
+        if (standardQaSettings.QaLocale is { } locale)
+            arguments = string.IsNullOrEmpty(arguments) ? $"--lang={locale}" : $"{arguments} --lang={locale}";
         var options = new CoreWebView2EnvironmentOptions
         {
             AdditionalBrowserArguments = arguments,
             EnableTrackingPrevention = WebView2ParityPolicy.TrackingPreventionEnabled(standardStartupConfiguration)
         };
+        if (standardQaSettings.QaLocale is { } language) options.Language = language;
         var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         standardBrowserExited = exited;
-        var environment = await CoreWebView2Environment.CreateAsync(null, standardWebViewFolder!, options);
+        // TZ is process-wide. Serialize our environment creations and restore
+        // the previous value even if WebView2 initialization fails. CDP remains
+        // the primary per-target time-zone override.
+        await StandardEnvironmentCreationGate.WaitAsync();
+        CoreWebView2Environment environment;
+        var previousTimeZone = Environment.GetEnvironmentVariable("TZ");
+        try
+        {
+            if (standardQaSettings.QaTimezoneId is { } zone)
+                Environment.SetEnvironmentVariable("TZ", zone);
+            environment = await CoreWebView2Environment.CreateAsync(null, standardWebViewFolder!, options);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TZ", previousTimeZone);
+            StandardEnvironmentCreationGate.Release();
+        }
         environment.BrowserProcessExited += (_, _) => exited.TrySetResult();
         return environment;
     }
@@ -69,6 +90,7 @@ public sealed partial class MainForm
             disableRemoteFonts: disableRemoteFontsAtStartup,
             proxyMode: standardDeveloperGateway is null ? "Browser defaults" : "Standard application proxy — no OS kill switch",
             startupConfiguration: standardStartupConfiguration,
+            qaSettings: standardQaSettings,
             reportStatus: Report,
             onCommittedUrl: committedUrl => Post(() =>
             {

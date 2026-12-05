@@ -17,6 +17,72 @@ void RejectArgs(string[] args, string name)
     catch (ArgumentException) { checks++; }
 }
 
+var qaSettings = new GatewayCore::AegisBrowser.Core.QaRegionalSettings
+{
+    QaTimezoneId = "America/New_York", QaLocale = "en-US", QaAcceptLanguage = "en-US,en;q=0.9",
+    QaLatitude = 40.7, QaLongitude = -74
+};
+var qaCalls = GatewayCore::AegisBrowser.Core.QaCdpProtocol.MainFrameOverrides(qaSettings);
+Check(qaCalls.Select(c => c.Method).SequenceEqual(new[] { "Emulation.setTimezoneOverride", "Emulation.setLocaleOverride",
+    "Emulation.setGeolocationOverride", "Network.enable", "Network.setExtraHTTPHeaders" }), "regional CDP main-frame call order");
+using (var zoneJson = System.Text.Json.JsonDocument.Parse(qaCalls[0].Parameters))
+    Check(zoneJson.RootElement.GetProperty("timezoneId").GetString() == "America/New_York", "timezone JSON");
+using (var localeJson = System.Text.Json.JsonDocument.Parse(qaCalls[1].Parameters))
+    Check(localeJson.RootElement.GetProperty("locale").GetString() == "en_US", "ICU locale JSON");
+using (var geoJson = System.Text.Json.JsonDocument.Parse(qaCalls[2].Parameters))
+    Check(geoJson.RootElement.GetProperty("latitude").GetDouble() == 40.7 &&
+        geoJson.RootElement.GetProperty("longitude").GetDouble() == -74 &&
+        geoJson.RootElement.GetProperty("accuracy").GetInt32() == 1, "geolocation JSON");
+using (var languageJson = System.Text.Json.JsonDocument.Parse(qaCalls[4].Parameters))
+    Check(languageJson.RootElement.GetProperty("headers").GetProperty("Accept-Language").GetString() == "en-US,en;q=0.9", "language header JSON");
+using (var attachJson = System.Text.Json.JsonDocument.Parse(GatewayCore::AegisBrowser.Core.QaCdpProtocol.AutoAttach))
+    Check(attachJson.RootElement.GetProperty("autoAttach").GetBoolean() &&
+        attachJson.RootElement.GetProperty("waitForDebuggerOnStart").GetBoolean() &&
+        attachJson.RootElement.GetProperty("flatten").GetBoolean(), "workers are attached paused using flat sessions");
+var preflight = GatewayCore::AegisBrowser.Core.QaCdpProtocol.PreflightParameters(qaSettings);
+using (var preflightJson = System.Text.Json.JsonDocument.Parse(preflight))
+    Check(preflightJson.RootElement.GetProperty("returnByValue").GetBoolean() &&
+        preflightJson.RootElement.GetProperty("expression").GetString()!.Contains("America/New_York", StringComparison.Ordinal),
+        "regional preflight uses safely encoded expected values");
+Check(GatewayCore::AegisBrowser.Core.QaCdpProtocol.PreflightSucceeded("{\"result\":{\"type\":\"boolean\",\"value\":true}}") &&
+    !GatewayCore::AegisBrowser.Core.QaCdpProtocol.PreflightSucceeded("{\"result\":{\"type\":\"boolean\",\"value\":false}}") &&
+    !GatewayCore::AegisBrowser.Core.QaCdpProtocol.PreflightSucceeded("{\"exceptionDetails\":{},\"result\":{\"type\":\"boolean\",\"value\":true}}") &&
+    !GatewayCore::AegisBrowser.Core.QaCdpProtocol.PreflightSucceeded("{}"), "regional preflight fails closed for mismatch and invalid results");
+var fallbackCalls = GatewayCore::AegisBrowser.Core.QaCdpProtocol.MainFrameOverrides(new() { QaLocale = "fr-FR" });
+using (var languageJson = System.Text.Json.JsonDocument.Parse(fallbackCalls.Last().Parameters))
+    Check(languageJson.RootElement.GetProperty("headers").GetProperty("Accept-Language").GetString() == "fr-FR", "locale supplies default language header");
+var workerCalls = new List<string>();
+Task RecordWorker(string? session, string method, string parameters)
+{
+    workerCalls.Add(session + ":" + method);
+    return Task.CompletedTask;
+}
+await GatewayCore::AegisBrowser.Core.QaCdpProtocol.ConfigureAttachedTargetAsync(qaSettings, "worker-id", "worker", true, RecordWorker);
+Check(workerCalls.SequenceEqual(new[] { "worker-id:Emulation.setTimezoneOverride", "worker-id:Emulation.setLocaleOverride",
+    "worker-id:Target.setAutoAttach", "worker-id:Runtime.runIfWaitingForDebugger" }), "worker overrides and recursive attachment precede resume");
+workerCalls.Clear();
+async Task FailWorker(string? session, string method, string parameters)
+{
+    await RecordWorker(session, method, parameters);
+    if (method == "Emulation.setLocaleOverride") throw new InvalidOperationException();
+}
+try
+{
+    await GatewayCore::AegisBrowser.Core.QaCdpProtocol.ConfigureAttachedTargetAsync(qaSettings, "worker-id", "worker", true, FailWorker);
+    Check(false, "failed worker override rejected");
+}
+catch (InvalidOperationException)
+{
+    Check(!workerCalls.Any(c => c.Contains("runIfWaitingForDebugger", StringComparison.Ordinal)), "failed override leaves worker suspended");
+}
+try
+{
+    await GatewayCore::AegisBrowser.Core.QaCdpProtocol.ConfigureAttachedTargetAsync(qaSettings, "worker-id", "shared_worker", false, RecordWorker);
+    Check(false, "already-running shared worker rejected");
+}
+catch (InvalidOperationException) { Check(true, "already-running shared worker rejected"); }
+QaRegionalSettingsTests.Run();
+
 // 1. Default WebView2 engine selection & legacy CefSharp rejection rules
 var defaultLaunch = BrowserEngineSelection.Parse([]);
 Check(defaultLaunch.Engine == BrowserEngine.WebView2 && defaultLaunch.ProfileArguments.Length == 0, "default launch uses WebView2");
