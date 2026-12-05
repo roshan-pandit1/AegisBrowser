@@ -16,6 +16,20 @@ public sealed record WebView2PrivacySurfaceSummary(
 
 public static class WebView2ParityPolicy
 {
+    public static bool TrackingPreventionEnabled(PrivacyConfiguration configuration) => configuration.Mode != PrivacyMode.WebCompatibility;
+
+    public static string? BuildBrowserArguments(PrivacyConfiguration configuration, int? developerProxyPort = null)
+    {
+        var arguments = BuildPrivacySurfaceSummary(configuration).AdditionalBrowserArguments ?? "";
+        if (developerProxyPort is int port)
+        {
+            if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(developerProxyPort));
+            arguments += $" --proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"";
+            if (!arguments.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal))
+                arguments += " --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+        }
+        return string.IsNullOrWhiteSpace(arguments) ? null : arguments.Trim();
+    }
     private static readonly HashSet<string> SupportedPermissionKinds = new(StringComparer.Ordinal)
     {
         "Camera", "Microphone", "Geolocation", "Notifications", "ClipboardRead"
@@ -112,6 +126,7 @@ public static class WebView2ParityPolicy
     public static WebView2PrivacySurfaceSummary BuildPrivacySurfaceSummary(PrivacyConfiguration configuration)
     {
         ArgumentNullException.ThrowIfNull(configuration);
+        configuration = configuration.Effective();
         var flags = new List<string>();
         if (configuration.DisableWebGl) flags.Add("--disable-3d-apis");
         if (configuration.RestrictWebRtcNonProxiedUdp == true)
@@ -125,7 +140,7 @@ public static class WebView2ParityPolicy
                 ? WebView2TrackingLevel.Balanced
                 : WebView2TrackingLevel.Basic;
 
-        var cookieStatus = configuration.BlockThirdPartyCookies switch
+        var cookieStatus = configuration.Mode == PrivacyMode.WebCompatibility ? "WebView2 tracking prevention disabled for WebCompatibility" : configuration.BlockThirdPartyCookies switch
         {
             true => "WebView2 Strict Tracking Prevention + third-party cookie restriction switch requested at startup (SDK readback unavailable)",
             false => "WebView2 runtime default (third-party cookie override cleared)",

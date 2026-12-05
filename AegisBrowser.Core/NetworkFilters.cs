@@ -164,6 +164,7 @@ public sealed class RequestFilter
         FilterDecision Result(bool block, string rule) => new(block, third, rule);
         var host = SiteClassifier.Host(request.Url);
         if (host is null || host == "aegis-diagnostics.invalid") return Result(false, "Internal / non-network resource");
+        if (mode == PrivacyMode.WebCompatibility) return Result(false, "Web compatibility preset");
         if (request.MainFrame) return Result(false, "Top-level navigation");
         var top = SiteClassifier.Host(request.TopUrl);
         if (top is not null && siteExceptions.FirstOrDefault(d => SiteClassifier.DomainMatches(top, d)) is { } site)

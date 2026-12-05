@@ -16,6 +16,8 @@ internal sealed class WebView2StandardTab : IDisposable
     private readonly bool letterboxing;
     private readonly bool disableWebGl;
     private readonly bool disableRemoteFonts;
+    private readonly string proxyMode;
+    private readonly PrivacyConfiguration startupConfiguration;
     private readonly Action<string> reportStatus;
     private readonly Action<string> onCommittedUrl;
     private readonly Action<string> onTitleUpdated;
@@ -50,6 +52,8 @@ internal sealed class WebView2StandardTab : IDisposable
         bool letterboxing,
         bool disableWebGl,
         bool disableRemoteFonts,
+        string proxyMode,
+        PrivacyConfiguration startupConfiguration,
         Action<string> reportStatus,
         Action<string> onCommittedUrl,
         Action<string> onTitleUpdated,
@@ -67,6 +71,8 @@ internal sealed class WebView2StandardTab : IDisposable
         this.letterboxing = letterboxing;
         this.disableWebGl = disableWebGl;
         this.disableRemoteFonts = disableRemoteFonts;
+        this.proxyMode = proxyMode;
+        this.startupConfiguration = startupConfiguration;
         this.reportStatus = reportStatus;
         this.onCommittedUrl = onCommittedUrl;
         this.onTitleUpdated = onTitleUpdated;
@@ -223,6 +229,8 @@ internal sealed class WebView2StandardTab : IDisposable
     private void ConfigureSettingsAndPolicies(CoreWebView2 webView)
     {
         webView.Settings.AreDevToolsEnabled = true;
+        webView.Settings.AreHostObjectsAllowed = false;
+        webView.Settings.IsWebMessageEnabled = false;
         webView.Settings.AreDefaultScriptDialogsEnabled = true;
         webView.Settings.AreBrowserAcceleratorKeysEnabled = false;
         webView.Settings.IsStatusBarEnabled = false;
@@ -459,7 +467,7 @@ internal sealed class WebView2StandardTab : IDisposable
              (!string.IsNullOrEmpty(pendingMainFrameUrl) && string.Equals(e.Request.Uri, pendingMainFrameUrl, StringComparison.Ordinal)));
 
         var topUrl = isMainFrame ? e.Request.Uri : (string.IsNullOrEmpty(webView.Source) ? pendingMainFrameUrl : webView.Source);
-        var surface = WebView2ParityPolicy.BuildPrivacySurfaceSummary(privacy.Configuration);
+        var surface = WebView2ParityPolicy.BuildPrivacySurfaceSummary(startupConfiguration);
         var evaluation = WebView2ParityPolicy.EvaluateResourceRequest(
             e.Request.Uri,
             e.Request.Method,
@@ -475,11 +483,11 @@ internal sealed class WebView2StandardTab : IDisposable
             var body = DiagnosticsDocument.RenderWebView2Utf8(
                 profileName,
                 runtimeVersion,
-                privacy.Configuration,
+                startupConfiguration,
                 surface.TrackingLevel,
                 letterboxing,
                 disableWebGl,
-                disableRemoteFonts);
+                disableRemoteFonts, proxyMode);
             e.Response = webView.Environment.CreateWebResourceResponse(
                 new MemoryStream(body),
                 200,
@@ -600,6 +608,8 @@ internal sealed class WebView2PopupWindow : Form
         var webView = control.CoreWebView2;
         Core = webView;
         webView.Settings.AreDevToolsEnabled = true;
+        webView.Settings.AreHostObjectsAllowed = false;
+        webView.Settings.IsWebMessageEnabled = false;
         webView.Settings.AreDefaultScriptDialogsEnabled = true;
         webView.Settings.AreBrowserAcceleratorKeysEnabled = false;
         webView.Settings.IsStatusBarEnabled = false;

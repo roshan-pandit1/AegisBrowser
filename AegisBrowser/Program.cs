@@ -57,8 +57,13 @@ internal static class Program
                 return;
             }
             var webView2Folder = WebView2StandardProfile.PrepareUserDataFolder(root, profile, lease);
-            using var webViewWindow = new MainForm(profile, path, webView2Folder, lease, runtime.Version!);
-            Application.Run(webViewWindow);
+            var gateway = selection.DeveloperProxy is null ? null : LoopbackProxyGateway.StartDeveloper(selection.DeveloperProxy);
+            try
+            {
+                using var webViewWindow = new MainForm(profile, path, webView2Folder, lease, runtime.Version!, selection.CompatibilityPreset, gateway);
+                Application.Run(webViewWindow);
+            }
+            finally { if (gateway is not null) gateway.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
         }
         catch (Exception ex)
         {

@@ -30,6 +30,9 @@ public sealed class ProfileDashboard(string root, IProfileRepository repository,
     }
 
     public ProfileDefinition Create(ProfileDraft draft) => repository.Create(draft);
+    public ProfileDefinition CreateWebCompatibility(ProfileDraft draft) => repository is ProfileRepository profiles
+        ? profiles.CreateConfigured(draft, new ProfileSettingsSnapshot(new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility }.Effective(), null), null)
+        : throw new InvalidOperationException("This profile repository cannot create profiles with initial privacy settings.");
     public ProfileDefinition Save(ProfileDefinition profile) => repository.Update(profile, profile.Revision);
 
     public ProfileDefinition PrepareEdit(string slug)

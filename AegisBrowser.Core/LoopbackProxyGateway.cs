@@ -108,6 +108,8 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     private readonly byte[]? password;
     private readonly HashSet<IPEndPoint> destinations;
     private readonly int? controlledHostnamePort;
+    private readonly bool developerMode;
+    private readonly string? developerTlsHost;
     private readonly TimeSpan handshakeTimeout;
     private readonly TimeSpan idleTimeout;
     private readonly CancellationTokenSource stopping = new();
@@ -123,7 +125,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     private int lastFailure;
 
     private LoopbackProxyGateway(IPEndPoint upstream, ProxyProtocol protocol, HashSet<IPEndPoint> destinations, int connectionLimit,
-        TimeSpan handshakeTimeout, TimeSpan idleTimeout, (byte[] Username, byte[] Password)? credentials, int? controlledHostnamePort, IPAddress listenAddress)
+        TimeSpan handshakeTimeout, TimeSpan idleTimeout, (byte[] Username, byte[] Password)? credentials, int? controlledHostnamePort, IPAddress listenAddress, bool developerMode = false, string? developerTlsHost = null)
     {
         this.upstream = upstream;
         this.protocol = protocol;
@@ -131,6 +133,8 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
         password = credentials?.Password;
         this.destinations = destinations;
         this.controlledHostnamePort = controlledHostnamePort;
+        this.developerMode = developerMode;
+        this.developerTlsHost = developerTlsHost;
         this.handshakeTimeout = handshakeTimeout;
         this.idleTimeout = idleTimeout;
         slots = new SemaphoreSlim(connectionLimit, connectionLimit);
@@ -157,6 +161,26 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     // Diagnostic only: concurrent requests can update this observation. It
     // does not authorize browsing or identify a particular request.
     public Failure LastFailure => (Failure)Volatile.Read(ref lastFailure);
+
+    /// <summary>Opt-in application proxy. This is not an OS network boundary.</summary>
+    public static LoopbackProxyGateway StartDeveloper(Uri proxy)
+    {
+        ArgumentNullException.ThrowIfNull(proxy);
+        var value = proxy.OriginalString;
+        if (!proxy.IsAbsoluteUri || proxy.Scheme is not ("http" or "https") || string.IsNullOrEmpty(proxy.Host) ||
+            proxy.UserInfo.Length != 0 || proxy.Port is < 1 or > 65535 || proxy.AbsolutePath != "/" ||
+            proxy.Query.Length != 0 || proxy.Fragment.Length != 0 || value.Any(char.IsWhiteSpace) ||
+            value.LastIndexOf(':') <= value.IndexOf("://", StringComparison.Ordinal) + 2 ||
+            !int.TryParse(value.AsSpan(value.LastIndexOf(':') + 1), out var explicitPort) || explicitPort != proxy.Port)
+            throw new ArgumentException("Developer proxy must be an unauthenticated HTTP or HTTPS URL with an explicit port.", nameof(proxy));
+        var validated = proxy;
+        var address = Dns.GetHostAddresses(validated.DnsSafeHost).FirstOrDefault(a =>
+            a.AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)
+            ?? throw new IOException("Developer proxy host did not resolve.");
+        return new LoopbackProxyGateway(new IPEndPoint(address, validated.Port), ProxyProtocol.Http, [], 128,
+            TimeSpan.FromSeconds(10), TimeSpan.FromMinutes(5), null, null, IPAddress.Loopback, developerMode: true,
+            developerTlsHost: validated.Scheme == "https" ? validated.DnsSafeHost : null);
+    }
 
     public static LoopbackProxyGateway StartBound(ProxyConfiguration configuration, IEnumerable<IPEndPoint> approvedDestinations,
         ProxyBoundCredentials? credentials = null, int connectionLimit = 16, TimeSpan? connectTimeout = null, TimeSpan? idleTimeout = null,
@@ -248,6 +272,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
 
     private async Task HandleAsync(TcpClient client)
     {
+        if (developerMode) { await HandleDeveloperAsync(client).ConfigureAwait(false); return; }
         using (client)
         using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token))
         {
@@ -334,6 +359,74 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                 }
             }
         }
+    }
+
+    private async Task HandleDeveloperAsync(TcpClient client)
+    {
+        using (client)
+        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token))
+        {
+            var stream = client.GetStream();
+            var responseStarted = false;
+            try
+            {
+                deadline.CancelAfter(handshakeTimeout);
+                var header = await ReadDeveloperHeaderAsync(stream, deadline.Token).ConfigureAwait(false);
+                var lines = header.Split("\r\n", StringSplitOptions.None);
+                var first = lines[0].Split(' ');
+                if (first.Length != 3 || first[2] != "HTTP/1.1" ||
+                    first[0].Length == 0 || first[0].Any(c => !char.IsAsciiLetter(c)) ||
+                    (first[0] == "CONNECT" ? !Uri.TryCreate("http://" + first[1], UriKind.Absolute, out _) :
+                     !Uri.TryCreate(first[1], UriKind.Absolute, out var target) || target.Scheme != "http" || target.UserInfo.Length != 0) ||
+                    lines.Skip(1).Any(line => line.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("Invalid developer proxy request.");
+                using var remote = new TcpClient(upstream.AddressFamily);
+                await remote.ConnectAsync(upstream.Address, upstream.Port, deadline.Token).ConfigureAwait(false);
+                using var tls = developerTlsHost is null ? null : new SslStream(remote.GetStream(), leaveInnerStreamOpen: false);
+                Stream upstreamStream = tls is null ? remote.GetStream() : tls;
+                if (tls is not null)
+                    await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = developerTlsHost! }, deadline.Token).ConfigureAwait(false);
+                await upstreamStream.WriteAsync(Encoding.Latin1.GetBytes(header), deadline.Token).ConfigureAwait(false);
+                using var relay = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+                relay.CancelAfter(idleTimeout);
+                var outbound = CopyWithIdleDeadlineAsync(stream, upstreamStream, relay);
+                var response = await ReadDeveloperHeaderAsync(upstreamStream, deadline.Token).ConfigureAwait(false);
+                responseStarted = true;
+                await stream.WriteAsync(Encoding.Latin1.GetBytes(response), deadline.Token).ConfigureAwait(false);
+                deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                var inbound = CopyWithIdleDeadlineAsync(upstreamStream, stream, relay);
+                await Task.WhenAny(outbound, inbound).ConfigureAwait(false);
+                relay.Cancel();
+                try { await Task.WhenAll(outbound, inbound).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (relay.IsCancellationRequested) { }
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or OperationCanceledException or ObjectDisposedException or AuthenticationException)
+            {
+                Volatile.Write(ref lastFailure, (int)Failure.TransportError);
+                if (!responseStarted && !stopping.IsCancellationRequested)
+                {
+                    try { await stream.WriteAsync("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), stopping.Token).ConfigureAwait(false); }
+                    catch (Exception error) when (error is IOException or SocketException or OperationCanceledException or ObjectDisposedException) { }
+                }
+            }
+        }
+    }
+
+    private static async Task<string> ReadDeveloperHeaderAsync(Stream stream, CancellationToken token)
+    {
+        var buffer = new byte[MaxHeaderBytes];
+        for (var count = 0; count < buffer.Length; count++)
+        {
+            if (await stream.ReadAsync(buffer.AsMemory(count, 1), token).ConfigureAwait(false) != 1) throw new EndOfStreamException();
+            var value = buffer[count];
+            if ((value < 32 && value is not (9 or 10 or 13)) || value == 127 ||
+                (count > 0 && buffer[count - 1] == 13 && value != 10) ||
+                (value == 10 && (count == 0 || buffer[count - 1] != 13)))
+                throw new InvalidDataException("Invalid HTTP header.");
+            if (count >= 3 && buffer[count - 3] == 13 && buffer[count - 2] == 10 && buffer[count - 1] == 13 && value == 10)
+                return Encoding.Latin1.GetString(buffer, 0, count + 1);
+        }
+        throw new InvalidDataException("HTTP header too large.");
     }
 
     private sealed class ProxyAuthenticationRejectedException : IOException;

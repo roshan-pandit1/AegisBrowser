@@ -54,6 +54,14 @@ internal sealed class PrivacyForm : Form
         letterboxWebContent.Checked = session.Configuration.LetterboxWebContent;
         disableWebGl.Checked = session.Configuration.DisableWebGl;
         disableRemoteFonts.Checked = session.Configuration.DisableRemoteFonts;
+        void UpdateCompatibilityControls()
+        {
+            var compat = string.Equals(mode.SelectedItem as string, nameof(PrivacyMode.WebCompatibility), StringComparison.Ordinal);
+            if (compat) { blockThirdPartyCookies.Checked = false; letterboxWebContent.Checked = false; disableWebGl.Checked = false; disableRemoteFonts.Checked = false; }
+            blockThirdPartyCookies.Enabled = letterboxWebContent.Enabled = disableWebGl.Enabled = disableRemoteFonts.Enabled = !compat;
+        }
+        mode.SelectedIndexChanged += (_, _) => UpdateCompatibilityControls();
+        UpdateCompatibilityControls();
         var controls = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill, AutoScroll = true, FlowDirection = FlowDirection.TopDown,
@@ -176,7 +184,7 @@ internal sealed class PrivacyForm : Form
                 LetterboxWebContent = letterboxWebContent.Checked,
                 DisableWebGl = disableWebGl.Checked, DisableRemoteFonts = disableRemoteFonts.Checked,
                 FilterList = list.Text, UserRules = rules.Text,
-                BlockedDomains = Domains(blocks), AllowedDomains = Domains(allows), SiteExceptions = Domains(sites) };
+                BlockedDomains = Domains(blocks), AllowedDomains = Domains(allows), SiteExceptions = Domains(sites) }.Effective();
             apply(config);
     }
     private void Apply()

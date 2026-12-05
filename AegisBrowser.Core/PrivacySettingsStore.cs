@@ -28,7 +28,7 @@ public sealed class PrivacySettingsStore(string profileDirectory, bool requireEx
                     ?? throw new InvalidDataException("Privacy settings are empty.");
                 Validate(configuration);
                 _ = new RequestFilter(configuration);
-                return configuration;
+                return configuration.Effective();
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or ArgumentException)
@@ -54,6 +54,7 @@ public sealed class PrivacySettingsStore(string profileDirectory, bool requireEx
     }
     public void Save(PrivacyConfiguration configuration)
     {
+        configuration = configuration.Effective();
         if (loadFailed) throw new IOException("The original privacy settings could not be loaded. Repair or rename privacy.json and restart before saving.");
         Validate(configuration);
         Directory.CreateDirectory(profileDirectory);

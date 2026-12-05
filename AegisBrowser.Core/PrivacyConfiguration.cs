@@ -1,9 +1,12 @@
 namespace AegisBrowser.Core;
 
-public enum PrivacyMode { Standard, Strict, Custom }
+public enum PrivacyMode { Standard, Strict, Custom, WebCompatibility }
 
 public sealed record PrivacyConfiguration
 {
+    public PrivacyConfiguration Effective() => Mode == PrivacyMode.WebCompatibility
+        ? this with { DisableWebGl = false, DisableRemoteFonts = false, LetterboxWebContent = false, BlockThirdPartyCookies = false }
+        : this;
     public PrivacyMode Mode { get; init; } = PrivacyMode.Standard;
     public bool UseListsInCustom { get; init; }
     // Opt-in: apply third-party-qualified network rules when the top-level

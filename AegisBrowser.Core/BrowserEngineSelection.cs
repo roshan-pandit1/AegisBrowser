@@ -2,7 +2,8 @@ namespace AegisBrowser.Core;
 
 public enum BrowserEngine { WebView2, WebView2Qualification, WebView2MainExperimental }
 public sealed record BrowserLaunch(BrowserEngine Engine, Guid QualificationProfile, string[] ProfileArguments,
-    WebView2Scenario? Scenario = null, bool StorageQualification = false, bool StorageInPrivate = false);
+    WebView2Scenario? Scenario = null, bool StorageQualification = false, bool StorageInPrivate = false,
+    bool CompatibilityPreset = false, Uri? DeveloperProxy = null);
 
 public sealed record WebView2RuntimeStatus(bool IsAvailable, string? Version, string UserMessage);
 
@@ -36,8 +37,18 @@ public static class BrowserEngineSelection
         {
             if (args.Length == 1 && args[0].Equals("--profiles", StringComparison.OrdinalIgnoreCase))
                 return new(BrowserEngine.WebView2, Guid.Empty, args);
-            ValidateStandardProfileArgs(args);
-            return new(BrowserEngine.WebView2, Guid.Empty, args);
+            var profileArgs = new List<string>();
+            bool compatibility = false;
+            Uri? developerProxy = null;
+            foreach (var arg in args)
+            {
+                if (arg.Equals("--preset=compat", StringComparison.OrdinalIgnoreCase) && !compatibility) compatibility = true;
+                else if (arg.StartsWith("--dev-proxy-url=", StringComparison.OrdinalIgnoreCase) && developerProxy is null)
+                    developerProxy = ParseDeveloperProxy(arg[16..]);
+                else profileArgs.Add(arg);
+            }
+            ValidateStandardProfileArgs(profileArgs.ToArray());
+            return new(BrowserEngine.WebView2, Guid.Empty, profileArgs.ToArray(), CompatibilityPreset: compatibility, DeveloperProxy: developerProxy);
         }
         if (args[0].Equals("--engine=cef-legacy", StringComparison.OrdinalIgnoreCase) ||
             args[0].Equals("--engine=cefsharp", StringComparison.OrdinalIgnoreCase))
@@ -73,6 +84,17 @@ public static class BrowserEngineSelection
         if (engine != BrowserEngine.WebView2Qualification && (scenario is not null || storage || inPrivate))
             throw new ArgumentException("Qualification options require the WebView2 qualification shell.");
         return new(engine, id, [], scenario, storage, inPrivate);
+    }
+
+    public static Uri ParseDeveloperProxy(string value)
+    {
+        if (value.Any(char.IsWhiteSpace) || !Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("http" or "https") || string.IsNullOrEmpty(uri.Host) || uri.UserInfo.Length != 0 ||
+            uri.Port is < 1 or > 65535 || uri.AbsolutePath != "/" || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
+            value.LastIndexOf(':') <= value.IndexOf("://", StringComparison.Ordinal) + 2 ||
+            !int.TryParse(value.AsSpan(value.LastIndexOf(':') + 1), out var explicitPort) || explicitPort != uri.Port)
+            throw new ArgumentException("Developer proxy must be an unauthenticated http://host:port or https://host:port URL.");
+        return uri;
     }
 
     internal static string NormalizeProfileSlug(string profile)

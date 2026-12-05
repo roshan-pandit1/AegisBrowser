@@ -27,7 +27,8 @@ internal static class DiagnosticsDocument
         WebView2TrackingLevel trackingLevel,
         bool letterboxingActive,
         bool webGlRestricted,
-        bool remoteFontsBlocked)
+        bool remoteFontsBlocked,
+        string proxyMode = "Browser defaults")
     {
         var template = LoadTemplate();
         var metadataJson = JsonSerializer.Serialize(new
@@ -38,7 +39,9 @@ internal static class DiagnosticsDocument
             profile,
             userDataIsolation = "Isolated per-profile folder (" + WebView2ProfilePaths.ProfileSubdirectoryName + ")",
             privacyMode = configuration.Mode.ToString(),
-            trackingPrevention = "Aegis ABP network filter + WebView2 " + trackingLevel,
+            preset = configuration.Mode.ToString(),
+            proxyMode,
+            trackingPrevention = configuration.Mode == PrivacyMode.WebCompatibility ? "Disabled at startup" : "Aegis ABP network filter + WebView2 " + trackingLevel,
             viewportLetterboxing = letterboxingActive,
             webGlRestricted,
             remoteFontsBlocked,

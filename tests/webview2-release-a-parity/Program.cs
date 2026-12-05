@@ -1,4 +1,7 @@
+extern alias GatewayCore;
 using System.Text;
+using System.Net;
+using System.Net.Sockets;
 using AegisBrowser;
 using AegisBrowser.Core;
 
@@ -59,6 +62,12 @@ try
     var researchFolder = WebView2ProfilePaths.UserDataFolderForProfile(tempRoot, "Research");
     var personalProfileRoot = BrowserPolicy.ProfilePath(tempRoot, "Personal");
     var legacyCefCache = Path.Combine(personalProfileRoot, "Cache");
+    var settingsDirectory = Path.Combine(tempRoot, "compat-settings");
+    var settingsStore = new PrivacySettingsStore(settingsDirectory);
+    settingsStore.Save(new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility, DisableWebGl = true, BlockThirdPartyCookies = true });
+    var savedCompatibility = settingsStore.Load();
+    Check(savedCompatibility.Mode == PrivacyMode.WebCompatibility && !savedCompatibility.DisableWebGl && savedCompatibility.BlockThirdPartyCookies == false,
+        "compatibility settings persist with consistent effective restrictions");
 
     Check(string.Equals(personalFolder, personalUpper, StringComparison.OrdinalIgnoreCase), "case-insensitive profile normalization");
     Check(!string.Equals(personalFolder, researchFolder, StringComparison.OrdinalIgnoreCase), "distinct profiles get distinct WebView2 folders");
@@ -206,6 +215,76 @@ Check(surfaceSummary.TrackingLevel == WebView2TrackingLevel.Strict &&
       surfaceSummary.AdditionalBrowserArguments.Contains("--disable-3d-apis", StringComparison.Ordinal) &&
       surfaceSummary.AdditionalBrowserArguments.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal),
       "privacy surface summary maps strict tracking and Chromium surface flags");
+
+var compat = new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility, DisableWebGl = true,
+    DisableRemoteFonts = true, LetterboxWebContent = true, BlockThirdPartyCookies = true }.Effective();
+var compatSurface = WebView2ParityPolicy.BuildPrivacySurfaceSummary(compat);
+Check(!compat.DisableWebGl && !compat.DisableRemoteFonts && !compat.LetterboxWebContent && compat.BlockThirdPartyCookies == false &&
+      !(compatSurface.AdditionalBrowserArguments ?? "").Contains("--disable-3d-apis", StringComparison.Ordinal) &&
+      !(compatSurface.AdditionalBrowserArguments ?? "").Contains("--test-third-party-cookie-phaseout", StringComparison.Ordinal), "compatibility clears conflicting surface restrictions");
+Check(!WebView2ParityPolicy.TrackingPreventionEnabled(compat) && WebView2ParityPolicy.TrackingPreventionEnabled(new PrivacyConfiguration()),
+    "tracking prevention is disabled only for compatibility at startup");
+var proxyArguments = WebView2ParityPolicy.BuildBrowserArguments(compat, 12345) ?? "";
+Check(proxyArguments.Contains("--proxy-server=http://127.0.0.1:12345", StringComparison.Ordinal) &&
+      proxyArguments.Contains("--proxy-bypass-list=<-loopback>", StringComparison.Ordinal) &&
+      proxyArguments.Contains("--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"", StringComparison.Ordinal) &&
+      proxyArguments.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal),
+    "developer proxy startup arguments include proxy, DNS and WebRTC restrictions");
+var compatSession = new PrivacySession(compat);
+Check(!compatSession.Evaluate(new NetworkRequest("https://google-analytics.com/tracker.js", "https://example.org/", "script", false)).Blocked,
+    "compatibility allows third-party resources");
+Check(!compatSession.Evaluate(new NetworkRequest("https://other.example/redirect", "https://example.org/", "other", true)).Blocked,
+    "compatibility allows redirected web navigations");
+var compatLaunch = BrowserEngineSelection.Parse(["--preset=compat", "--profile=Personal", "--dev-proxy-url=http://127.0.0.1:8080"]);
+Check(compatLaunch.CompatibilityPreset && compatLaunch.ProfileArguments.SequenceEqual(["--profile=Personal"]) && compatLaunch.DeveloperProxy?.Port == 8080,
+    "compatibility and developer proxy arguments are parsed independently of profile");
+RejectArgs(["--dev-proxy-url=http://user:secret@localhost:8080"], "proxy credentials rejected");
+RejectArgs(["--dev-proxy-url=http://localhost"], "proxy port required");
+RejectArgs(["--preset=compat", "--preset=compat"], "duplicate preset rejected");
+var compatHtml = Encoding.UTF8.GetString(DiagnosticsDocument.RenderWebView2Utf8("personal", "test", compat,
+    WebView2TrackingLevel.Basic, false, false, false, "Standard application proxy — no OS kill switch"));
+Check(compatHtml.Contains("\"preset\":\"WebCompatibility\"", StringComparison.Ordinal) &&
+      compatHtml.Contains("\"proxyMode\":", StringComparison.Ordinal) && compatHtml.Contains("no OS kill switch", StringComparison.Ordinal),
+    "diagnostics report active preset and proxy mode");
+
+// Loopback-only fixture: the gateway must return a proxy error after its upstream disappears.
+var upstreamListener = new TcpListener(IPAddress.Loopback, 0);
+upstreamListener.Start();
+var upstreamPort = ((IPEndPoint)upstreamListener.LocalEndpoint).Port;
+await using (var gateway = GatewayCore::AegisBrowser.Core.LoopbackProxyGateway.StartDeveloper(new Uri($"http://127.0.0.1:{upstreamPort}")))
+{
+    using (var successfulClient = new TcpClient())
+    {
+        await successfulClient.ConnectAsync(IPAddress.Loopback, gateway.Endpoint.Port);
+        var accepted = upstreamListener.AcceptTcpClientAsync();
+        await successfulClient.GetStream().WriteAsync(Encoding.ASCII.GetBytes("CONNECT destination.test:443 HTTP/1.1\r\nHost: destination.test:443\r\n\r\n"));
+        using var upstreamClient = await accepted.WaitAsync(TimeSpan.FromSeconds(5));
+        var requestBuffer = new byte[2048];
+        var requestLength = await upstreamClient.GetStream().ReadAsync(requestBuffer).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Check(Encoding.ASCII.GetString(requestBuffer, 0, requestLength).StartsWith("CONNECT destination.test:443", StringComparison.Ordinal),
+            "developer gateway forwards CONNECT without local destination resolution");
+        await upstreamClient.GetStream().WriteAsync(Encoding.Latin1.GetBytes("HTTP/1.1 200 Connection Established\r\nX-Value: \u00e9\r\n\r\n"));
+        var tunnelBuffer = new byte[2048];
+        var tunnelLength = await successfulClient.GetStream().ReadAsync(tunnelBuffer).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Check(Encoding.ASCII.GetString(tunnelBuffer, 0, tunnelLength).StartsWith("HTTP/1.1 200", StringComparison.Ordinal),
+            "developer gateway relays an established upstream tunnel");
+        Check(tunnelBuffer.AsSpan(0, tunnelLength).Contains((byte)0xe9), "developer gateway preserves non-ASCII response headers");
+    }
+    using var client = new TcpClient();
+    await client.ConnectAsync(IPAddress.Loopback, gateway.Endpoint.Port);
+    var upstreamAccept = upstreamListener.AcceptTcpClientAsync();
+    await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes("GET http://example.test/path HTTP/1.1\r\nHost: example.test\r\n\r\n"));
+    using (var upstreamClient = await upstreamAccept.WaitAsync(TimeSpan.FromSeconds(5)))
+    {
+        var buffer = new byte[2048];
+        var count = await upstreamClient.GetStream().ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Check(Encoding.ASCII.GetString(buffer, 0, count).Contains("GET http://example.test/path", StringComparison.Ordinal), "developer gateway forwards request to upstream");
+    }
+    var responseBuffer = new byte[2048];
+    var responseLength = await client.GetStream().ReadAsync(responseBuffer).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    Check(Encoding.ASCII.GetString(responseBuffer, 0, responseLength).StartsWith("HTTP/1.1 502", StringComparison.Ordinal), "dropped upstream produces 502");
+}
+upstreamListener.Stop();
 
 var diagHtml = Encoding.UTF8.GetString(DiagnosticsDocument.RenderWebView2Utf8(
     "personal", "158.0.4370.45", new PrivacyConfiguration { Mode = PrivacyMode.Strict },

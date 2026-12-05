@@ -11,6 +11,8 @@ public sealed partial class MainForm
     private readonly Dictionary<TabPage, WebView2StandardTab> standardWebViewTabs = new();
     private Task<CoreWebView2Environment>? standardEnvironmentTask;
     private TaskCompletionSource? standardBrowserExited;
+    private readonly PrivacyConfiguration standardStartupConfiguration = new();
+    private readonly LoopbackProxyGateway? standardDeveloperGateway;
 
     private WebView2StandardTab? StandardWebViewCurrent =>
         tabs.SelectedTab is { } page && standardWebViewTabs.TryGetValue(page, out var tab) ? tab : null;
@@ -23,11 +25,11 @@ public sealed partial class MainForm
 
     private async Task<CoreWebView2Environment> CreateStandardEnvironmentCoreAsync()
     {
-        var summary = WebView2ParityPolicy.BuildPrivacySurfaceSummary(privacy.Configuration);
+        var arguments = WebView2ParityPolicy.BuildBrowserArguments(standardStartupConfiguration, standardDeveloperGateway?.Endpoint.Port);
         var options = new CoreWebView2EnvironmentOptions
         {
-            AdditionalBrowserArguments = summary.AdditionalBrowserArguments,
-            EnableTrackingPrevention = true
+            AdditionalBrowserArguments = arguments,
+            EnableTrackingPrevention = WebView2ParityPolicy.TrackingPreventionEnabled(standardStartupConfiguration)
         };
         var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         standardBrowserExited = exited;
@@ -65,6 +67,8 @@ public sealed partial class MainForm
             letterboxing: letterboxingAtStartup,
             disableWebGl: disableWebGlAtStartup,
             disableRemoteFonts: disableRemoteFontsAtStartup,
+            proxyMode: standardDeveloperGateway is null ? "Browser defaults" : "Standard application proxy — no OS kill switch",
+            startupConfiguration: standardStartupConfiguration,
             reportStatus: Report,
             onCommittedUrl: committedUrl => Post(() =>
             {

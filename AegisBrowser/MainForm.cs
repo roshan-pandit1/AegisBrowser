@@ -36,14 +36,17 @@ public sealed partial class MainForm : Form
     private SearchSettingsForm? searchWindow;
     internal string SearchEngineId => searchSettings.EngineId;
 
-    public MainForm(string profile, string profilePath, string webView2UserDataFolder, ProfileLease lease, string webView2RuntimeVersion)
+    public MainForm(string profile, string profilePath, string webView2UserDataFolder, ProfileLease lease, string webView2RuntimeVersion,
+        bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null)
         : this(profile, profilePath, privacyLoadWarning: null, bookmarkLease: lease,
-               webView2UserDataFolder: webView2UserDataFolder, webView2RuntimeVersion: webView2RuntimeVersion)
+               webView2UserDataFolder: webView2UserDataFolder, webView2RuntimeVersion: webView2RuntimeVersion,
+               compatibilityPreset: compatibilityPreset, developerGateway: developerGateway)
     {
     }
 
     internal MainForm(string profile, string? profilePath, Action<string>? privacyLoadWarning = null,
-        ProfileLease? bookmarkLease = null, string? webView2UserDataFolder = null, string? webView2RuntimeVersion = null)
+        ProfileLease? bookmarkLease = null, string? webView2UserDataFolder = null, string? webView2RuntimeVersion = null,
+        bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null)
     {
         if (profilePath is not null && bookmarkLease is not null)
         {
@@ -63,6 +66,9 @@ public sealed partial class MainForm : Form
             try { configuration = privacyStore.Load(); }
             catch (IOException ex) { privacyWarning = ex.Message; }
         }
+        if (compatibilityPreset) configuration = (configuration with { Mode = PrivacyMode.WebCompatibility }).Effective();
+        standardStartupConfiguration = configuration;
+        standardDeveloperGateway = developerGateway;
         privacyLoadBlocksTabs = privacyWarning is not null;
         privacy = new(configuration);
         letterboxingAtStartup = configuration.LetterboxWebContent;
@@ -205,6 +211,7 @@ public sealed partial class MainForm : Form
             ToolTipText = PreviewStatus.Details
         });
         bottom.Items.Add(new ToolStripStatusLabel($"Profile: {profile} | WebView2 ({standardWebViewVersion}) · Sandboxed | Permissions: ask by origin |"));
+        if (developerGateway is not null) bottom.Items.Add(new ToolStripStatusLabel("Standard application proxy — no OS kill switch"));
         bottom.Items.Add(status);
         Controls.Add(tabs);
         Controls.Add(shell);

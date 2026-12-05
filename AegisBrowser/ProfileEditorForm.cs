@@ -11,6 +11,7 @@ internal sealed class ProfileEditorForm : Form
     private readonly TextBox notes = new() { Name = "EditNotes", AccessibleName = "Profile notes", Dock = DockStyle.Fill, Multiline = true, ScrollBars = ScrollBars.Vertical };
     private readonly TextBox tags = new() { Name = "EditTags", AccessibleName = "Tags, one per line", Dock = DockStyle.Fill, Multiline = true, ScrollBars = ScrollBars.Vertical };
     private readonly TextBox folders = new() { Name = "EditFolders", AccessibleName = "Folders, one per line", Dock = DockStyle.Fill, Multiline = true, ScrollBars = ScrollBars.Vertical };
+    private readonly CheckBox compatibility = new() { Name = "WebCompatibilityPreset", Text = "Web compatibility preset", AutoSize = true };
     private readonly Label message = new() { Name = "EditorFeedback", AccessibleName = "Profile editor messages", Dock = DockStyle.Fill, AutoSize = true };
     private readonly Button save = new() { Name = "SaveProfile", Text = "Save", AccessibleName = "Save profile", AutoSize = true };
     private readonly Button cancel = new() { Text = "Cancel", AccessibleName = "Cancel editing", DialogResult = DialogResult.Cancel, AutoSize = true };
@@ -24,7 +25,7 @@ internal sealed class ProfileEditorForm : Form
         ClientSize = new Size(560, 520); MinimumSize = new Size(410, 390);
         DesktopStyle.Button(save, primary: true);
         DesktopStyle.Button(cancel);
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 8, Padding = new Padding(16) };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 9, Padding = new Padding(16) };
         string[] fieldNames = ["Storage slug", "Display name", "Notes", "Tags", "Folders"];
         var labelWidth = fieldNames.Max(field => TextRenderer.MeasureText(field, Font).Width) + 12;
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, labelWidth));
@@ -33,6 +34,7 @@ internal sealed class ProfileEditorForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); layout.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 30)); layout.RowStyles.Add(new RowStyle(SizeType.Percent, 30));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         void Field(string title, Control control, int row)
         { layout.Controls.Add(new Label { Text = title, Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 8, 4, 4) }, 0, row); control.Margin = new Padding(0, 4, 0, 4); layout.Controls.Add(control, 1, row); }
         Field(fieldNames[0], slug, 0); Field(fieldNames[1], displayName, 1);
@@ -45,9 +47,11 @@ internal sealed class ProfileEditorForm : Form
         hints.SetToolTip(folders, "One folder per line");
         Disposed += (_, _) => hints.Dispose();
         layout.ClientSizeChanged += (_, _) => message.MaximumSize = new Size(Math.Max(1, layout.ClientSize.Width - layout.Padding.Horizontal), 0);
-        layout.Controls.Add(message, 0, 6); layout.SetColumnSpan(message, 2);
+        compatibility.Visible = original is null;
+        layout.Controls.Add(compatibility, 1, 6);
+        layout.Controls.Add(message, 0, 7); layout.SetColumnSpan(message, 2);
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft };
-        buttons.Controls.AddRange([cancel, save]); layout.Controls.Add(buttons, 0, 7); layout.SetColumnSpan(buttons, 2); Controls.Add(layout);
+        buttons.Controls.AddRange([cancel, save]); layout.Controls.Add(buttons, 0, 8); layout.SetColumnSpan(buttons, 2); Controls.Add(layout);
         if (original is not null)
         {
             slug.Text = original.Slug; slug.ReadOnly = true; displayName.Text = original.DisplayName; notes.Text = original.Notes;
@@ -64,10 +68,11 @@ internal sealed class ProfileEditorForm : Form
         var note = notes.Text;
         var selectedTags = Lines(tags); var selectedFolders = Lines(folders);
         var storageSlug = slug.Text.Trim();
+        var createCompatibility = compatibility.Checked;
         try
         {
             var saved = await Task.Run(() => original is null
-                ? dashboard.Create(new ProfileDraft(storageSlug, name, note, selectedTags, selectedFolders))
+                ? (createCompatibility ? dashboard.CreateWebCompatibility(new ProfileDraft(storageSlug, name, note, selectedTags, selectedFolders)) : dashboard.Create(new ProfileDraft(storageSlug, name, note, selectedTags, selectedFolders)))
                 : dashboard.Save(original with { DisplayName = name, Notes = note, Tags = selectedTags, Folders = selectedFolders }));
             if (IsDisposed) return;
             SavedSlug = saved.Slug; DialogResult = DialogResult.OK; Close();
