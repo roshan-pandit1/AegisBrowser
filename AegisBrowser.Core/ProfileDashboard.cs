@@ -30,7 +30,44 @@ public sealed class ProfileDashboard(string root, IProfileRepository repository,
     }
 
     public ProfileDefinition Create(ProfileDraft draft) => repository.Create(draft);
+    public ProfileDefinition CreateWebCompatibility(ProfileDraft draft) => repository is ProfileRepository profiles
+        ? profiles.CreateConfigured(draft, new ProfileSettingsSnapshot(new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility }.Effective(), null), null)
+        : throw new InvalidOperationException("This profile repository cannot create profiles with initial privacy settings.");
     public ProfileDefinition Save(ProfileDefinition profile) => repository.Update(profile, profile.Revision);
+
+    public QaRegionalSettings ReadRegionalSettings(string slug)
+    {
+        slug = BrowserPolicy.ReadProfile(["--profile=" + slug]);
+        ProfileRepository.CheckSafeProfilePath(root, slug);
+        return new QaRegionalSettingsStore(BrowserPolicy.ProfilePath(root, slug)).Load();
+    }
+
+    public ProfileDefinition CreateWithRegionalSettings(ProfileDraft draft, QaRegionalSettings settings, bool compatibility)
+    {
+        settings.Validate();
+        if (repository is not ProfileRepository profiles)
+            throw new InvalidOperationException("This profile repository cannot create profiles with regional settings.");
+        var privacy = compatibility ? new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility }.Effective() : null;
+        return profiles.CreateConfigured(draft, new ProfileSettingsSnapshot(privacy, null, settings), null);
+    }
+
+    public ProfileDefinition SaveWithRegionalSettings(ProfileDefinition profile, QaRegionalSettings previous, QaRegionalSettings settings)
+    {
+        settings.Validate();
+        if (previous == settings) return Save(profile);
+        ProfileRepository.CheckSafeProfilePath(root, profile.Slug);
+        var path = BrowserPolicy.ProfilePath(root, profile.Slug);
+        using var lease = new ProfileLease(path);
+        var store = new QaRegionalSettingsStore(path);
+        if (store.Load() != previous) throw new IOException("Regional settings changed; reload the profile before saving.");
+        store.Save(settings);
+        try { return Save(profile); }
+        catch
+        {
+            store.Save(previous);
+            throw;
+        }
+    }
 
     public ProfileDefinition PrepareEdit(string slug)
     {

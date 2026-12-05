@@ -1,6 +1,4 @@
 using AegisBrowser.Core;
-using CefSharp;
-using CefSharp.WinForms;
 
 namespace AegisBrowser;
 
@@ -10,42 +8,72 @@ internal static class Program
     private static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
-        var initialized = false;
         ProfileLease? lease = null;
         try
         {
+            var selection = BrowserEngineSelection.Parse(args);
+            if (selection.Engine == BrowserEngine.WebView2Qualification)
+            {
+                WebView2QualificationPolicy.RejectRuntimeOverrides(Environment.GetEnvironmentVariables().Keys.Cast<string>());
+                using var qualification = new WebView2QualificationForm(selection.QualificationProfile, selection.Scenario, selection.StorageQualification, selection.StorageInPrivate);
+                Application.Run(qualification);
+                qualification.RecordMessageLoopReturned();
+                return;
+            }
+            if (selection.Engine == BrowserEngine.WebView2MainExperimental)
+            {
+                WebView2QualificationPolicy.RejectRuntimeOverrides(Environment.GetEnvironmentVariables().Keys.Cast<string>());
+                using var experimental = new MainForm(selection.QualificationProfile);
+                Application.Run(experimental);
+                experimental.RecordExperimentalMessageLoopReturned();
+                return;
+            }
+
             var root = ProfileCatalog.DefaultRoot;
-            // The manager is a regular WinForms window; it never initializes CEF or holds a profile lease.
-            if (args.Length == 1 && args[0].Equals("--profiles", StringComparison.OrdinalIgnoreCase))
+            // The manager is a regular WinForms window; it never initializes WebView2 or holds a profile lease.
+            if (selection.ProfileArguments.Length == 1 && selection.ProfileArguments[0].Equals("--profiles", StringComparison.OrdinalIgnoreCase))
             {
                 using var manager = new ProfileManagerForm(root);
                 Application.Run(manager);
                 return;
             }
-            var profile = BrowserPolicy.ReadProfile(args);
+
+            var profile = BrowserPolicy.ReadProfile(selection.ProfileArguments);
             var path = BrowserPolicy.ProfilePath(root, profile);
             ProfileRepository.CheckSafeProfilePath(root, profile);
             lease = new ProfileLease(path);
             ProfileSettingsTransactions.EnsureNoPending(root, profile);
             var definition = new ProfileRepository(root).GetOrMigrate(profile, lease);
             new ProxyRepository(root).EnsureRuntimeReady(definition, lease);
-            var settings = new CefSettings
+            _ = new PrivacySettingsStore(path, requireExistingDirectory: true).Load();
+            var qaSettings = new QaRegionalSettingsStore(path).Load().Merge(new QaRegionalSettings
             {
-                RootCachePath = path,
-                CachePath = Path.Combine(path, "Cache"),
-                LogFile = Path.Combine(path, "chromium.log"),
-                LogSeverity = LogSeverity.Warning
-            };
-            // Do not pass application command-line arguments through to Chromium.
-            settings.CommandLineArgsDisabled = true;
-            Cef.EnableWaitForBrowsersToClose();
-            initialized = Cef.Initialize(settings);
-            if (!initialized) throw new InvalidOperationException("Chromium initialization failed.");
-            using var context = Cef.GetGlobalRequestContext();
-            if (!context.RegisterSchemeHandlerFactory("https", "aegis-diagnostics.invalid", new DiagnosticsFactory()))
-                throw new InvalidOperationException("Could not register local diagnostics.");
-            using var window = new MainForm(profile, path);
-            Application.Run(window);
+                QaTimezoneId = selection.QaTimezoneId,
+                QaLocale = selection.QaLocale,
+                QaLatitude = selection.QaLatitude,
+                QaLongitude = selection.QaLongitude
+            });
+            qaSettings.Validate();
+            qaSettings.RequireQualifiedRuntime();
+
+            WebView2QualificationPolicy.RejectRuntimeOverrides(Environment.GetEnvironmentVariables().Keys.Cast<string>());
+            var runtime = WebView2RuntimeProbe.CheckInstalledEvergreenRuntime();
+            if (!runtime.IsAvailable)
+            {
+                MessageBox.Show(runtime.UserMessage, "Microsoft Edge WebView2 Runtime Required",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Environment.ExitCode = 1;
+                return;
+            }
+            var webView2Folder = WebView2StandardProfile.PrepareUserDataFolder(root, profile, lease);
+            using var developerCredentials = ExperimentalProxyLoopbackOptions.DeveloperCredentials(selection.DeveloperProxyAuthEnv);
+            var gateway = selection.DeveloperProxy is null ? null : LoopbackProxyGateway.StartDeveloper(selection.DeveloperProxy, developerCredentials);
+            try
+            {
+                using var webViewWindow = new MainForm(profile, path, webView2Folder, lease, runtime.Version!, selection.CompatibilityPreset, gateway, qaSettings);
+                Application.Run(webViewWindow);
+            }
+            finally { if (gateway is not null) gateway.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
         }
         catch (Exception ex)
         {
@@ -55,7 +83,6 @@ internal static class Program
         }
         finally
         {
-            if (initialized) { Cef.WaitForBrowsersToClose(10000); Cef.Shutdown(); }
             lease?.Dispose();
         }
     }

@@ -1,0 +1,132 @@
+{
+    "generatedUtc":  "2026-12-03T15:04:17.3959286Z",
+    "machine":  {
+                    "computerName":  "CART",
+                    "userName":  "rosha",
+                    "osCaption":  "Microsoft Windows 11 Pro",
+                    "osVersion":  "10.0.26300",
+                    "osBuild":  "26300"
+                },
+    "binaries":  {
+                     "appDirectory":  "C:\\Users\\rosha\\AppData\\Local\\Temp\\aegis-release-a-final-unpacked\\AegisBrowser",
+                     "aegisBrowserExeSha256":  "D52B45909EF67BD443922287DF3A12B4642064A4E562BB61D28230CBA7B9CAB0",
+                     "aegisBrowserDllSha256":  "DFD412D1CCF7104F620582AC30285647F1BA931B2FA34D430AB6675DABDD1D69",
+                     "aegisBrowserCoreDllSha256":  "B0A91822266DC401508C2298E8D378371948281DDD12C51BE1AEA28EC8056584",
+                     "webView2LoaderDllSha256":  "37996D81F0F3A13E93549F74F722FCE25D70B00E93E4A470C34B75D7231BFD1D",
+                     "evergreenRuntimeVersion":  "158.0.4370.45"
+                 },
+    "sections":  {
+                     "sectionA_sandboxAndEngine":  {
+                                                       "status":  "PASS",
+                                                       "profileTested":  "Personal-66969ba3",
+                                                       "isolatedWebView2FolderCreated":  true,
+                                                       "legacyCefCacheAbsent":  true,
+                                                       "evergreenVersionReportedByLoader":  "158.0.4370.45",
+                                                       "runtimeExecutablePath":  "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\158.0.4370.45\\msedgewebview2.exe",
+                                                       "runtimeProductVersion":  "158.0.4370.45",
+                                                       "observedChildProcesses":  [
+                                                                                      {
+                                                                                          "pid":  11168,
+                                                                                          "role":  "browser-broker",
+                                                                                          "inspected":  true,
+                                                                                          "integritySid":  "S-1-16-8192",
+                                                                                          "integrityRid":  8192,
+                                                                                          "isAppContainer":  false,
+                                                                                          "inJob":  true,
+                                                                                          "hasNoSandboxSwitch":  false,
+                                                                                          "error":  null
+                                                                                      },
+                                                                                      {
+                                                                                          "pid":  9460,
+                                                                                          "role":  "crashpad-handler",
+                                                                                          "inspected":  true,
+                                                                                          "integritySid":  "S-1-16-8192",
+                                                                                          "integrityRid":  8192,
+                                                                                          "isAppContainer":  false,
+                                                                                          "inJob":  true,
+                                                                                          "hasNoSandboxSwitch":  false,
+                                                                                          "error":  null
+                                                                                      },
+                                                                                      {
+                                                                                          "pid":  10184,
+                                                                                          "role":  "gpu-process",
+                                                                                          "inspected":  true,
+                                                                                          "integritySid":  "S-1-16-8192",
+                                                                                          "integrityRid":  8192,
+                                                                                          "isAppContainer":  false,
+                                                                                          "inJob":  true,
+                                                                                          "hasNoSandboxSwitch":  false,
+                                                                                          "error":  null
+                                                                                      },
+                                                                                      {
+                                                                                          "pid":  5660,
+                                                                                          "role":  "utility",
+                                                                                          "inspected":  true,
+                                                                                          "integritySid":  "S-1-16-8192",
+                                                                                          "integrityRid":  8192,
+                                                                                          "isAppContainer":  false,
+                                                                                          "inJob":  true,
+                                                                                          "hasNoSandboxSwitch":  false,
+                                                                                          "error":  null
+                                                                                      },
+                                                                                      {
+                                                                                          "pid":  14440,
+                                                                                          "role":  "utility",
+                                                                                          "inspected":  true,
+                                                                                          "integritySid":  "S-1-16-0",
+                                                                                          "integrityRid":  0,
+                                                                                          "isAppContainer":  false,
+                                                                                          "inJob":  true,
+                                                                                          "hasNoSandboxSwitch":  false,
+                                                                                          "error":  null
+                                                                                      },
+                                                                                      {
+                                                                                          "pid":  6720,
+                                                                                          "role":  "renderer",
+                                                                                          "inspected":  true,
+                                                                                          "integritySid":  "S-1-16-0",
+                                                                                          "integrityRid":  0,
+                                                                                          "isAppContainer":  false,
+                                                                                          "inJob":  true,
+                                                                                          "hasNoSandboxSwitch":  false,
+                                                                                          "error":  null
+                                                                                      }
+                                                                                  ],
+                                                       "rendererCount":  1,
+                                                       "allRenderersLowOrUntrustedInJobWithoutNoSandbox":  true,
+                                                       "postCloseOrphanCount":  0
+                                                   },
+                     "sectionB_privacySurfaces":  {
+                                                      "status":  "PASS",
+                                                      "reportReceived":  true,
+                                                      "mainWebGlBlocked":  true,
+                                                      "workerOffscreenWebGlBlocked":  false,
+                                                      "remoteFontNetworkHits":  0,
+                                                      "strictCrossOriginNetworkHits":  0,
+                                                      "loopbackStunUdpPacketsObserved":  3,
+                                                      "observedViewport":  "445x178",
+                                                      "switchesObservedOnBrowserGroup":  {
+                                                                                             "disable3dApis":  true,
+                                                                                             "webrtcNonProxiedUdp":  true,
+                                                                                             "thirdPartyCookiePhaseout":  true
+                                                                                         }
+                                                  },
+                     "sectionC_serviceWorkerAndOAuth":  {
+                                                            "status":  "PASS",
+                                                            "normalStorageQualificationResult":  "Storage probe: Completed cookie=POSITIVE_CONTROL_PASS; httpOnlyCookie=POSITIVE_CONTROL_PASS; localStorage=POSITIVE_CONTROL_PASS; sessionStorage=POSITIVE_CONTROL_PASS; indexedDB=POSITIVE_CONTROL_PASS; cacheStorage=POSITIVE_CONTROL_PASS; serviceWorker=POSITIVE_CONTROL_PASS",
+                                                            "normalServiceWorkerPass":  true,
+                                                            "inPrivateStorageQualificationResult":  "Storage probe: Completed cookie=POSITIVE_CONTROL_PASS; httpOnlyCookie=POSITIVE_CONTROL_PASS; localStorage=POSITIVE_CONTROL_PASS; sessionStorage=POSITIVE_CONTROL_PASS; indexedDB=POSITIVE_CONTROL_PASS; cacheStorage=POSITIVE_CONTROL_PASS; serviceWorker=POSITIVE_CONTROL_PASS",
+                                                            "inPrivateServiceWorkerClean":  true,
+                                                            "unsolicitedPopupRequestsObserved":  0,
+                                                            "oauthPopupPostMessageVerified":  true,
+                                                            "crossOriginPermissionDenied":  true
+                                                        },
+                     "sectionD_coldStartDownloadsAndShutdown":  {
+                                                                    "status":  "PASS",
+                                                                    "attachmentNavigationTriggered":  true,
+                                                                    "downloadFilePrevented":  true,
+                                                                    "profileLeaseReleasedOnExit":  true,
+                                                                    "postExitOrphanProcesses":  0
+                                                                }
+                 }
+}

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../AegisBrowser.Core/AegisBrowser.Core.csproj" Aliases="GatewayCore" />
+    <Compile Include="../../AegisBrowser.Core/BrowserEngineSelection.cs" Link="BrowserEngineSelection.cs" />
+    <Compile Include="../../AegisBrowser.Core/WebView2Scenario.cs" Link="WebView2Scenario.cs" />
+    <Compile Include="../../AegisBrowser.Core/BrowserPolicy.cs" Link="BrowserPolicy.cs" />
+    <Compile Include="../../AegisBrowser.Core/WebView2ProfilePaths.cs" Link="WebView2ProfilePaths.cs" />
+    <Compile Include="../../AegisBrowser.Core/WebView2StandardProfile.cs" Link="WebView2StandardProfile.cs" />
+    <Compile Include="../../AegisBrowser.Core/ExperimentalProxyCapabilities.cs" Link="ExperimentalProxyCapabilities.cs" />
+    <Compile Include="../../AegisBrowser.Core/SiteClassifier.cs" Link="SiteClassifier.cs" />
+    <Compile Include="../../AegisBrowser.Core/PrivacyConfiguration.cs" Link="PrivacyConfiguration.cs" />
+    <Compile Include="../../AegisBrowser.Core/PrivacySettingsStore.cs" Link="PrivacySettingsStore.cs" />
+    <Compile Include="../../AegisBrowser.Core/PrivacySession.cs" Link="PrivacySession.cs" />
+    <Compile Include="../../AegisBrowser.Core/NetworkFilters.cs" Link="NetworkFilters.cs" />
+    <Compile Include="../../AegisBrowser.Core/WebView2ParityPolicy.cs" Link="WebView2ParityPolicy.cs" />
+    <Compile Include="../../AegisBrowser/DiagnosticsDocument.cs" Link="DiagnosticsDocument.cs" />
+    <EmbeddedResource Include="../../AegisBrowser.Core/public_suffix_list.dat" LogicalName="AegisBrowser.Core.public_suffix_list.dat" />
+    <EmbeddedResource Include="../../AegisBrowser/diagnostics.html" LogicalName="AegisBrowser.diagnostics.html" />
+  </ItemGroup>
+</Project>

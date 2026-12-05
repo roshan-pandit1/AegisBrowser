@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 1,
+  "evidenceThroughCommit": "df164dacb9cc965234b80f1844cc5be9210ad941",
+  "note": "Evidence applies to the named commit and final Day 3 CefSharp-free Release A portable package verification recorded in docs/security/evidence/release-a-vm-evidence-20261203.json. Release A is an unsigned Windows 11 x64 Release Candidate (Authenticode signing not configured); Release B protected-proxy profiles remain strictly BLOCKED (NO_GO).",
+  "releases": {
+    "A_core": {
+      "decision": "RC_UNSIGNED",
+      "signedProductionGo": false,
+      "downloads": "DISABLED",
+      "requiredProxyProfiles": "BLOCKED"
+    },
+    "B_protectedProxy": {
+      "decision": "NO_GO",
+      "dependsOn": "A_core"
+    }
+  },
+  "blockers": [
+    {
+      "id": "A-VIEWPORT-01",
+      "release": "A_core",
+      "severity": "P0",
+      "status": "RETIRED",
+      "ownerRole": "Viewport lifecycle engineer",
+      "rootCauseStatus": "RETIRED_WITH_CEFSHARP",
+      "evidence": [
+        "docs/security/evidence/release-a-vm-evidence-20261203.json",
+        "AegisBrowser/WebView2StandardTab.cs"
+      ],
+      "resolution": "Retired in Release A by removing CefSharp.WinForms.NETCore and its asynchronous zoom-polling timer. WebView2StandardTab uses event-driven WebView2.ZoomFactorChanged + ViewportLetterboxing.Calculate (verified in Section B observedViewport=445x178)."
+    },
+    {
+      "id": "A-SHUTDOWN-01",
+      "release": "A_core",
+      "severity": "P0",
+      "status": "RETIRED",
+      "ownerRole": "Browser lifecycle engineer",
+      "rootCauseStatus": "RETIRED_WITH_CEFSHARP",
+      "evidence": [
+        "docs/security/evidence/release-a-vm-evidence-20261203.json",
+        "AegisBrowser/MainForm.WebView2Standard.cs"
+      ],
+      "resolution": "Retired in Release A by removing CefSharp native host close-race paths. MainForm.WebView2Standard awaits CoreWebView2Environment.BrowserProcessExited on shutdown; live Windows 11 verification recorded exit code 0, .profile.lock release, and 0 post-close orphan msedgewebview2.exe processes across Sections A and D."
+    },
+    {
+      "id": "A-SANDBOX-01",
+      "release": "A_core",
+      "severity": "P0",
+      "status": "CLOSED",
+      "ownerRole": "Browser sandbox engineer",
+      "rootCauseStatus": "VERIFIED",
+      "evidence": [
+        "docs/security/evidence/release-a-vm-evidence-20261203.md",
+        "docs/security/evidence/release-a-vm-evidence-20261203.json"
+      ],
+      "resolution": "Closed on Windows 11 Pro x64 (Build 26300) with Microsoft Edge WebView2 Evergreen Runtime 158.0.4370.45. Unsandboxed CefSharp fallback was removed completely. Process-token inspection verified WebView2 renderer and sandboxed utility subprocesses running at Untrusted Mandatory Level (S-1-16-0, integrityRid=0) inside a Win32 Job object (inJob=true) with hasNoSandboxSwitch=false and isolated per-profile webview2-data storage."
+    },
+    {
+      "id": "A-ENGINE-01",
+      "release": "A_core",
+      "severity": "P0",
+      "status": "CLOSED",
+      "ownerRole": "Browser engine security engineer",
+      "rootCauseStatus": "VERIFIED",
+      "evidence": [
+        "docs/security/evidence/release-a-vm-evidence-20261203.md",
+        "docs/security/evidence/release-a-vm-evidence-20261203.json",
+        "AegisBrowser/AegisBrowser.csproj"
+      ],
+      "resolution": "Closed in Release A by cutting over all standard profiles exclusively to the OS-serviced Microsoft Edge WebView2 Evergreen Runtime (verified at 158.0.4370.45 via pinned SDK 1.0.4370.26) and removing CefSharp.WinForms.NETCore 154.0.340 (0 libcef.dll / CefSharp*.dll files in published package)."
+    },
+    {
+      "id": "A-RUNTIME-01",
+      "release": "A_core",
+      "severity": "P0",
+      "status": "VERIFIED_RC",
+      "ownerRole": "Runtime and release engineer",
+      "rootCauseStatus": "VERIFIED",
+      "evidence": [
+        "https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core",
+        "docs/security/evidence/release-a-vm-evidence-20261203.json",
+        "docs/windows-net10-manual-acceptance.md"
+      ],
+      "resolution": "Self-contained .NET 10.0.15 win-x64 runtime (coreclr.dll, System.Private.CoreLib.dll, System.Windows.Forms.dll) and AMD64 PE headers verified via verify-published-runtime.ps1, windows-smoke.ps1, and verify-release-a-vm.ps1 (4/4 PASS). Full interactive operator upgrade/rollback sign-off in docs/windows-net10-manual-acceptance.md remains tracked alongside A-RELEASE-01."
+    },
+    {
+      "id": "A-RELEASE-01",
+      "release": "A_core",
+      "severity": "P0",
+      "status": "OPEN_UNSIGNED_RC",
+      "ownerRole": "Release QA",
+      "rootCauseStatus": "VERIFIED",
+      "evidence": [
+        "docs/security/evidence/release-a-vm-evidence-20261203.md",
+        "docs/INSTALL-WINDOWS.md",
+        "docs/windows-net10-manual-acceptance.md"
+      ],
+      "remainingLimitation": "Authenticode code-signing certificate is not configured (binaries and portable ZIP are unsigned; recipients must verify SHA-256 checksums before accepting Windows SmartScreen prompts), and interactive operator sign-off in docs/windows-net10-manual-acceptance.md remains open before removing the Release Candidate (Unsigned) designation.",
+      "nextDiscriminatingTest": "Configure EV/OV Authenticode code signing for AegisBrowser.exe/AegisBrowser.dll and complete the manual operator checklist in docs/windows-net10-manual-acceptance.md.",
+      "done": "Signed release binaries pass SmartScreen/Authenticode verification and manual desktop upgrade/rollback acceptance."
+    },
+    {
+      "id": "B-CONTAINMENT-01",
+      "release": "B_protectedProxy",
+      "severity": "P0",
+      "status": "OPEN",
+      "ownerRole": "Windows network security engineer",
+      "rootCauseStatus": "VERIFIED",
+      "evidence": [
+        "docs/security/wfp-supervisor-test.md",
+        "docs/security/cross-vm-network-test.md"
+      ],
+      "nextDiscriminatingTest": "Run ordinary and AppContainer positive controls, then an independently observed policy-attributed negative flow on the authorized isolated VM pair.",
+      "environment": "Two approved isolated disposable Windows x64 VMs, authorized WFP administration and independent receiver",
+      "implementationTask": "Establish policy-before-execution, process coverage, attributed flow evidence and durable failure handling without global workstation changes.",
+      "done": "Independently verified IPv4, IPv6, DNS and UDP containment covers network-capable Chromium subprocesses and policy-loss transitions."
+    },
+    {
+      "id": "B-ROUTING-01",
+      "release": "B_protectedProxy",
+      "severity": "P0",
+      "status": "OPEN",
+      "ownerRole": "Chromium proxy engineer",
+      "rootCauseStatus": "VERIFIED",
+      "evidence": [
+        "docs/proxy-configuration.md",
+        "https://github.com/roshan-pandit1/AegisBrowser/actions/runs/44670344288"
+      ],
+      "nextDiscriminatingTest": "Once containment is verified, test actual protected profile routing, supported authentication and failure transitions with independent observers.",
+      "environment": "Authorized isolated Windows x64 VMs and actual browser profiles created for the test",
+      "implementationTask": "Integrate profile-specific routing and safe authentication after OS containment is verified; investigate SOCKS failures only with discriminating evidence.",
+      "done": "Production routing and supported authentication pass independent no-fallback and lifecycle acceptance while the guard remains fail closed."
+    }
+  ]
+}

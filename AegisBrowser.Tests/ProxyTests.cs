@@ -1,4 +1,5 @@
 using System.Text;
+using System.Security.Cryptography;
 using AegisBrowser.Core;
 using Microsoft.Data.Sqlite;
 
@@ -13,6 +14,12 @@ internal static class ProxyTests
             try { action(); } catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException) { count++; return; }
             throw new Exception("FAIL proxy (accepted): " + name);
         }
+        var privateDiagnosticText = Guid.NewGuid().ToString("N");
+        var failure = ProxyCredentialVault.ProtectionFailure(
+            new CryptographicException(privateDiagnosticText, new InvalidOperationException(privateDiagnosticText)));
+        Check(failure.Message.Contains("DPAPI HRESULTs 0x", StringComparison.Ordinal) &&
+            !failure.Message.Contains(privateDiagnosticText, StringComparison.Ordinal) && failure.InnerException is null,
+            "DPAPI failure reports only a numeric error and excludes the original exception");
         var direct = new ProxyDraft(ProxyProtocol.Direct, "", 0, false, null, "", false);
         var http = new ProxyDraft(ProxyProtocol.Http, "proxy.example", 8080, false, null, "Test", true);
         foreach (var draft in new[] { direct, http, http with { Protocol = ProxyProtocol.Https, Host = "127.0.0.1", Port = 443 },
@@ -24,6 +31,25 @@ internal static class ProxyTests
             http with { RequireProxy = false }, http with { AuthenticationRequired = true }, http with { CredentialId = Guid.Empty },
             direct with { Host = "proxy.example" }, direct with { CredentialId = Guid.NewGuid() }, http with { Label = "x\ny" } })
             Reject(() => ProxyValidation.Validate(invalid), "invalid configuration");
+
+        var fixedHttp = ChromiumProxyPreference.Create(http);
+        Check(fixedHttp.Count == 2 && (string)fixedHttp["mode"] == "fixed_servers" &&
+            (string)fixedHttp["server"] == "http://proxy.example:8080", "Chromium HTTP fixed proxy preference");
+        var fixedV6 = ChromiumProxyPreference.Create(http with { Protocol = ProxyProtocol.Socks5, Host = "2001:db8::1", Port = 1080 });
+        Check(fixedV6.Count == 2 && !fixedV6.ContainsKey("bypass_list") &&
+            (string)fixedV6["server"] == "socks5://[2001:db8::1]:1080",
+            "Chromium SOCKS5 preference brackets IPv6 and leaves bypass defaults unchanged");
+        var id = Guid.NewGuid();
+        var fixedAuth = ChromiumProxyPreference.Create(http with { AuthenticationRequired = true, CredentialId = id });
+        Check(fixedAuth.Count == 2 && !string.Join("|", fixedAuth.Values).Contains(id.ToString(), StringComparison.OrdinalIgnoreCase),
+            "proxy credential reference is absent from Chromium preference");
+        foreach (var unsupported in new[] { direct, http with { Protocol = ProxyProtocol.Https },
+            http with { Protocol = ProxyProtocol.Socks5, AuthenticationRequired = true, CredentialId = id } })
+        {
+            try { ChromiumProxyPreference.Create(unsupported); throw new Exception("FAIL proxy: unsupported Chromium preference accepted"); }
+            catch (NotSupportedException) { count++; }
+        }
+        Reject(() => ChromiumProxyPreference.Create(http with { RequireProxy = false }), "Chromium preference rejects optional proxy");
 
         var testRoot = Path.Combine(Path.GetTempPath(), "aegis-proxy-tests-" + Guid.NewGuid().ToString("N"));
         var root = Path.Combine(testRoot, "profiles");
