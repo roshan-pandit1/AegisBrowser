@@ -110,6 +110,7 @@ internal sealed class WebView2StandardTab : IDisposable
 
         core = control.CoreWebView2;
         ConfigureSettingsAndPolicies(core);
+        await core.AddScriptToExecuteOnDocumentCreatedAsync("(() => { try { if (window.chrome && 'webview' in window.chrome) { delete window.chrome.webview; } } catch {} })();");
         if (letterboxing) ResizeLetterbox();
 
         var initial = pendingInitialUrl;
@@ -610,6 +611,7 @@ internal sealed class WebView2PopupWindow : Form
         webView.Settings.AreDevToolsEnabled = true;
         webView.Settings.AreHostObjectsAllowed = false;
         webView.Settings.IsWebMessageEnabled = false;
+        await webView.AddScriptToExecuteOnDocumentCreatedAsync("(() => { try { if (window.chrome && 'webview' in window.chrome) { delete window.chrome.webview; } } catch {} })();");
         webView.Settings.AreDefaultScriptDialogsEnabled = true;
         webView.Settings.AreBrowserAcceleratorKeysEnabled = false;
         webView.Settings.IsStatusBarEnabled = false;
