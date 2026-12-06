@@ -4,3 +4,5 @@ artifacts/
 publish/
 .vs/
 .DS_Store
+
+dist/
