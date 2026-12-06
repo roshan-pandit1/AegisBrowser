@@ -96,7 +96,7 @@ internal sealed class ProxySettingsForm : Form
         Maximum = 65535,
         Value = 8080,
         Dock = DockStyle.Fill,
-        MinimumSize = new Size(84, 0)
+        MinimumSize = new Size(105, 0)
     };
     private readonly TextBox username = new()
     {
@@ -313,8 +313,8 @@ internal sealed class ProxySettingsForm : Form
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(660, 410);
-        MinimumSize = new Size(580, 370);
+        ClientSize = new Size(750, 410);
+        MinimumSize = new Size(650, 370);
 
         SuspendLayout();
 
@@ -369,9 +369,9 @@ internal sealed class ProxySettingsForm : Form
             RowCount = 1,
             Margin = Padding.Empty
         };
-        hostPortRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 75F));
+        hostPortRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 72F));
         hostPortRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        hostPortRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25F));
+        hostPortRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28F));
         hostPortRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         host.Margin = Padding.Empty;
         port.Margin = Padding.Empty;

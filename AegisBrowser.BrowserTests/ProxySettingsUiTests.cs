@@ -95,13 +95,20 @@ internal static class ProxySettingsUiVerification
             var advToggle = Find<Button>(declined, "ToggleProxyAdvanced");
             var advPanel = Find<TableLayoutPanel>(declined, "ProxyAdvancedPanel");
 
+            var dpiScale = declined.DeviceDpi / 96.0;
+            check(declined.ClientSize.Width >= (int)Math.Floor(740 * dpiScale),
+                "dialog default width provides ample room so the window title does not truncate");
             check(!bodyScroll.VerticalScroll.Visible, "compact default ProxySettingsForm layout requires zero vertical scrolling");
             check(footer.Dock == DockStyle.Bottom && footer.Contains(saveBtn) && footer.Contains(cancelBtn),
                 "Cancel and Save buttons are pinned in a fixed bottom footer panel");
             check(protocolBox.Items.Cast<string>().SequenceEqual(["No proxy (direct)", "HTTP", "HTTPS", "SOCKS5h"]),
                 "Mode dropdown uses concise labels: No proxy (direct), HTTP, HTTPS, SOCKS5h");
-            check(ReferenceEquals(hostBox.Parent, portBox.Parent) && hostBox.Parent is TableLayoutPanel { ColumnCount: 3 },
-                "Host and Port fields are placed cleanly on a single shared row");
+            portBox.Value = 65535;
+            check(ReferenceEquals(hostBox.Parent, portBox.Parent) &&
+                  hostBox.Parent is TableLayoutPanel { ColumnCount: 3 } &&
+                  portBox.Width >= (int)Math.Floor(100 * dpiScale),
+                "Host and Port share a single row and Port NumericUpDown is wide enough for 5-digit ports like 65535 without clipping");
+            portBox.Value = 8080;
             check(!advPanel.Visible && advToggle.Text == "Advanced \u25b8",
                 "Advanced panel is collapsed by default");
 
