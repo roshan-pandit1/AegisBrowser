@@ -298,6 +298,17 @@ internal static partial class Program
         await ProxySettingsUi(profilesRoot, repository, manager);
         await ProxyBulkUi(profilesRoot, repository, manager);
         await ProxyPresetUi(profilesRoot, repository, manager);
+        Check(Control<Button>(manager, "BulkCreateProfiles").AccessibleName == "Bulk create profiles",
+            "dashboard exposes accessible Bulk create action");
+        var dashBulkCreate = new ProfileBulkCreateService(
+            profilesRoot,
+            repository,
+            new ProxyConfigurationEditor(profilesRoot, new ProxyRepository(profilesRoot), new ProxyCredentialVault(profilesRoot)));
+        var dashSummary = dashBulkCreate.Execute(new ProfileBulkCreateRequest("mgr-batch-", 1, 2, "Batch "));
+        await manager.ApplyBulkCreateSummaryAsync(dashSummary);
+        Check(Control<Label>(manager, "SelectedProfileCount").Text == "2 selected" &&
+              Control<Label>(manager, "DashboardFeedback").Text.Contains("2 created", StringComparison.Ordinal),
+            "dashboard refreshes and checks newly bulk-created profiles");
         manager.Close();
     }
 

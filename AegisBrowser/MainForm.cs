@@ -170,12 +170,13 @@ public sealed partial class MainForm : Form
         }), 5, 0);
         var profiles = MakeButton("Profiles", $"Current profile: {profile}. Open browser profiles", () =>
         {
+            var hasActiveLease = standardProfilesRoot is not null && standardProfileLease is not null;
             var manager = new ProfileManagerForm(
                 standardProfilesRoot ?? ProfileCatalog.DefaultRoot,
                 activeProfileSlug: standardProfileName,
-                openActiveProfileProxySettings: standardProfilesRoot is not null && standardProfileLease is not null
-                    ? OpenStandardProxySettings
-                    : null);
+                openActiveProfileProxySettings: hasActiveLease ? OpenStandardProxySettings : null,
+                activeProfileProxyEditor: hasActiveLease ? CreateActiveStandardProfileProxyEditor() : null,
+                onActiveProfileProxyApplied: hasActiveLease ? ApplyActiveStandardProfileFromBulk : null);
             manager.Show(this);
         });
         bar.Controls.Add(profiles, 6, 0);

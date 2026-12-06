@@ -15,6 +15,9 @@
     <Using Remove="System.Drawing" />
     <ProjectReference Include="../../AegisBrowser.Core/AegisBrowser.Core.csproj" />
     <Compile Include="../../AegisBrowser/ProxySettingsForm.cs" Link="ProxySettingsForm.cs" />
+    <Compile Include="../../AegisBrowser/ProxyBulkDraftForm.cs" Link="ProxyBulkDraftForm.cs" />
+    <Compile Include="../../AegisBrowser/ProxyPresetsForm.cs" Link="ProxyPresetsForm.cs" />
+    <Compile Include="../../AegisBrowser/ProfileBulkCreateForm.cs" Link="ProfileBulkCreateForm.cs" />
     <Compile Include="../../AegisBrowser/DiagnosticsDocument.cs" Link="DiagnosticsDocument.cs" />
     <Compile Include="../../AegisBrowser.BrowserTests/ProxySettingsUiTests.cs" Link="ProxySettingsUiTests.cs" />
     <EmbeddedResource Include="../../AegisBrowser/diagnostics.html" LogicalName="AegisBrowser.diagnostics.html" />

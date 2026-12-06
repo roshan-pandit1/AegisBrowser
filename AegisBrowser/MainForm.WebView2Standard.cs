@@ -209,6 +209,21 @@ public sealed partial class MainForm
         return applied;
     }
 
+    internal IProxyConfigurationEditor? CreateActiveStandardProfileProxyEditor() =>
+        standardProfilesRoot is not null && standardProfileLease is not null
+            ? new HeldLeaseProxyConfigurationEditor(
+                new ProxyRepository(standardProfilesRoot),
+                new ProxyCredentialVault(standardProfilesRoot),
+                standardProfileLease)
+            : null;
+
+    internal void ApplyActiveStandardProfileFromBulk(ProfileDefinition profile, ProxyConfiguration saved)
+    {
+        if (closing || closeComplete || IsDisposed || standardProfilesRoot is null) return;
+        var vault = new ProxyCredentialVault(standardProfilesRoot);
+        _ = ApplyStandardProfileProxyLiveAsync(profile.Id, vault, saved);
+    }
+
     internal void OpenStandardProxySettings()
     {
         if (closing || closeComplete || IsDisposed || standardProfilesRoot is null ||

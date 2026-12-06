@@ -42,6 +42,16 @@ internal static partial class Program
         Check(editor.Load(first)?.Settings.Protocol == ProxyProtocol.Direct && editor.Load(second)?.Settings.Protocol == ProxyProtocol.Direct &&
             vault.Read(protectedProfile.Id, protectedConfig.Settings.CredentialId!.Value).Username == "bulk-ui-user",
             "bulk removal restores browser defaults while preserving credentials");
+
+        Control<Button>(form, "PreviewBulkProxy").PerformClick();
+        await Wait(() => Control<Button>(form, "ApplyBulkProxy").Enabled, "bulk 1-to-1 re-preview");
+        Control<RadioButton>(form, "BulkAssignListMode").Checked = true;
+        Control<TextBox>(form, "BulkProxyListInput").Text = "one-a.example:8080:user_a:pass_a\nsocks5h://user_b:pass_b@one-b.example:1080\none-c.example:1001:user_c:pass_c";
+        Check(Control<DataGridView>(form, "BulkProxyPreviewGrid").Rows.Count == 3, "1-to-1 preview grid maps each selected profile");
+        Control<Button>(form, "ApplyBulkProxy").PerformClick();
+        await Wait(() => output.Text.Contains("bulk-proxy-a — Succeeded", StringComparison.Ordinal) &&
+            output.Text.Contains("bulk-proxy-b — Succeeded", StringComparison.Ordinal) &&
+            output.Text.Contains("bulk-proxy-protected — Succeeded", StringComparison.Ordinal), "bulk 1-to-1 apply");
         form.Close();
     }
 }

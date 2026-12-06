@@ -21,6 +21,7 @@ public sealed class ProfileManagerForm : Form
     private readonly IProxySavedDiagnostics proxyDiagnostics;
     private readonly IProxyConfigurationTransfer proxyConfigurationTransfer;
     private readonly ProxyBulkDrafts proxyBulk;
+    private readonly ProfileBulkCreateService bulkCreate;
     private readonly IProxyPresetRepository proxyPresets;
     private readonly IProxyPresetTransfer proxyPresetTransfer;
     private readonly string? activeProfileSlug;
@@ -50,7 +51,12 @@ public sealed class ProfileManagerForm : Form
     private bool loading, pendingRefresh, filterUpdating, updatingRows;
     private string? pendingSelection;
 
-    public ProfileManagerForm(string root, string? activeProfileSlug = null, Action? openActiveProfileProxySettings = null)
+    public ProfileManagerForm(
+        string root,
+        string? activeProfileSlug = null,
+        Action? openActiveProfileProxySettings = null,
+        IProxyConfigurationEditor? activeProfileProxyEditor = null,
+        Action<ProfileDefinition, ProxyConfiguration>? onActiveProfileProxyApplied = null)
     {
         this.activeProfileSlug = activeProfileSlug;
         this.openActiveProfileProxySettings = openActiveProfileProxySettings;
@@ -63,7 +69,8 @@ public sealed class ProfileManagerForm : Form
         proxyEditor = new ProxyConfigurationEditor(root, proxyRepository, proxyVault);
         proxyDiagnostics = new ProxySavedDiagnostics(root, proxyRepository, proxyVault, new ProxyTransportTester());
         proxyConfigurationTransfer = new ProxyConfigurationTransfer(root, proxyRepository);
-        proxyBulk = new ProxyBulkDrafts(proxyEditor);
+        proxyBulk = new ProxyBulkDrafts(proxyEditor, activeProfileSlug, activeProfileProxyEditor, onActiveProfileProxyApplied);
+        bulkCreate = new ProfileBulkCreateService(root, repository, proxyEditor);
         proxyPresets = new ProxyPresetRepository(root);
         proxyPresetTransfer = new ProxyPresetTransfer(root, proxyPresets);
         dashboard = new ProfileDashboard(root, repository, processes, proxyRepository);
@@ -91,6 +98,9 @@ public sealed class ProfileManagerForm : Form
         var create = new Button { Name = "CreateProfile", Text = "New profile", AccessibleName = "Create profile", AutoSize = true };
         DesktopStyle.Button(create, primary: true);
         create.Click += (_, _) => CreateProfile();
+        var bulkCreateButton = new Button { Name = "BulkCreateProfiles", Text = "Bulk create", AccessibleName = "Bulk create profiles", AutoSize = true };
+        DesktopStyle.Button(bulkCreateButton);
+        bulkCreateButton.Click += async (_, _) => await OpenBulkCreateAsync();
         var advanced = new Button { Name = "ProfileManagementActions", Text = "Actions", AccessibleName = "Profile management actions", AutoSize = true };
         DesktopStyle.Button(advanced);
         var management = new ContextMenuStrip();
@@ -109,14 +119,16 @@ public sealed class ProfileManagerForm : Form
         content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         content.Controls.Add(new Label { Text = "Browser profiles", Font = new Font(Font.FontFamily, 20, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, 0, 0, 8) }, 0, 0);
-        var header = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1 };
+        var header = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4, RowCount = 1 };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         search.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         header.Controls.Add(search, 0, 0);
         header.Controls.Add(create, 1, 0);
-        header.Controls.Add(advanced, 2, 0);
+        header.Controls.Add(bulkCreateButton, 2, 0);
+        header.Controls.Add(advanced, 3, 0);
         content.Controls.Add(header, 0, 1);
         var tools = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, Margin = new Padding(0, 0, 0, 8) };
         statusFilter.Items.AddRange(["All statuses", "Running / in use", "Stopped"]); statusFilter.SelectedIndex = 0;
@@ -434,6 +446,36 @@ public sealed class ProfileManagerForm : Form
     {
         using var dialog = new ProfileEditorForm(dashboard, null);
         if (dialog.ShowDialog(this) == DialogResult.OK) _ = RefreshProfiles(dialog.SavedSlug, true);
+    }
+
+    private async Task OpenBulkCreateAsync()
+    {
+        using var dialog = new ProfileBulkCreateForm(bulkCreate);
+        var dialogResult = dialog.ShowDialog(this);
+        if (IsDisposed) return;
+        if (dialog.ResultSummary is { } summaryResult)
+        {
+            await ApplyBulkCreateSummaryAsync(summaryResult);
+        }
+        else if (dialogResult == DialogResult.OK)
+        {
+            await RefreshProfiles(manual: true);
+        }
+    }
+
+    internal async Task ApplyBulkCreateSummaryAsync(ProfileBulkCreateSummary summaryResult)
+    {
+        if (IsDisposed) return;
+        if (summaryResult.CreatedProfiles.Count > 0)
+        {
+            selectedIds.Clear();
+            foreach (var created in summaryResult.CreatedProfiles)
+                selectedIds.Add(created.Id);
+        }
+        await RefreshProfiles(summaryResult.CreatedProfiles.FirstOrDefault()?.Slug);
+        if (IsDisposed) return;
+        UpdateSelectionCells();
+        feedback.Text = summaryResult.SummaryText;
     }
 
     private async Task EditSelected()

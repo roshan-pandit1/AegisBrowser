@@ -341,6 +341,258 @@ internal static class ProxySettingsUiVerification
 
         if (onProfileResetToDirectAsync is not null)
             await onProfileResetToDirectAsync(profile);
+
+        await VerifyBulkProxyDialogUiAsync(root, profiles, ShowModelessForTest, editor, vault, check, wait);
+        await VerifyBulkProfileCreateDialogUiAsync(root, profiles, ShowModelessForTest, editor, vault, check, wait);
+    }
+
+    private static async Task VerifyBulkProfileCreateDialogUiAsync(
+        string root,
+        ProfileRepository profiles,
+        Action<Form> showModeless,
+        ProxyConfigurationEditor proxyEditor,
+        ProxyCredentialVault vault,
+        Action<bool, string> check,
+        Func<Func<bool>, string, Task> wait)
+    {
+        T Find<T>(Control parent, string name) where T : Control => parent.Controls.Find(name, true).OfType<T>().Single();
+
+        var existing = profiles.Create(new ProfileDraft("rs-2", "Preexisting RS 2", "untouched", [], []));
+        var bulkCreateService = new ProfileBulkCreateService(root, profiles, proxyEditor);
+
+        var allowConfirm = false;
+        var lastPrompt = "";
+        using (var form = new ProfileBulkCreateForm(bulkCreateService, prompt => { lastPrompt = prompt; return allowConfirm; }))
+        {
+            showModeless(form);
+            var dpiScale = form.DeviceDpi / 96.0;
+
+            var footer = Find<Panel>(form, "BulkCreateFooterPanel");
+            var startBtn = Find<Button>(form, "StartBulkCreate");
+            var cancelBtn = Find<Button>(form, "CancelBulkCreate");
+            var prefixBox = Find<TextBox>(form, "BulkSlugPrefix");
+            var startNum = Find<NumericUpDown>(form, "BulkStartNumber");
+            var countNum = Find<NumericUpDown>(form, "BulkProfileCount");
+            var displayPrefix = Find<TextBox>(form, "BulkDisplayNamePrefix");
+            var compatCheck = Find<CheckBox>(form, "BulkWebCompatibility");
+            var qaToggle = Find<Button>(form, "ToggleBulkRegionalQa");
+            var qaPanel = Find<TableLayoutPanel>(form, "BulkRegionalQaPanel");
+            var proxyInput = Find<TextBox>(form, "BulkCreateProxyList");
+            var proxyStatus = Find<Label>(form, "BulkCreateProxyStatus");
+            var grid = Find<DataGridView>(form, "BulkCreatePreviewGrid");
+
+            check(footer.Dock == DockStyle.Bottom && footer.Contains(startBtn) && footer.Contains(cancelBtn),
+                "Bulk create dialog pins Create profiles and Cancel buttons in a fixed bottom footer");
+            check(prefixBox.Text == "rs-" && startNum.Value == 1 && countNum.Value == 10 &&
+                  countNum.Minimum == 1 && countNum.Maximum == 100 &&
+                  startNum.Width >= (int)Math.Floor(100 * dpiScale) &&
+                  countNum.Width >= (int)Math.Floor(100 * dpiScale),
+                "Bulk create dialog defaults to rs-, Start=1, Count=10 (1-100) with DPI-safe NumericUpDown widths");
+            check(!qaPanel.Visible && qaToggle.Text == "Regional QA defaults \u25b8" && grid.Rows.Count == 10,
+                "Bulk create dialog starts with Regional QA collapsed and previews rs-1 through rs-10");
+
+            // Expand Regional QA defaults ▸ and verify single-line labels and QA fields.
+            qaToggle.PerformClick();
+            var qaAcceptLabel = Find<Label>(form, "BulkQaAcceptLanguageLabel");
+            check(qaPanel.Visible && qaToggle.Text == "Regional QA defaults \u25be" &&
+                  qaAcceptLabel.Height < qaAcceptLabel.Font.Height * 2,
+                "expanding Regional QA defaults reveals QA controls without mid-word label wrapping");
+
+            countNum.Value = 4;
+            displayPrefix.Text = "RS ";
+            compatCheck.Checked = true;
+            Find<TextBox>(form, "BulkQaTimezoneId").Text = "America/New_York";
+            Find<TextBox>(form, "BulkQaLocale").Text = "en-US";
+            Find<TextBox>(form, "BulkQaAcceptLanguage").Text = "en-US,en;q=0.9";
+            Find<TextBox>(form, "BulkQaLatitude").Text = "40.7128";
+            Find<TextBox>(form, "BulkQaLongitude").Text = "-74.0060";
+
+            check(grid.Rows.Count == 4 &&
+                  grid.Rows[0].Cells["Slug"].Value as string == "rs-1" &&
+                  grid.Rows[0].Cells["DisplayName"].Value as string == "RS 1" &&
+                  (grid.Rows[1].Cells["Status"].Value as string)?.Contains("Exists", StringComparison.Ordinal) == true,
+                "Bulk create live preview shows generated slugs/names and flags existing slugs for safe skipping");
+
+            var secret = "bulk_create_sec:ret_1";
+            proxyInput.Text = $"bc1.example:8080\r\n  bc3.example:1080:bc_user:{secret}  ";
+            check(proxyStatus.Text.Contains("Warning: 2 proxy line(s) for 3 new profile(s) being created", StringComparison.Ordinal),
+                "Bulk create warns when optional 1-to-1 proxy line count does not match new profiles being created");
+
+            var previewDump = string.Join(" | ", grid.Rows.Cast<DataGridViewRow>()
+                .SelectMany(r => r.Cells.Cast<DataGridViewCell>().Select(c => c.Value?.ToString() ?? "")));
+            check(!previewDump.Contains("bc_user", StringComparison.Ordinal) &&
+                  !previewDump.Contains(secret, StringComparison.Ordinal),
+                "Bulk create preview grid redacts usernames and passwords");
+
+            // Declining mismatch prompt creates nothing.
+            allowConfirm = false;
+            startBtn.PerformClick();
+            check(lastPrompt.Contains("Proxy count mismatch", StringComparison.Ordinal) &&
+                  profiles.GetBySlug("rs-1") is null,
+                "declining Bulk create proxy mismatch confirmation leaves profiles uncreated");
+
+            // Confirming creates rs-1, rs-3, rs-4 (skipping rs-2), saves Web compatibility + QA + DPAPI proxies, and closes dialog.
+            allowConfirm = true;
+            startBtn.PerformClick();
+            await wait(() => form.IsDisposed || !form.Visible, "Bulk create dialog completes and closes");
+
+            var summary = form.ResultSummary!;
+            check(summary.CreatedCount == 3 && summary.SkippedCount == 1 && summary.FailedCount == 0,
+                "Bulk create summary reports exact created and skipped counts");
+            check(profiles.GetBySlug("rs-2")?.Notes == "untouched",
+                "Bulk create skips existing profile without overwriting metadata");
+
+            var createdRs1 = profiles.GetBySlug("rs-1")!;
+            var createdRs3 = profiles.GetBySlug("rs-3")!;
+            var createdRs4 = profiles.GetBySlug("rs-4")!;
+            var rs3Dir = BrowserPolicy.ProfilePath(root, "rs-3");
+            check(new PrivacySettingsStore(rs3Dir).Load().Mode == PrivacyMode.WebCompatibility &&
+                  new QaRegionalSettingsStore(rs3Dir).Load().QaTimezoneId == "America/New_York" &&
+                  proxyEditor.Load(createdRs1)?.Settings.Host == "bc1.example" &&
+                  proxyEditor.Load(createdRs3)?.Settings.CredentialId is Guid bcCred &&
+                  vault.Read(createdRs3.Id, bcCred).Password == secret &&
+                  proxyEditor.Load(createdRs4) is null,
+                "Bulk create applies Web compatibility, Regional QA defaults, and 1-to-1 DPAPI proxies to newly created profiles");
+        }
+    }
+
+    private static async Task VerifyBulkProxyDialogUiAsync(
+        string root,
+        ProfileRepository profiles,
+        Action<Form> showModeless,
+        ProxyConfigurationEditor editor,
+        ProxyCredentialVault vault,
+        Action<bool, string> check,
+        Func<Func<bool>, string, Task> wait)
+    {
+        T Find<T>(Control parent, string name) where T : Control => parent.Controls.Find(name, true).OfType<T>().Single();
+
+        var p1 = profiles.Create("ui-bulk-1");
+        var p2 = profiles.Create("ui-bulk-2");
+        var p3 = profiles.Create("ui-bulk-3");
+        var service = new ProxyBulkDrafts(editor);
+
+        var allowConfirm = false;
+        string lastPrompt = "";
+        using (var bulkForm = new ProxyBulkDraftForm(service, [p1, p2, p3], prompt => { lastPrompt = prompt; return allowConfirm; }))
+        {
+            showModeless(bulkForm);
+            await wait(() => Find<Button>(bulkForm, "ApplyBulkProxy").Enabled, "initial bulk preview loaded");
+
+            var dpiScale = bulkForm.DeviceDpi / 96.0;
+            var footer = Find<Panel>(bulkForm, "BulkProxyFooterPanel");
+            var applyBtn = Find<Button>(bulkForm, "ApplyBulkProxy");
+            var closeBtn = Find<Button>(bulkForm, "CloseBulkProxy");
+            var previewBtn = Find<Button>(bulkForm, "PreviewBulkProxy");
+            var portBox = Find<NumericUpDown>(bulkForm, "BulkProxyPort");
+            var resultsBox = Find<TextBox>(bulkForm, "BulkProxyResults");
+
+            check(footer.Dock == DockStyle.Bottom && footer.Contains(applyBtn) && footer.Contains(closeBtn),
+                "Bulk proxy dialog pins Apply and Cancel buttons in a fixed bottom footer");
+            portBox.Value = 65535;
+            check(portBox.Width >= (int)Math.Floor(100 * dpiScale),
+                "Bulk proxy Port NumericUpDown accommodates 5-digit ports without clipping");
+
+            // Mode 1: Quick paste shared proxy with per-profile DPAPI credentials.
+            Find<TextBox>(bulkForm, "BulkProxyQuickPaste").Text = "shared-gate.example:1080:shared_u:shared_p:1";
+            check(Find<ComboBox>(bulkForm, "BulkProxyMode").SelectedIndex == 2 &&
+                  Find<TextBox>(bulkForm, "BulkProxyHost").Text == "shared-gate.example" &&
+                  portBox.Value == 1080 &&
+                  Find<TextBox>(bulkForm, "BulkProxyUsername").Text == "shared_u",
+                "Bulk single-proxy mode Quick paste fills Mode, Host, Port, and credentials");
+
+            allowConfirm = true;
+            applyBtn.PerformClick();
+            await wait(() => resultsBox.Text.Contains("ui-bulk-1 \u2014 Succeeded", StringComparison.Ordinal) &&
+                             resultsBox.Text.Contains("ui-bulk-3 \u2014 Succeeded", StringComparison.Ordinal),
+                "Bulk shared authenticated proxy apply");
+            var s1 = editor.Load(p1)!;
+            var s2 = editor.Load(p2)!;
+            check(s1.Settings.CredentialId is Guid sc1 && s2.Settings.CredentialId is Guid sc2 && sc1 != sc2 &&
+                  vault.Read(p1.Id, sc1).Password == "shared_p:1",
+                "Bulk shared mode stores distinct DPAPI credentials per profile");
+
+            // Mode 2: 1-to-1 multi-line list mode + live preview grid + count mismatch confirmation.
+            previewBtn.PerformClick();
+            await wait(() => applyBtn.Enabled, "Bulk re-preview before 1-to-1 mode");
+
+            Find<RadioButton>(bulkForm, "BulkAssignListMode").Checked = true;
+            var listInput = Find<TextBox>(bulkForm, "BulkProxyListInput");
+            var countStatus = Find<Label>(bulkForm, "BulkListCountStatus");
+            var grid = Find<DataGridView>(bulkForm, "BulkProxyPreviewGrid");
+
+            var secretPass = "sec_p@ss:colon_77";
+            listInput.Text = $"line1.example:8080\r\n  line2.example:1080:line2_user:{secretPass}  ";
+            check(countStatus.Text.Contains("Warning: 2 proxy line(s) for 3 selected profiles", StringComparison.Ordinal),
+                "Bulk 1-to-1 mode warns immediately when line count does not match profile count");
+            check(grid.Rows.Count == 3 &&
+                  grid.Rows[0].Cells["Mode"].Value as string == "HTTP" &&
+                  grid.Rows[0].Cells["Endpoint"].Value as string == "line1.example:8080" &&
+                  grid.Rows[0].Cells["Auth"].Value as string == "None" &&
+                  grid.Rows[1].Cells["Mode"].Value as string == "SOCKS5h" &&
+                  grid.Rows[1].Cells["Endpoint"].Value as string == "line2.example:1080" &&
+                  grid.Rows[1].Cells["Auth"].Value as string == "Present" &&
+                  grid.Rows[2].Cells["Status"].Value?.ToString()?.Contains("unchanged", StringComparison.OrdinalIgnoreCase) == true,
+                "Bulk 1-to-1 live preview table maps Profile -> Mode / Host:Port / Auth / Parse status");
+
+            var allCellsText = string.Join(" | ", grid.Rows.Cast<DataGridViewRow>()
+                .SelectMany(r => r.Cells.Cast<DataGridViewCell>().Select(c => c.Value?.ToString() ?? "")));
+            check(!allCellsText.Contains("line2_user", StringComparison.Ordinal) &&
+                  !allCellsText.Contains(secretPass, StringComparison.Ordinal),
+                "Bulk 1-to-1 preview table never echoes plaintext usernames or passwords");
+
+            // Declining mismatch prompt leaves profiles untouched.
+            allowConfirm = false;
+            applyBtn.PerformClick();
+            check(lastPrompt.Contains("Line count mismatch", StringComparison.Ordinal) &&
+                  editor.Load(p1)?.Settings.Host == "shared-gate.example",
+                "declining count-mismatch confirmation prevents misalignment and leaves profiles unchanged");
+
+            // Accepting mismatch prompt assigns first 2 profiles 1-to-1 and leaves 3rd unchanged.
+            allowConfirm = true;
+            applyBtn.PerformClick();
+            await wait(() => resultsBox.Text.Contains("ui-bulk-1 \u2014 Succeeded", StringComparison.Ordinal) &&
+                             resultsBox.Text.Contains("ui-bulk-2 \u2014 Succeeded", StringComparison.Ordinal) &&
+                             resultsBox.Text.Contains("ui-bulk-3 \u2014 Canceled", StringComparison.Ordinal),
+                "confirmed count-mismatch 1-to-1 apply");
+            var m1 = editor.Load(p1)!;
+            var m2 = editor.Load(p2)!;
+            var m3 = editor.Load(p3)!;
+            check(m1.Settings.Host == "line1.example" && !m1.Settings.AuthenticationRequired &&
+                  m2.Settings.Host == "line2.example" && m2.Settings.CredentialId is Guid mc2 &&
+                  vault.Read(p2.Id, mc2).Password == secretPass &&
+                  m3.Settings.Host == "shared-gate.example",
+                "confirmed 1-to-1 count mismatch assigns first N profiles with DPAPI credentials and preserves remaining profiles");
+
+            bulkForm.Close();
+        }
+
+        // Partial error reporting in GUI when middle profile holds an active lease in another window.
+        using (var externalLease = new ProfileLease(BrowserPolicy.ProfilePath(root, p2.Slug)))
+        using (var partialForm = new ProxyBulkDraftForm(service, [p1, p2, p3], _ => true))
+        {
+            showModeless(partialForm);
+            var applyBtn = Find<Button>(partialForm, "ApplyBulkProxy");
+            var resultsBox = Find<TextBox>(partialForm, "BulkProxyResults");
+            await wait(() => applyBtn.Enabled, "partial-error bulk preview loaded");
+
+            Find<RadioButton>(partialForm, "BulkAssignListMode").Checked = true;
+            var grid = Find<DataGridView>(partialForm, "BulkProxyPreviewGrid");
+            Find<TextBox>(partialForm, "BulkProxyListInput").Text =
+                "part1.example:8080:u1:p1\r\npart2.example:8080:u2:p2\r\nsocks5h://u3:p3@part3.example:1080";
+            check((grid.Rows[1].Cells["Status"].Value as string)?.Contains("Skipped:", StringComparison.Ordinal) == true,
+                "Bulk 1-to-1 preview flags currently running external profile as skipped");
+
+            applyBtn.PerformClick();
+            await wait(() => resultsBox.Text.Contains("ui-bulk-1 \u2014 Succeeded", StringComparison.Ordinal) &&
+                             resultsBox.Text.Contains("ui-bulk-2 \u2014 Failed", StringComparison.Ordinal) &&
+                             resultsBox.Text.Contains("ui-bulk-3 \u2014 Succeeded", StringComparison.Ordinal),
+                "Bulk 1-to-1 partial error reporting completes");
+            check(editor.Load(p1)?.Settings.Host == "part1.example" &&
+                  editor.Load(p3)?.Settings.Host == "part3.example",
+                "Bulk 1-to-1 applies healthy profiles while skipping and reporting locked running profiles");
+            partialForm.Close();
+        }
     }
 
     private static async Task ProxyConfigurationTransferUi(
