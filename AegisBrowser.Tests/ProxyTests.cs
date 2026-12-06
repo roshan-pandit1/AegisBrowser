@@ -202,6 +202,10 @@ internal static class ProxyTests
             }
             Reject(() => repo.EnsureRuntimeReady(first, firstLease), "future database version blocks startup");
             Check(repo.Inspect([first, second]).Values.All(state => state == SavedProxyState.NeedsRepair), "unsupported database fails closed in dashboard status");
+            Check(ProxyQuickPaste.TryParse("gate.example:1080:u_1:p_1:extra", out var parsedQuick, out _) &&
+                  parsedQuick is { Protocol: ProxyProtocol.Socks5, Host: "gate.example", Port: 1080 } &&
+                  parsedQuick.Credentials is { Username: "u_1", Password: "p_1:extra" },
+                "Quick paste parses host:port:user:pass with colons and underscores");
             Check(File.Exists(dbPath), "unsupported database preserved");
         }
         finally { if (Directory.Exists(testRoot)) Directory.Delete(testRoot, true); }

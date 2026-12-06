@@ -15,6 +15,11 @@ if (args.Length == 1 && args[0] == "--socks-fixture-selftest")
     await CheckMultiSocksFixture();
     return;
 }
+if (args.Length == 1 && args[0] == "--proxy-settings-ui")
+{
+    await StandardProfileProxyTests.RunProxySettingsUiOnlyAsync();
+    return;
+}
 if (args.Length == 2 && args[0] == "--mainform")
 {
     await RunMainForm(args[1], false);

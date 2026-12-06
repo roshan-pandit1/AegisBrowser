@@ -7,6 +7,7 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <DefineConstants>$(DefineConstants);PROXY_SETTINGS_STANDALONE</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Using Include="System.IO" />
@@ -15,6 +16,7 @@
     <ProjectReference Include="../../AegisBrowser.Core/AegisBrowser.Core.csproj" />
     <Compile Include="../../AegisBrowser/ProxySettingsForm.cs" Link="ProxySettingsForm.cs" />
     <Compile Include="../../AegisBrowser/DiagnosticsDocument.cs" Link="DiagnosticsDocument.cs" />
+    <Compile Include="../../AegisBrowser.BrowserTests/ProxySettingsUiTests.cs" Link="ProxySettingsUiTests.cs" />
     <EmbeddedResource Include="../../AegisBrowser/diagnostics.html" LogicalName="AegisBrowser.diagnostics.html" />
   </ItemGroup>
 </Project>

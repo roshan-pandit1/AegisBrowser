@@ -431,30 +431,28 @@ internal static class StandardProfileProxyTests
                       !bannerText.Contains("Proxy networking is not available", StringComparison.Ordinal),
                     "ProxySettingsForm banner shows active Standard application proxy status and real-time behavior");
 
-                // Test unsaved HTTP proxy directly from dialog controls: 407 then 200 OK.
-                FindControl<WinForms.ComboBox>(dialog, "ProxyProtocol").SelectedIndex = (int)ProxyProtocol.Http;
-                FindControl<WinForms.TextBox>(dialog, "ProxyHost").Text = "127.0.0.1";
-                FindControl<WinForms.NumericUpDown>(dialog, "ProxyPort").Value = authHttpProxy.Port;
-                FindControl<WinForms.CheckBox>(dialog, "ProxyAuthentication").Checked = true;
-                FindControl<WinForms.TextBox>(dialog, "ProxyUsername").Text = "test-user";
-                FindControl<WinForms.TextBox>(dialog, "ProxyPassword").Text = "wrong-pass";
+                // Quick-paste unsaved HTTP proxy directly from dialog controls: 407 Rejected then 200 OK Connected.
+                FindControl<WinForms.TextBox>(dialog, "ProxyQuickPaste").Text = $"  127.0.0.1:{authHttpProxy.Port}:test-user:wrong-pass  ";
                 FindControl<WinForms.TextBox>(dialog, "ProxyDiagnosticEndpoint").Text = diagUrl;
 
                 var testButton = FindControl<WinForms.Button>(dialog, "TestSavedProxy");
                 var testResultLabel = FindControl<WinForms.Label>(dialog, "ProxyTestResult");
-                check(testButton.Enabled, "Test proxy button is enabled immediately for unsaved proxy input");
+                check(testButton.Enabled && testButton.Text == "Test connection",
+                    "Test connection button is enabled immediately after Quick paste");
 
                 testButton.PerformClick();
                 await WaitUntilAsync(() => testButton.Enabled && testResultLabel.Text.Contains("407 Proxy Authentication Required", StringComparison.Ordinal));
-                check(testResultLabel.Text.Contains("407 Proxy Authentication Required", StringComparison.Ordinal),
-                    "dialog transport test button reports exact 407 Proxy Authentication Required status");
+                check(testResultLabel.Text.StartsWith("Rejected by proxy (", StringComparison.Ordinal) &&
+                      testResultLabel.Text.Contains("407 Proxy Authentication Required", StringComparison.Ordinal),
+                    "dialog Test connection button reports plain-language Rejected by proxy (HTTP 407 Proxy Authentication Required)");
 
                 FindControl<WinForms.TextBox>(dialog, "ProxyPassword").Text = "test-pass";
                 testButton.PerformClick();
                 await WaitUntilAsync(() => testButton.Enabled && testResultLabel.Text.Contains("200 OK", StringComparison.Ordinal));
-                check(testResultLabel.Text.Contains("200 OK", StringComparison.Ordinal) &&
+                check(testResultLabel.Text.StartsWith("Connected (", StringComparison.Ordinal) &&
+                      testResultLabel.Text.Contains("200 OK", StringComparison.Ordinal) &&
                       testResultLabel.Text.Contains("203.0.113.77", StringComparison.Ordinal),
-                    "dialog transport test button reports exact 200 OK status for valid credentials");
+                    "dialog Test connection button reports plain-language Connected (HTTP 200 OK) with reported IP");
 
                 // Save from dialog -> triggers live hot-swap and updates status + diagnostics immediately.
                 var feedbackLabel = FindControl<WinForms.Label>(dialog, "ProxyFeedback");
@@ -489,6 +487,16 @@ internal static class StandardProfileProxyTests
                       cliBanner.Contains("restarting", StringComparison.OrdinalIgnoreCase),
                     "ProxySettingsForm banner explains CLI --dev-proxy-url override precedence and restart requirement");
             }
+
+            // Also run the full ProxySettingsUiVerification suite from AegisBrowser.BrowserTests/ProxySettingsUiTests.cs!
+            var uiSuiteRoot = Path.Combine(root, "browser-tests-ui-suite");
+            Directory.CreateDirectory(uiSuiteRoot);
+            await AegisBrowser.BrowserTests.ProxySettingsUiVerification.RunAllAsync(
+                uiSuiteRoot,
+                new ProfileRepository(uiSuiteRoot),
+                owner: null,
+                check: check,
+                wait: (cond, desc) => WaitUntilAsync(cond, () => desc));
         });
 
         check(liveGateway.CurrentMode == GatewayRoutingMode.Upstream &&
@@ -510,6 +518,37 @@ internal static class StandardProfileProxyTests
         check(liveDiagHtml.Contains($"Standard application proxy \\u2014 no OS kill switch (HTTP 127.0.0.1:{authHttpProxy.Port})", StringComparison.Ordinal) ||
               liveDiagHtml.Contains($"HTTP 127.0.0.1:{authHttpProxy.Port}", StringComparison.Ordinal),
             "https://aegis-diagnostics.invalid/ document immediately reflects the hot-swapped proxy mode and endpoint");
+    }
+
+    public static async Task RunProxySettingsUiOnlyAsync()
+    {
+        var uiChecks = 0;
+        void CheckUi(bool ok, string label)
+        {
+            if (!ok) throw new InvalidOperationException("FAILED: " + label);
+            uiChecks++;
+            Console.WriteLine($"PASS {label} utc={DateTimeOffset.UtcNow:O}");
+        }
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), "aegis-proxy-settings-ui-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            await RunOnStaThreadAsync(async () =>
+            {
+                await AegisBrowser.BrowserTests.ProxySettingsUiVerification.RunAllAsync(
+                    tempRoot,
+                    new ProfileRepository(tempRoot),
+                    owner: null,
+                    check: CheckUi,
+                    wait: (cond, desc) => WaitUntilAsync(cond, () => desc));
+            });
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
+        }
+        Console.WriteLine($"PROXY_SETTINGS_UI_CHECKS={uiChecks}");
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition, Func<string>? diagnostic = null)
