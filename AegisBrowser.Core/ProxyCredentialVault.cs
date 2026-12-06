@@ -4,28 +4,6 @@ using System.Text;
 
 namespace AegisBrowser.Core;
 
-// Do not use a record: compiler-generated ToString must never expose credentials.
-public sealed class ProxyCredentials
-{
-    public ProxyCredentials(string username, string password)
-    {
-        if (string.IsNullOrEmpty(username) || username.Length > 512 || username.Any(char.IsControl) ||
-            string.IsNullOrEmpty(password) || password.Length > 4096 || password.Contains('\0'))
-            throw new ArgumentException("Invalid proxy credentials.");
-        Username = username; Password = password;
-    }
-    public string Username { get; }
-    public string Password { get; }
-    public override string ToString() => "[proxy credentials redacted]";
-}
-
-public interface IProxyCredentialVault
-{
-    Guid Store(Guid profileId, ProxyCredentials credentials);
-    ProxyCredentials Read(Guid profileId, Guid credentialId);
-    void Delete(Guid profileId, Guid credentialId);
-}
-
 /// <summary>DPAPI CurrentUser ciphertext, bound to a profile and an opaque credential ID.</summary>
 public sealed class ProxyCredentialVault : IProxyCredentialVault
 {

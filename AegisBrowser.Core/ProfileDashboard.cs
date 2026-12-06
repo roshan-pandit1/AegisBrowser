@@ -89,7 +89,7 @@ public sealed class ProfileDashboard(string root, IProfileRepository repository,
             ? proxyStatus.Inspect([profile.Metadata]).GetValueOrDefault(profile.Metadata.Id, SavedProxyState.NeedsRepair)
             : SavedProxyState.NotInspected;
         if (state is SavedProxyState.RequiredDraft or SavedProxyState.NeedsRepair)
-            throw new IOException("This profile has a required or damaged proxy draft. Edit or repair the draft before launching.");
+            throw new IOException("This profile has a damaged or unsupported proxy configuration. Repair the proxy settings before launching.");
         var current = new DashboardProfile(profile.Slug, profile.Metadata, processes.GetStatus(profile.Slug), state);
         if (current.Status.Activity == ProfileActivity.Missing && repository.GetBySlug(profile.Slug) is not null)
             throw new IOException("The registered profile directory is missing. Restore it before launching.");

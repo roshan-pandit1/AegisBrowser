@@ -28,19 +28,19 @@ internal sealed class ProxyBulkDraftForm : Form
     {
         this.service = service; this.targets = targets; this.presets = presets;
         this.confirm = confirm ?? (message => MessageBox.Show(this, message, "Bulk proxy drafts", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes);
-        Text = "Bulk proxy drafts"; AutoScaleMode = AutoScaleMode.Dpi; StartPosition = FormStartPosition.CenterParent;
+        Text = "Bulk proxy settings"; AutoScaleMode = AutoScaleMode.Dpi; StartPosition = FormStartPosition.CenterParent;
         Width = 760; Height = 650; MinimumSize = new Size(560, 480);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 9, Padding = new Padding(16) };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150)); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (var i = 0; i < 7; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var explanation = new Label { Name = "BulkProxyWarning", AccessibleName = "Bulk proxy limitations", Dock = DockStyle.Fill, AutoSize = true,
-            Text = $"{targets.Count} profiles selected. Proxy networking is unavailable: saved proxy drafts block launch. " +
+            Text = $"{targets.Count} profiles selected. Standard application proxy — no OS kill switch (no WFP containment). " +
                    "Running profiles and profiles with credentials are skipped; credentials are never shared." };
         layout.Controls.Add(explanation, 0, 0); layout.SetColumnSpan(explanation, 2);
         void Field(string text, Control control, int row)
         { layout.Controls.Add(new Label { Text = text, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row); control.Margin = new Padding(0, 4, 0, 4); layout.Controls.Add(control, 1, row); }
-        mode.Items.AddRange(["HTTP — draft only", "HTTPS — draft only", "SOCKS5 — draft only", "Remove drafts (browser defaults)"]);
+        mode.Items.AddRange(["HTTP — Standard application proxy", "HTTPS — Standard application proxy", "SOCKS5h — Standard application proxy", "Remove saved proxy (browser defaults)"]);
         mode.SelectedIndex = 0;
         Field("Action", mode, 1); Field("Host", host, 2); Field("Port", port, 3); Field("Label", label, 4);
         layout.Controls.Add(presetStatus, 0, 5); layout.SetColumnSpan(presetStatus, 2);
@@ -118,8 +118,8 @@ internal sealed class ProxyBulkDraftForm : Form
                 : new ProxyDraft((ProxyProtocol)(mode.SelectedIndex + 1), host.Text.Trim(), decimal.ToInt32(port.Value), false, null, label.Text.Trim(), true);
             ProxyValidation.Validate(draft);
             var prompt = draft.Protocol == ProxyProtocol.Direct
-                ? "This allows eligible profiles to use Chromium's existing system/network defaults. Profiles containing credentials are skipped. Continue?"
-                : "This saves non-secret proxy drafts and blocks eligible profiles from launching until networking is supported or the drafts are removed. Continue?";
+                ? "This allows eligible profiles to use browser-default networking. Profiles containing credentials are skipped. Continue?"
+                : "This saves non-secret Standard application proxy — no OS kill switch settings to eligible closed profiles. Continue?";
             if (!confirm(prompt)) return;
             var snapshot = previews; operation = new CancellationTokenSource(); var token = operation.Token;
             SetBusy(true); progress.Maximum = snapshot.Count; progress.Value = 0; results.Clear();

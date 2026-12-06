@@ -8,7 +8,7 @@ internal static partial class Program
     private static async Task ProxySettingsUi(string root, ProfileRepository profiles, Form owner)
     {
         T Control<T>(Control parent, string name) where T : Control => parent.Controls.Find(name, true).OfType<T>().Single();
-        Check(Control<Button>(owner, "EditProxyDraft").AccessibleName == "Edit saved proxy draft", "dashboard exposes an accessible proxy-draft action");
+        Check(Control<Button>(owner, "EditProxyDraft").AccessibleName == "Edit saved proxy settings", "dashboard exposes an accessible proxy-settings action");
         var profile = profiles.Create("ui-proxy");
         var proxyRepository = new ProxyRepository(root);
         var editor = new ProxyConfigurationEditor(root, proxyRepository, new ProxyCredentialVault(root));
@@ -18,21 +18,21 @@ internal static partial class Program
             Control<ComboBox>(declined, "ProxyProtocol").SelectedIndex = (int)ProxyProtocol.Http;
             Control<TextBox>(declined, "ProxyHost").Text = "proxy.example";
             Control<Button>(declined, "SaveProxyDraft").PerformClick();
-            Check(declined.Visible && editor.Load(profile) is null, "declining a proxy draft leaves the profile unchanged");
+            Check(declined.Visible && editor.Load(profile) is null, "declining a proxy change leaves the profile unchanged");
             Control<ComboBox>(declined, "ProxyProtocol").SelectedIndex = (int)ProxyProtocol.Socks5;
             Control<CheckBox>(declined, "ProxyAuthentication").Checked = true;
             Control<TextBox>(declined, "ProxyUsername").Text = "ui-fixture-user";
-            Control<TextBox>(declined, "ProxyPassword").Text = "ui-fixture-password";
+            Control<TextBox>(declined, "ProxyPassword").Text = "";
             Control<Button>(declined, "SaveProxyDraft").PerformClick();
-            Check(Control<Label>(declined, "ProxyFeedback").Text.Contains("SOCKS5", StringComparison.Ordinal) && editor.Load(profile) is null,
-                "unsupported SOCKS5 authentication is not saved");
+            Check(Control<Label>(declined, "ProxyFeedback").Text.Contains("username and password", StringComparison.OrdinalIgnoreCase) && editor.Load(profile) is null,
+                "incomplete SOCKS5h authentication is not saved");
             declined.Close();
         }
         using (var form = new ProxySettingsForm(editor, profile, null, _ => true))
         {
             form.Show(owner);
-            Check(Control<Label>(form, "ProxyAvailability").Text.Contains("blocks this profile", StringComparison.OrdinalIgnoreCase) &&
-                Control<TextBox>(form, "ProxyPassword").UseSystemPasswordChar, "proxy editor labels inactive drafts and masks the password");
+            Check(Control<Label>(form, "ProxyAvailability").Text.Contains("Standard application proxy — no OS kill switch", StringComparison.Ordinal) &&
+                Control<TextBox>(form, "ProxyPassword").UseSystemPasswordChar, "proxy editor labels standard application proxy mode and masks the password");
             Control<ComboBox>(form, "ProxyProtocol").SelectedIndex = (int)ProxyProtocol.Http;
             Control<TextBox>(form, "ProxyHost").Text = "proxy.example";
             Control<NumericUpDown>(form, "ProxyPort").Value = 8080;
@@ -40,23 +40,22 @@ internal static partial class Program
             Control<TextBox>(form, "ProxyUsername").Text = "ui-fixture-user";
             Control<TextBox>(form, "ProxyPassword").Text = "ui-fixture-password";
             Control<Button>(form, "SaveProxyDraft").PerformClick();
-            await Wait(() => form.IsDisposed || !form.Visible, "proxy draft save");
+            await Wait(() => form.IsDisposed || !form.Visible, "proxy settings save");
         }
-        var saved = editor.Load(profile) ?? throw new Exception("Proxy draft did not persist.");
+        var saved = editor.Load(profile) ?? throw new Exception("Proxy settings did not persist.");
         var secret = saved.Settings.CredentialId ?? throw new Exception("Proxy credential reference is missing.");
         Check(saved.Settings.Protocol == ProxyProtocol.Http && saved.Settings.AuthenticationRequired,
-            "native proxy editor saves a protected, profile-scoped draft");
+            "native proxy editor saves a protected, profile-scoped configuration");
         var grid = Control<DataGridView>(owner, "ProfileGrid");
         await Wait(() => grid.Rows.Cast<DataGridViewRow>().Any(row => (row.Tag as DashboardProfile)?.Slug == profile.Slug &&
-            (row.Tag as DashboardProfile)?.ProxyState == SavedProxyState.RequiredDraft), "dashboard proxy draft status");
-        var blockedRow = grid.Rows.Cast<DataGridViewRow>().Single(row => (row.Tag as DashboardProfile)?.Slug == profile.Slug);
-        Check((blockedRow.Cells["SavedProxy"].Value as string)?.Contains("blocked", StringComparison.OrdinalIgnoreCase) == true &&
-            (blockedRow.Tag as DashboardProfile)?.CanLaunch == false, "dashboard renders the blocked proxy draft without claiming an active route");
+            (row.Tag as DashboardProfile)?.ProxyState == SavedProxyState.StandardProxy), "dashboard standard proxy status");
+        var configuredRow = grid.Rows.Cast<DataGridViewRow>().Single(row => (row.Tag as DashboardProfile)?.Slug == profile.Slug);
+        Check((configuredRow.Cells["SavedProxy"].Value as string)?.Contains("no OS kill switch", StringComparison.OrdinalIgnoreCase) == true &&
+            (configuredRow.Tag as DashboardProfile)?.CanLaunch == true, "dashboard renders standard application proxy and allows launch");
         using (var lease = new ProfileLease(BrowserPolicy.ProfilePath(root, profile.Slug)))
         {
-            var blocked = false;
-            try { proxyRepository.EnsureRuntimeReady(profile, lease); } catch (IOException) { blocked = true; }
-            Check(blocked, "saved proxy draft blocks unsupported browser startup");
+            proxyRepository.EnsureRuntimeReady(profile, lease);
+            Check(true, "saved proxy passes runtime readiness");
         }
         await ProxyConfigurationTransferUi(root, profiles, owner, editor, proxyRepository, profile, saved, secret);
         var diagnostics = new FakeProxySavedDiagnostics();
@@ -169,9 +168,8 @@ internal static partial class Program
                 "import creates a separate protected credential without sharing the source secret");
             using (var lease = new ProfileLease(BrowserPolicy.ProfilePath(root, target.Slug)))
             {
-                var blocked = false;
-                try { repository.EnsureRuntimeReady(target, lease); } catch (IOException) { blocked = true; }
-                Check(blocked, "imported required proxy remains blocked before Chromium startup");
+                repository.EnsureRuntimeReady(target, lease);
+                Check(true, "imported proxy passes runtime readiness");
             }
             _ = editor.Save(target, new ProxyDraft(ProxyProtocol.Direct, "", 0, false, null, "", false), imported.Revision, null);
         }

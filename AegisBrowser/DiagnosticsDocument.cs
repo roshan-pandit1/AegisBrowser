@@ -28,9 +28,13 @@ internal static class DiagnosticsDocument
         bool letterboxingActive,
         bool webGlRestricted,
         bool remoteFontsBlocked,
-        string proxyMode = "Browser defaults")
+        string proxyMode = "Browser defaults",
+        string? proxyBoundary = null)
     {
         var template = LoadTemplate();
+        var effectiveBoundary = proxyBoundary ?? (string.Equals(proxyMode, "Browser defaults", StringComparison.Ordinal)
+            ? "Per-profile local loopback gateway pass-through (no OS kill switch; real-time proxy switching ready)"
+            : "Per-profile local loopback gateway (fail-closed 502 on upstream failure; no OS kill switch)");
         var metadataJson = JsonSerializer.Serialize(new
         {
             engine = "Microsoft Edge WebView2 (Sandboxed Renderer)",
@@ -46,7 +50,7 @@ internal static class DiagnosticsDocument
             webGlRestricted,
             remoteFontsBlocked,
             downloadsPolicy = "Denied (DownloadStarting canceled)",
-            proxyBoundary = "Fail-closed for required-proxy profiles (EnsureRuntimeReady)"
+            proxyBoundary = effectiveBoundary
         });
         var replacement = "<script id=\"aegis-engine-metadata\" type=\"application/json\">" + metadataJson + "</script>";
         var html = template.Contains(DefaultMetadataTag, StringComparison.Ordinal)

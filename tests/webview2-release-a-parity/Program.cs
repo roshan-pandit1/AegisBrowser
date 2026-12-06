@@ -425,6 +425,74 @@ using (var client = new TcpClient())
 }
 deadSocks.Stop();
 
+// Dynamic per-profile gateway hot-swapping between Direct, HTTP upstream, SOCKS5h upstream, and fail-closed mode.
+{
+    var hotSwapA = new TcpListener(IPAddress.Loopback, 0); hotSwapA.Start();
+    var hotSwapB = new TcpListener(IPAddress.Loopback, 0); hotSwapB.Start();
+    try
+    {
+        var portA = ((IPEndPoint)hotSwapA.LocalEndpoint).Port;
+        var portB = ((IPEndPoint)hotSwapB.LocalEndpoint).Port;
+        await using var dynamicGateway = GatewayCore::AegisBrowser.Core.LoopbackProxyGateway.StartStandardProfile();
+        Check(dynamicGateway.CurrentMode == GatewayCore::AegisBrowser.Core.GatewayRoutingMode.FailClosed,
+            "standard profile gateway starts fail-closed");
+
+        dynamicGateway.SwitchToUpstream(GatewayCore::AegisBrowser.Core.ProxyProtocol.Http, new IPEndPoint(IPAddress.Loopback, portA));
+        using (var clientA = new TcpClient())
+        {
+            await clientA.ConnectAsync(IPAddress.Loopback, dynamicGateway.Endpoint.Port);
+            var acceptA = hotSwapA.AcceptTcpClientAsync();
+            await clientA.GetStream().WriteAsync("GET http://target.invalid/one HTTP/1.1\r\nHost: target.invalid\r\n\r\n"u8.ToArray());
+            using var peerA = await acceptA.WaitAsync(TimeSpan.FromSeconds(5));
+            var bufA = new byte[512];
+            var lenA = await peerA.GetStream().ReadAsync(bufA).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Check(Encoding.ASCII.GetString(bufA, 0, lenA).StartsWith("GET http://target.invalid/one", StringComparison.Ordinal),
+                "dynamic gateway routes to initial HTTP upstream");
+            await peerA.GetStream().WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nA!"u8.ToArray());
+            var respA = new byte[256];
+            var rlenA = await clientA.GetStream().ReadAsync(respA).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Check(Encoding.ASCII.GetString(respA, 0, rlenA).StartsWith("HTTP/1.1 200", StringComparison.Ordinal),
+                "dynamic gateway delivers HTTP response from initial upstream");
+        }
+
+        dynamicGateway.SwitchToUpstream(GatewayCore::AegisBrowser.Core.ProxyProtocol.Http, new IPEndPoint(IPAddress.Loopback, portB));
+        using (var clientB = new TcpClient())
+        {
+            await clientB.ConnectAsync(IPAddress.Loopback, dynamicGateway.Endpoint.Port);
+            var acceptB = hotSwapB.AcceptTcpClientAsync();
+            await clientB.GetStream().WriteAsync("GET http://target.invalid/two HTTP/1.1\r\nHost: target.invalid\r\n\r\n"u8.ToArray());
+            using var peerB = await acceptB.WaitAsync(TimeSpan.FromSeconds(5));
+            var bufB = new byte[512];
+            var lenB = await peerB.GetStream().ReadAsync(bufB).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Check(Encoding.ASCII.GetString(bufB, 0, lenB).StartsWith("GET http://target.invalid/two", StringComparison.Ordinal) &&
+                  !hotSwapA.Pending(),
+                "hot-swapping upstream routes new connections immediately to replacement upstream");
+            await peerB.GetStream().WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nB!"u8.ToArray());
+            var respB = new byte[256];
+            var rlenB = await clientB.GetStream().ReadAsync(respB).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Check(Encoding.ASCII.GetString(respB, 0, rlenB).StartsWith("HTTP/1.1 200", StringComparison.Ordinal),
+                "dynamic gateway delivers HTTP response from replacement upstream");
+        }
+
+        dynamicGateway.FailClose();
+        using (var clientFail = new TcpClient())
+        {
+            await clientFail.ConnectAsync(IPAddress.Loopback, dynamicGateway.Endpoint.Port);
+            await clientFail.GetStream().WriteAsync("GET http://target.invalid/blocked HTTP/1.1\r\nHost: target.invalid\r\n\r\n"u8.ToArray());
+            var respFail = new byte[256];
+            var rlenFail = await clientFail.GetStream().ReadAsync(respFail).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Check(Encoding.ASCII.GetString(respFail, 0, rlenFail).StartsWith("HTTP/1.1 502", StringComparison.Ordinal) &&
+                  !hotSwapA.Pending() && !hotSwapB.Pending(),
+                "fail-closed dynamic gateway rejects traffic with 502 without contacting upstreams");
+        }
+    }
+    finally
+    {
+        hotSwapA.Stop();
+        hotSwapB.Stop();
+    }
+}
+
 var diagHtml = Encoding.UTF8.GetString(DiagnosticsDocument.RenderWebView2Utf8(
     "personal", "158.0.4370.45", new PrivacyConfiguration { Mode = PrivacyMode.Strict },
     WebView2TrackingLevel.Strict, letterboxingActive: true, webGlRestricted: true, remoteFontsBlocked: true));

@@ -74,10 +74,10 @@ internal static class ProxyTests
                 new ProxyRepository(root).Get(first, firstLease) == saved, "configuration and GUID persist");
             Check(repo.Get(second, secondLease) is null, "configuration isolated by profile GUID");
             var configuredStates = repo.Inspect([first, second]);
-            Check(configuredStates[first.Id] == SavedProxyState.RequiredDraft && configuredStates[second.Id] == SavedProxyState.BrowserDefaults,
-                "dashboard observes per-profile blocked drafts while leases are held");
+            Check(configuredStates[first.Id] == SavedProxyState.StandardProxy && configuredStates[second.Id] == SavedProxyState.BrowserDefaults,
+                "dashboard observes per-profile standard proxy while leases are held");
             repo.EnsureRuntimeReady(second, secondLease); count++;
-            Reject(() => repo.EnsureRuntimeReady(first, firstLease), "configured proxy blocks unsupported runtime");
+            repo.EnsureRuntimeReady(first, firstLease); count++;
             Reject(() => repo.Save(first, firstLease, http, 0), "stale proxy revision rejected");
             Check(repo.Get(first, firstLease) == saved, "stale update leaves current configuration unchanged");
             var movedDb = Path.Combine(testRoot, "held.sqlite3"); File.Move(dbPath, movedDb);

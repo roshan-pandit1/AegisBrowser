@@ -10,10 +10,23 @@ For a single launch, `AegisBrowser.exe --profile=Personal --preset=compat`
 overrides the profile's saved preset. Saving settings in the Privacy window will
 persist the selected settings.
 
-For a single launch, `AegisBrowser.exe --profile=Personal --dev-proxy-url=http://127.0.0.1:8080`
-starts a per-profile loopback gateway. Upstream URLs may use `http`, `https`,
+For per-profile GUI configuration, open **More ▾ → Proxy settings** inside a
+running profile (or **Proxy settings** in the Profile Manager when closed) to
+configure **No saved proxy (browser defaults)**, **HTTP**, **HTTPS**, or
+**SOCKS5h** with optional Windows DPAPI-protected credentials. Standard profiles
+bind their WebView2 environment to a per-profile `LoopbackProxyGateway`, so
+saving changes in Proxy settings hot-swaps the upstream endpoint and credentials
+in real time for all new connections without restarting Aegis Browser, and
+updates the main window status bar and `https://aegis-diagnostics.invalid/`
+immediately. If a saved proxy fails validation, DPAPI decryption, or DNS
+resolution, the gateway enters fail-closed `502 Bad Gateway` mode rather than
+falling back to a direct connection.
+
+For a single launch override, `AegisBrowser.exe --profile=Personal --dev-proxy-url=http://127.0.0.1:8080`
+starts a fixed per-profile loopback gateway that takes precedence over any saved
+GUI proxy for that session. CLI `--dev-proxy-url` upstream URLs may use `http`, `https`,
 `socks5`, or `socks5h`, with an explicit port, a literal IPv4 or IPv6 address,
-and no embedded credentials. A proxy hostname is rejected to avoid a local DNS
+and no embedded credentials. A CLI proxy hostname is rejected to avoid a local DNS
 lookup. HTTPS validates the upstream certificate against the IP address, which
 must appear in the certificate's subject alternative names. Both SOCKS schemes
 send destination hostnames to the upstream for resolution.

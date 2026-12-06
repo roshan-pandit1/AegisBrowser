@@ -44,7 +44,8 @@ internal static class Program
             lease = new ProfileLease(path);
             ProfileSettingsTransactions.EnsureNoPending(root, profile);
             var definition = new ProfileRepository(root).GetOrMigrate(profile, lease);
-            new ProxyRepository(root).EnsureRuntimeReady(definition, lease);
+            var proxyRepository = new ProxyRepository(root);
+            proxyRepository.EnsureRuntimeReady(definition, lease);
             _ = new PrivacySettingsStore(path, requireExistingDirectory: true).Load();
             var qaSettings = new QaRegionalSettingsStore(path).Load().Merge(new QaRegionalSettings
             {
@@ -67,10 +68,29 @@ internal static class Program
             }
             var webView2Folder = WebView2StandardProfile.PrepareUserDataFolder(root, profile, lease);
             using var developerCredentials = ExperimentalProxyLoopbackOptions.DeveloperCredentials(selection.DeveloperProxyAuthEnv);
-            var gateway = selection.DeveloperProxy is null ? null : LoopbackProxyGateway.StartDeveloper(selection.DeveloperProxy, developerCredentials);
+            LoopbackProxyGateway? gateway = null;
             try
             {
-                using var webViewWindow = new MainForm(profile, path, webView2Folder, lease, runtime.Version!, selection.CompatibilityPreset, gateway, qaSettings);
+                bool developerCliOverride;
+                ProfileProxyStatus initialProxyStatus;
+                if (selection.DeveloperProxy is not null)
+                {
+                    gateway = LoopbackProxyGateway.StartDeveloper(selection.DeveloperProxy, developerCredentials);
+                    developerCliOverride = true;
+                    initialProxyStatus = ProfileProxyStatus.DeveloperCliOverride();
+                }
+                else
+                {
+                    gateway = LoopbackProxyGateway.StartStandardProfile();
+                    developerCliOverride = false;
+                    var savedProxy = proxyRepository.Get(definition, lease);
+                    var proxyVault = new ProxyCredentialVault(root);
+                    initialProxyStatus = gateway.ApplyProfileProxyAsync(savedProxy, definition.Id, proxyVault).GetAwaiter().GetResult();
+                }
+
+                using var webViewWindow = new MainForm(profile, path, webView2Folder, lease, runtime.Version!,
+                    selection.CompatibilityPreset, gateway, qaSettings,
+                    profilesRoot: root, developerCliOverride: developerCliOverride, initialProxyStatus: initialProxyStatus);
                 Application.Run(webViewWindow);
             }
             finally { if (gateway is not null) gateway.DisposeAsync().AsTask().GetAwaiter().GetResult(); }

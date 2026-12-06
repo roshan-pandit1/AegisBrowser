@@ -57,7 +57,7 @@ public sealed class ProxyBulkDrafts(IProxyConfigurationEditor editor)
                     var saved = editor.Save(profile, draft, current?.Revision ?? 0, null);
                     results.Add(new(profile.Id, profile.Slug, ProfileOperationOutcome.Succeeded,
                         saved.CleanupWarning ?? (draft.Protocol == ProxyProtocol.Direct
-                            ? "Saved browser-default networking." : "Saved draft; profile launch is blocked.")));
+                            ? "Saved browser-default networking." : "Saved Standard application proxy — no OS kill switch.")));
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
                 { results.Add(new(profile.Id, profile.Slug, ProfileOperationOutcome.Failed, ex.Message)); }

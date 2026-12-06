@@ -34,8 +34,31 @@ public sealed class ProxyConfigurationEditor : IProxyConfigurationEditor
         ProfileLease lease;
         try { lease = new ProfileLease(path); }
         catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33)
-        { throw new IOException("Close this profile before viewing or changing its proxy settings.", ex); }
+        { throw new IOException("This profile is open in another window. Use More \u25be \u2192 Proxy settings inside the running profile window to update its proxy in real time.", ex); }
         using (lease)
         return action(lease);
     }
+}
+
+/// <summary>Edits proxy configuration using the running profile's already-held exclusive lease.</summary>
+public sealed class HeldLeaseProxyConfigurationEditor : IProxyConfigurationEditor
+{
+    private readonly IProxyRepository repository;
+    private readonly ProxyConfigurationService service;
+    private readonly ProfileLease lease;
+
+    public HeldLeaseProxyConfigurationEditor(IProxyRepository repository, IProxyCredentialVault vault, ProfileLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(repository);
+        ArgumentNullException.ThrowIfNull(vault);
+        ArgumentNullException.ThrowIfNull(lease);
+        this.repository = repository;
+        this.lease = lease;
+        service = new ProxyConfigurationService(repository, vault);
+    }
+
+    public ProxyConfiguration? Load(ProfileDefinition profile) => repository.Get(profile, lease);
+
+    public ProxySaveResult Save(ProfileDefinition profile, ProxyDraft draft, long expectedRevision, ProxyCredentials? replacement) =>
+        service.Save(profile, lease, draft, expectedRevision, replacement);
 }

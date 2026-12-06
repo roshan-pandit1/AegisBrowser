@@ -100,9 +100,9 @@ internal static class ProxyTransportTests
             Check(result.Outcome == ProxyTransportOutcome.Connected && socks.Handshakes > 0 && origin.Requests == 0,
                 "SOCKS5 .NET preflight uses the controlled proxy");
         }
-        var unsupported = await tester.TestAsync(Draft(1) with { Protocol = ProxyProtocol.Socks5, AuthenticationRequired = true, CredentialId = Guid.NewGuid() },
+        var missingSocksCreds = await tester.TestAsync(Draft(1) with { Protocol = ProxyProtocol.Socks5, AuthenticationRequired = true, CredentialId = Guid.NewGuid() },
             null, endpoint, CancellationToken.None);
-        Check(unsupported.Outcome == ProxyTransportOutcome.Unsupported, "SOCKS5 authentication is not advertised");
+        Check(missingSocksCreds.Outcome == ProxyTransportOutcome.MissingCredentials, "SOCKS5h authentication requires credentials when enabled");
         if (includeWindowsPersistenceAndTls && OperatingSystem.IsWindows())
         {
             await TestHttpsTunnel(tester);

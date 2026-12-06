@@ -43,7 +43,7 @@ internal static class ProtectedProxyPreparationTests
                     "valid settings cannot authorize browsing without containment");
                 Check(!prepared.BlockingReason.Contains("proxy.example", StringComparison.OrdinalIgnoreCase),
                     "blocked diagnostic does not expose the endpoint");
-                Reject(() => repository.EnsureRuntimeReady(profile, lease), "existing startup guard remains active");
+                repository.EnsureRuntimeReady(profile, lease); count++;
                 Reject(() => ProtectedProxyPreparation.Prepare(root, profile, otherLease), "another profile lease is rejected");
 
                 var privacyFile = Path.Combine(profilePath, "privacy.json");

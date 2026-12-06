@@ -16,12 +16,15 @@ public sealed class ProfileManagerForm : Form
     private readonly ProfileBackupService backups;
     private readonly ProfileSettingsTransactions settingsTransactions;
     private readonly ProfileRepository repository;
+    private readonly IProxyCredentialVault proxyVault;
     private readonly IProxyConfigurationEditor proxyEditor;
     private readonly IProxySavedDiagnostics proxyDiagnostics;
     private readonly IProxyConfigurationTransfer proxyConfigurationTransfer;
     private readonly ProxyBulkDrafts proxyBulk;
     private readonly IProxyPresetRepository proxyPresets;
     private readonly IProxyPresetTransfer proxyPresetTransfer;
+    private readonly string? activeProfileSlug;
+    private readonly Action? openActiveProfileProxySettings;
     private readonly System.Windows.Forms.Timer refreshTimer = new() { Interval = 3000 };
     private readonly TextBox search = new() { Name = "ProfileSearch", AccessibleName = "Search profiles, tags and folders", Width = 220, PlaceholderText = "Search profiles, tags, folders" };
     private readonly ComboBox statusFilter = new() { Name = "StatusFilter", AccessibleName = "Filter by status", DropDownStyle = ComboBoxStyle.DropDownList, Width = 125 };
@@ -39,7 +42,7 @@ public sealed class ProfileManagerForm : Form
     private readonly TextBox details = new() { Name = "ProfileDetails", AccessibleName = "Selected profile details", Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.FixedSingle };
     private readonly Button openDetails = new() { Text = "Launch", AccessibleName = "Launch selected profile", AutoSize = true };
     private readonly Button editDetails = new() { Text = "Edit", AccessibleName = "Edit selected profile", AutoSize = true };
-    private readonly Button proxyDetails = new() { Name = "EditProxyDraft", Text = "Proxy draft", AccessibleName = "Edit saved proxy draft", AutoSize = true };
+    private readonly Button proxyDetails = new() { Name = "EditProxyDraft", Text = "Proxy settings", AccessibleName = "Edit saved proxy settings", AutoSize = true };
     private readonly ContextMenuStrip actions = new();
     private IReadOnlyList<DashboardProfile> allProfiles = [];
     private readonly HashSet<Guid> selectedIds = [];
@@ -47,14 +50,16 @@ public sealed class ProfileManagerForm : Form
     private bool loading, pendingRefresh, filterUpdating, updatingRows;
     private string? pendingSelection;
 
-    public ProfileManagerForm(string root)
+    public ProfileManagerForm(string root, string? activeProfileSlug = null, Action? openActiveProfileProxySettings = null)
     {
+        this.activeProfileSlug = activeProfileSlug;
+        this.openActiveProfileProxySettings = openActiveProfileProxySettings;
         var executable = Environment.ProcessPath ?? throw new IOException("Could not find the application executable.");
         processes = new ProfileProcessSupervisor(new ProfileLeaseProbe(root),
             new ProfileChildStarter(executable, typeof(ProfileManagerForm).Assembly.Location, AppContext.BaseDirectory));
         repository = new ProfileRepository(root);
         var proxyRepository = new ProxyRepository(root);
-        var proxyVault = new ProxyCredentialVault(root);
+        proxyVault = new ProxyCredentialVault(root);
         proxyEditor = new ProxyConfigurationEditor(root, proxyRepository, proxyVault);
         proxyDiagnostics = new ProxySavedDiagnostics(root, proxyRepository, proxyVault, new ProxyTransportTester());
         proxyConfigurationTransfer = new ProxyConfigurationTransfer(root, proxyRepository);
@@ -190,7 +195,7 @@ public sealed class ProfileManagerForm : Form
         Controls.Add(content);
         actions.Items.Add("Launch", null, async (_, _) => await LaunchSelected());
         actions.Items.Add("Edit metadata", null, async (_, _) => await EditSelected());
-        actions.Items.Add("Proxy draft", null, async (_, _) => await EditProxyDraft());
+        actions.Items.Add("Proxy settings", null, async (_, _) => await EditProxyDraft());
         actions.Items.Add("Duplicate clean profile", null, async (_, _) => await DuplicateSelected());
         actions.Items.Add("Save as template", null, async (_, _) => await SaveTemplate());
         actions.Items.Add("Recover interrupted settings", null, async (_, _) => await RecoverSettings());
@@ -406,6 +411,7 @@ public sealed class ProfileManagerForm : Form
     private static string ProxyStateText(SavedProxyState state) => state switch
     {
         SavedProxyState.BrowserDefaults => "Browser defaults",
+        SavedProxyState.StandardProxy => "Standard application proxy — no OS kill switch",
         SavedProxyState.RequiredDraft => "Draft · launch blocked",
         SavedProxyState.NeedsRepair => "Needs repair · blocked",
         _ => "Not inspected"
@@ -449,12 +455,26 @@ public sealed class ProfileManagerForm : Form
     private async Task EditProxyDraft()
     {
         var selected = Selected; if (selected is null) return;
+        if (activeProfileSlug is not null && openActiveProfileProxySettings is not null &&
+            string.Equals(selected.Slug, activeProfileSlug, StringComparison.OrdinalIgnoreCase))
+        {
+            openActiveProfileProxySettings();
+            if (!IsDisposed) await RefreshProfiles(selected.Slug, true);
+            return;
+        }
         try
         {
             var definition = await Task.Run(() => dashboard.PrepareEdit(selected.Slug));
             var saved = await Task.Run(() => proxyEditor.Load(definition));
             if (IsDisposed) return;
-            using var dialog = new ProxySettingsForm(proxyEditor, definition, saved, diagnostics: proxyDiagnostics, transfer: proxyConfigurationTransfer);
+            using var dialog = new ProxySettingsForm(
+                proxyEditor,
+                definition,
+                saved,
+                diagnostics: proxyDiagnostics,
+                transfer: proxyConfigurationTransfer,
+                transportTester: new ProxyTransportTester(),
+                credentialVault: proxyVault);
             if (dialog.ShowDialog(this) == DialogResult.OK)
             {
                 await RefreshProfiles(definition.Slug, true);

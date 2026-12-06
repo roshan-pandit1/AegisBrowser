@@ -42,7 +42,7 @@ internal sealed class ProxyPresetsForm : Form
         this.chooseExportPath = chooseExportPath ?? ChooseExportPath;
         this.chooseImportPath = chooseImportPath ?? ChooseImportPath;
         this.confirm = confirm ?? (message => MessageBox.Show(this, message, "Proxy presets", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes);
-        Text = "Proxy presets — saved drafts"; AutoScaleMode = AutoScaleMode.Dpi; StartPosition = FormStartPosition.CenterParent;
+        Text = "Proxy presets"; AutoScaleMode = AutoScaleMode.Dpi; StartPosition = FormStartPosition.CenterParent;
         Width = 800; Height = 680; MinimumSize = new Size(600, 540);
         var outer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(16) };
         outer.RowStyles.Add(new RowStyle(SizeType.AutoSize)); outer.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -59,7 +59,7 @@ internal sealed class ProxyPresetsForm : Form
         for (var i = 0; i < 8; i++) fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         void Field(string text, Control control, int row)
         { fields.Controls.Add(new Label { Text = text, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row); control.Margin = new Padding(0, 4, 0, 4); fields.Controls.Add(control, 1, row); }
-        protocol.Items.AddRange(["HTTP — draft only", "HTTPS — draft only", "SOCKS5 — draft only"]); protocol.SelectedIndex = 0;
+        protocol.Items.AddRange(["HTTP — Standard application proxy", "HTTPS — Standard application proxy", "SOCKS5h — Standard application proxy"]); protocol.SelectedIndex = 0;
         Field("Name", name, 0); Field("Description", description, 1); Field("Protocol", protocol, 2);
         Field("Host", host, 3); Field("Port", port, 4); Field("Label", label, 5);
         fields.Controls.Add(feedback, 0, 6); fields.SetColumnSpan(feedback, 2);

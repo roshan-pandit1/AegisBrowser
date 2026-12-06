@@ -16,7 +16,7 @@ internal sealed class WebView2StandardTab : IDisposable
     private readonly bool letterboxing;
     private readonly bool disableWebGl;
     private readonly bool disableRemoteFonts;
-    private readonly string proxyMode;
+    private readonly Func<ProfileProxyStatus> getProxyStatus;
     private readonly PrivacyConfiguration startupConfiguration;
     private readonly QaRegionalSettings qaSettings;
     private readonly Action<string> reportStatus;
@@ -54,7 +54,7 @@ internal sealed class WebView2StandardTab : IDisposable
         bool letterboxing,
         bool disableWebGl,
         bool disableRemoteFonts,
-        string proxyMode,
+        Func<ProfileProxyStatus> getProxyStatus,
         PrivacyConfiguration startupConfiguration,
         QaRegionalSettings qaSettings,
         Action<string> reportStatus,
@@ -74,7 +74,7 @@ internal sealed class WebView2StandardTab : IDisposable
         this.letterboxing = letterboxing;
         this.disableWebGl = disableWebGl;
         this.disableRemoteFonts = disableRemoteFonts;
-        this.proxyMode = proxyMode;
+        this.getProxyStatus = getProxyStatus;
         this.startupConfiguration = startupConfiguration;
         this.qaSettings = qaSettings;
         this.reportStatus = reportStatus;
@@ -148,6 +148,13 @@ internal sealed class WebView2StandardTab : IDisposable
             ApplyTrackingPrevention(core, privacy.Configuration);
         foreach (var popup in popups.ToArray())
             popup.RefreshPrivacyConfiguration();
+    }
+
+    internal void RefreshDiagnosticsIfActive()
+    {
+        if (closing || disposed || core is null || isLoading) return;
+        if (WebView2ParityPolicy.IsDiagnosticsUrl(displayedAddress))
+            Reload();
     }
 
     internal void Navigate(string url)
@@ -507,6 +514,7 @@ internal sealed class WebView2StandardTab : IDisposable
         if (evaluation.Action == WebView2ResourceAction.ServeDiagnostics)
         {
             pendingDiagnosticsMainFrame = false;
+            var currentProxy = getProxyStatus();
             var body = DiagnosticsDocument.RenderWebView2Utf8(
                 profileName,
                 runtimeVersion,
@@ -514,7 +522,9 @@ internal sealed class WebView2StandardTab : IDisposable
                 surface.TrackingLevel,
                 letterboxing,
                 disableWebGl,
-                disableRemoteFonts, proxyMode);
+                disableRemoteFonts,
+                currentProxy.ProxyModeText,
+                currentProxy.ProxyBoundaryText);
             e.Response = webView.Environment.CreateWebResourceResponse(
                 new MemoryStream(body),
                 200,

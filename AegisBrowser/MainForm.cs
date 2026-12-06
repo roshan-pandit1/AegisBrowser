@@ -6,6 +6,7 @@ public sealed partial class MainForm : Form
 {
     private readonly TabControl tabs = new() { Dock = DockStyle.Fill, ShowToolTips = true, AccessibleName = "Browser tabs" };
     private readonly TextBox address = new() { Dock = DockStyle.Fill, AccessibleName = "Address" };
+    private readonly ToolStripStatusLabel proxyStatusLabel = new() { Name = "StandardProxyStatus", AccessibleName = "Proxy mode status" };
     private readonly ToolStripStatusLabel status = new() { Text = "Ready", Spring = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Button back;
     private readonly Button forward;
@@ -37,16 +38,19 @@ public sealed partial class MainForm : Form
     internal string SearchEngineId => searchSettings.EngineId;
 
     public MainForm(string profile, string profilePath, string webView2UserDataFolder, ProfileLease lease, string webView2RuntimeVersion,
-        bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null, QaRegionalSettings? qaSettings = null)
+        bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null, QaRegionalSettings? qaSettings = null,
+        string? profilesRoot = null, bool developerCliOverride = false, ProfileProxyStatus? initialProxyStatus = null)
         : this(profile, profilePath, privacyLoadWarning: null, bookmarkLease: lease,
                webView2UserDataFolder: webView2UserDataFolder, webView2RuntimeVersion: webView2RuntimeVersion,
-               compatibilityPreset: compatibilityPreset, developerGateway: developerGateway, qaSettings: qaSettings)
+               compatibilityPreset: compatibilityPreset, developerGateway: developerGateway, qaSettings: qaSettings,
+               profilesRoot: profilesRoot, developerCliOverride: developerCliOverride, initialProxyStatus: initialProxyStatus)
     {
     }
 
     internal MainForm(string profile, string? profilePath, Action<string>? privacyLoadWarning = null,
         ProfileLease? bookmarkLease = null, string? webView2UserDataFolder = null, string? webView2RuntimeVersion = null,
-        bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null, QaRegionalSettings? qaSettings = null)
+        bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null, QaRegionalSettings? qaSettings = null,
+        string? profilesRoot = null, bool developerCliOverride = false, ProfileProxyStatus? initialProxyStatus = null)
     {
         if (profilePath is not null && bookmarkLease is not null)
         {
@@ -69,6 +73,14 @@ public sealed partial class MainForm : Form
         if (compatibilityPreset) configuration = (configuration with { Mode = PrivacyMode.WebCompatibility }).Effective();
         standardStartupConfiguration = configuration;
         standardDeveloperGateway = developerGateway;
+        standardProfilesRoot = profilesRoot ?? (profilePath is not null ? Path.GetDirectoryName(Path.GetFullPath(profilePath)) : null);
+        standardProfileLease = bookmarkLease;
+        standardDeveloperCliOverride = developerCliOverride ||
+            (developerGateway is not null && initialProxyStatus is null && developerGateway.CurrentMode == GatewayRoutingMode.Upstream);
+        standardProxyStatus = initialProxyStatus ??
+            (developerGateway is null || developerGateway.CurrentMode == GatewayRoutingMode.Direct
+                ? ProfileProxyStatus.BrowserDefaults()
+                : ProfileProxyStatus.DeveloperCliOverride());
         standardQaSettings = qaSettings ?? new QaRegionalSettings();
         privacyLoadBlocksTabs = privacyWarning is not null;
         privacy = new(configuration);
@@ -158,7 +170,12 @@ public sealed partial class MainForm : Form
         }), 5, 0);
         var profiles = MakeButton("Profiles", $"Current profile: {profile}. Open browser profiles", () =>
         {
-            var manager = new ProfileManagerForm(ProfileCatalog.DefaultRoot);
+            var manager = new ProfileManagerForm(
+                standardProfilesRoot ?? ProfileCatalog.DefaultRoot,
+                activeProfileSlug: standardProfileName,
+                openActiveProfileProxySettings: standardProfilesRoot is not null && standardProfileLease is not null
+                    ? OpenStandardProxySettings
+                    : null);
             manager.Show(this);
         });
         bar.Controls.Add(profiles, 6, 0);
@@ -182,6 +199,10 @@ public sealed partial class MainForm : Form
             searchWindow.Show(this); searchWindow.BringToFront();
         });
         menu.Items[^1].Name = "OpenSearchSettings";
+        var proxyMenu = menu.Items.Add("Proxy settings", null, (_, _) => OpenStandardProxySettings());
+        proxyMenu.Name = "OpenProxySettings";
+        proxyMenu.AccessibleName = "Proxy settings";
+        proxyMenu.Visible = standardProfilesRoot is not null && standardProfileLease is not null;
         var bookmarkMenu = menu.Items.Add("Bookmarks", null, (_, _) => OpenBookmarks());
         bookmarkMenu.Name = "OpenBookmarks";
         bookmarkMenu.Visible = bookmarks is not null;
@@ -212,8 +233,9 @@ public sealed partial class MainForm : Form
             ToolTipText = PreviewStatus.Details
         });
         bottom.Items.Add(new ToolStripStatusLabel($"Profile: {profile} | WebView2 ({standardWebViewVersion}) · Sandboxed | Permissions: ask by origin |"));
-        if (developerGateway is not null) bottom.Items.Add(new ToolStripStatusLabel("Standard application proxy — no OS kill switch"));
+        bottom.Items.Add(proxyStatusLabel);
         bottom.Items.Add(status);
+        UpdateStandardProxyStatusBar();
         Controls.Add(tabs);
         Controls.Add(shell);
         Controls.Add(bottom);
@@ -277,7 +299,10 @@ public sealed partial class MainForm : Form
                 packageSmoke.Record("address_replaced");
             address.Text = webViewTab?.Address ?? "";
         }
-        status.Text = tabs.SelectedTab?.Tag as string ?? "Ready";
+        var currentProxy = Volatile.Read(ref standardProxyStatus);
+        status.Text = currentProxy.IsFailClosed && currentProxy.ErrorMessage is { } proxyError
+            ? "Proxy error (fail-closed — traffic blocked): " + proxyError
+            : (tabs.SelectedTab?.Tag as string ?? "Ready");
         back.Enabled = webViewTab?.CanGoBack == true;
         forward.Enabled = webViewTab?.CanGoForward == true;
         reload.Text = webViewTab?.IsLoading == true ? "Stop" : "Reload";

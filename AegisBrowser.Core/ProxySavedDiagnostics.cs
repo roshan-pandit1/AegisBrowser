@@ -30,7 +30,7 @@ public sealed class ProxySavedDiagnostics(string root, IProxyRepository reposito
             var current = repository.Get(profile, lease);
             if (current is null || current != expected) throw new IOException("Proxy settings changed; reopen the editor before testing.");
             ProxyCredentials? credentials = null;
-            if (current.Settings.AuthenticationRequired && current.Settings.Protocol != ProxyProtocol.Socks5)
+            if (current.Settings.AuthenticationRequired)
             {
                 try { credentials = vault.Read(profile.Id, current.Settings.CredentialId!.Value); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

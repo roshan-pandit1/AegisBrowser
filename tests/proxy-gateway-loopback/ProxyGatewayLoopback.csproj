@@ -3,11 +3,18 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <Using Include="System.IO" />
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
     <ProjectReference Include="../../AegisBrowser.Core/AegisBrowser.Core.csproj" />
+    <Compile Include="../../AegisBrowser/ProxySettingsForm.cs" Link="ProxySettingsForm.cs" />
+    <Compile Include="../../AegisBrowser/DiagnosticsDocument.cs" Link="DiagnosticsDocument.cs" />
+    <EmbeddedResource Include="../../AegisBrowser/diagnostics.html" LogicalName="AegisBrowser.diagnostics.html" />
   </ItemGroup>
 </Project>

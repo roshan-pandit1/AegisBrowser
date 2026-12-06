@@ -13,6 +13,11 @@ public sealed partial class MainForm
     private TaskCompletionSource? standardBrowserExited;
     private readonly PrivacyConfiguration standardStartupConfiguration = new();
     private readonly LoopbackProxyGateway? standardDeveloperGateway;
+    private readonly string? standardProfilesRoot;
+    private readonly ProfileLease? standardProfileLease;
+    private readonly bool standardDeveloperCliOverride;
+    private ProfileProxyStatus standardProxyStatus = ProfileProxyStatus.BrowserDefaults();
+    private ProxySettingsForm? proxyWindow;
     private readonly QaRegionalSettings standardQaSettings = new();
     private static readonly SemaphoreSlim StandardEnvironmentCreationGate = new(1, 1);
 
@@ -88,7 +93,7 @@ public sealed partial class MainForm
             letterboxing: letterboxingAtStartup,
             disableWebGl: disableWebGlAtStartup,
             disableRemoteFonts: disableRemoteFontsAtStartup,
-            proxyMode: standardDeveloperGateway is null ? "Browser defaults" : "Standard application proxy — no OS kill switch",
+            getProxyStatus: () => Volatile.Read(ref standardProxyStatus),
             startupConfiguration: standardStartupConfiguration,
             qaSettings: standardQaSettings,
             reportStatus: Report,
@@ -163,6 +168,89 @@ public sealed partial class MainForm
             tab.RefreshPrivacyConfiguration();
     }
 
+    internal ProfileProxyStatus CurrentStandardProxyStatusForTests => Volatile.Read(ref standardProxyStatus);
+
+    private void UpdateStandardProxyStatusBar()
+    {
+        var current = Volatile.Read(ref standardProxyStatus);
+        proxyStatusLabel.Text = current.IsFailClosed && current.ErrorMessage is { } error
+            ? $"Standard application proxy — fail-closed ({error}) |"
+            : current.StatusBarLabel;
+        proxyStatusLabel.ToolTipText = current.IsFailClosed && current.ErrorMessage is { } detail
+            ? $"{current.ProxyModeText}: {detail}"
+            : current.ProxyModeText;
+    }
+
+    private void RefreshStandardWebView2ProxyDiagnostics()
+    {
+        foreach (var tab in standardWebViewTabs.Values.ToArray())
+            tab.RefreshDiagnosticsIfActive();
+    }
+
+    internal async Task<ProfileProxyStatus> ApplyStandardProfileProxyLiveAsync(
+        Guid profileId, IProxyCredentialVault vault, ProxyConfiguration saved)
+    {
+        if (standardDeveloperCliOverride || standardDeveloperGateway is null)
+            return Volatile.Read(ref standardProxyStatus);
+
+        var applied = await standardDeveloperGateway.ApplyProfileProxyAsync(saved, profileId, vault);
+        void ApplyUi()
+        {
+            if (IsDisposed || closing) return;
+            Volatile.Write(ref standardProxyStatus, applied);
+            UpdateStandardProxyStatusBar();
+            status.Text = applied.IsFailClosed && applied.ErrorMessage is { } error
+                ? "Proxy error (fail-closed — traffic blocked): " + error
+                : applied.ProxyModeText;
+            RefreshStandardWebView2ProxyDiagnostics();
+        }
+        if (InvokeRequired) BeginInvoke((Action)ApplyUi);
+        else ApplyUi();
+        return applied;
+    }
+
+    internal void OpenStandardProxySettings()
+    {
+        if (closing || closeComplete || IsDisposed || standardProfilesRoot is null ||
+            standardProfileLease is null || standardProfileName is null) return;
+        if (proxyWindow is not null && !proxyWindow.IsDisposed)
+        {
+            proxyWindow.BringToFront();
+            return;
+        }
+        try
+        {
+            var definition = new ProfileRepository(standardProfilesRoot).GetOrMigrate(standardProfileName, standardProfileLease);
+            var proxyRepository = new ProxyRepository(standardProfilesRoot);
+            var proxyVault = new ProxyCredentialVault(standardProfilesRoot);
+            var editor = new HeldLeaseProxyConfigurationEditor(proxyRepository, proxyVault, standardProfileLease);
+            var transfer = new ProxyConfigurationTransfer(standardProfilesRoot, proxyRepository);
+            var saved = editor.Load(definition);
+            using var dialog = new ProxySettingsForm(
+                editor: editor,
+                profile: definition,
+                original: saved,
+                transfer: transfer,
+                transportTester: new ProxyTransportTester(),
+                credentialVault: proxyVault,
+                isLiveProfile: true,
+                hasCliProxyOverride: standardDeveloperCliOverride,
+                activeStatus: Volatile.Read(ref standardProxyStatus),
+                onSavedLiveAsync: updated => ApplyStandardProfileProxyLiveAsync(definition.Id, proxyVault, updated));
+            proxyWindow = dialog;
+            if (dialog.ShowDialog(this) == DialogResult.OK && !IsDisposed && !closing && dialog.SavedMessage is { } message)
+                status.Text = message;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+        {
+            if (!IsDisposed) status.Text = "Could not open proxy settings: " + ex.Message;
+        }
+        finally
+        {
+            proxyWindow = null;
+        }
+    }
+
     private bool DispatchStandardWebView2Shortcut(Keys keys)
     {
         if (closing || closeComplete || IsDisposed || !IsHandleCreated) return false;
@@ -197,6 +285,9 @@ public sealed partial class MainForm
         closing = true;
         historyWindow?.Close();
         bookmarksWindow?.Close();
+        privacyWindow?.Close();
+        searchWindow?.Close();
+        proxyWindow?.Close();
         sessionHistory.Clear();
 
         var hadTabs = standardWebViewTabs.Count > 0;

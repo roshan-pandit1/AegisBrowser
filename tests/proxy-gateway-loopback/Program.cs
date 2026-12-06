@@ -613,6 +613,8 @@ await using (var proxyB = new ForwardingFixture(originB.Port, requireAuthenticat
           proxyA.ForwardCount == 1 && proxyB.ForwardCount == 1, "cross-context destinations rejected before upstream forwarding");
 }
 
+await StandardProfileProxyTests.RunAllAsync(Check);
+
 Console.WriteLine($"GATEWAY_LOOPBACK_CHECKS={checks}");
 
 static Task Write(Stream stream, string text) => stream.WriteAsync(Encoding.ASCII.GetBytes(text)).AsTask();

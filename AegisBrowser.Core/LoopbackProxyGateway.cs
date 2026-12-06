@@ -86,6 +86,60 @@ public sealed class ProxyBoundCredentials : IDisposable
     public void Dispose() => Material.Dispose();
 }
 
+public enum GatewayRoutingMode { FailClosed = 0, Direct = 1, Upstream = 2 }
+
+public sealed record ProfileProxyStatus(
+    GatewayRoutingMode Mode,
+    ProxyProtocol Protocol,
+    string ProxyModeText,
+    string StatusBarLabel,
+    string ProxyBoundaryText,
+    string? ErrorMessage = null)
+{
+    public bool IsActiveProxy => Mode == GatewayRoutingMode.Upstream;
+    public bool IsFailClosed => Mode == GatewayRoutingMode.FailClosed;
+
+    public static ProfileProxyStatus BrowserDefaults() => new(
+        GatewayRoutingMode.Direct,
+        ProxyProtocol.Direct,
+        "Browser defaults",
+        "Proxy: Browser defaults |",
+        "Per-profile local loopback gateway pass-through (no OS kill switch; real-time proxy switching ready)");
+
+    public static ProfileProxyStatus DeveloperCliOverride() => new(
+        GatewayRoutingMode.Upstream,
+        ProxyProtocol.Http,
+        "Standard application proxy — no OS kill switch",
+        "Standard application proxy — no OS kill switch |",
+        "CLI --dev-proxy-url loopback gateway (fail-closed 502 on upstream failure; no OS kill switch)");
+
+    public static ProfileProxyStatus ActiveUpstream(ProxyProtocol protocol, string host, int port)
+    {
+        var scheme = protocol switch
+        {
+            ProxyProtocol.Http => "HTTP",
+            ProxyProtocol.Https => "HTTPS",
+            ProxyProtocol.Socks5 => "SOCKS5h",
+            _ => protocol.ToString()
+        };
+        var endpoint = host.Contains(':') ? $"[{host}]:{port}" : $"{host}:{port}";
+        return new(
+            GatewayRoutingMode.Upstream,
+            protocol,
+            $"Standard application proxy — no OS kill switch ({scheme} {endpoint})",
+            $"Standard application proxy — no OS kill switch ({scheme} {endpoint}) |",
+            "Per-profile local loopback gateway (fail-closed 502 on upstream failure; no OS kill switch)");
+    }
+
+    public static ProfileProxyStatus FailClosedError(ProxyProtocol protocol, string errorMessage) => new(
+        GatewayRoutingMode.FailClosed,
+        protocol,
+        "Standard application proxy — fail-closed error (traffic blocked)",
+        "Standard application proxy — fail-closed (traffic blocked) |",
+        "Fail-closed: local loopback gateway blocking all traffic (502 Bad Gateway) until proxy error is resolved",
+        errorMessage);
+}
+
 /// <summary>
 /// Experimental loopback-only upstream gateway for controlled fixtures.
 /// It is not an authorization or operating-system network boundary. Any local
@@ -101,6 +155,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     public enum Failure { None, AuthenticationRejected, Timeout, InvalidMessage, TransportError, Http407Observed }
     private const int MaxHeaderBytes = 16 * 1024;
     private const int MaxHeaderCount = 64;
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly TcpListener listener;
     private readonly IPEndPoint upstream;
     private readonly ProxyProtocol protocol;
@@ -109,7 +164,9 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     private readonly HashSet<IPEndPoint> destinations;
     private readonly int? controlledHostnamePort;
     private readonly bool developerMode;
-    private readonly string? developerTlsHost;
+    private readonly bool allowRouteHotSwap;
+    private readonly object routeGate = new();
+    private GatewayRoute? currentRoute;
     private readonly TimeSpan handshakeTimeout;
     private readonly TimeSpan idleTimeout;
     private readonly CancellationTokenSource stopping = new();
@@ -124,17 +181,88 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     private int listenerFault;
     private int lastFailure;
 
+    private sealed class GatewayRoute
+    {
+        private readonly object credentialGate = new();
+        private readonly CancellationTokenSource routeCancellation;
+        private byte[]? username;
+        private byte[]? password;
+        private bool retired;
+        private int refCount = 1;
+
+        public GatewayRoutingMode Mode { get; }
+        public ProxyProtocol Protocol { get; }
+        public IPEndPoint? Upstream { get; }
+        public string? TlsTargetHost { get; }
+        public CancellationToken CancellationToken => routeCancellation.Token;
+        public bool IsRetired { get { lock (credentialGate) return retired; } }
+
+        private GatewayRoute(CancellationToken stoppingToken, GatewayRoutingMode mode, ProxyProtocol protocol,
+            IPEndPoint? upstream, string? tlsTargetHost, byte[]? username, byte[]? password)
+        {
+            Mode = mode;
+            Protocol = protocol;
+            Upstream = upstream;
+            TlsTargetHost = tlsTargetHost;
+            this.username = username;
+            this.password = password;
+            routeCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        }
+
+        public static GatewayRoute CreateFailClosed(CancellationToken stoppingToken) =>
+            new(stoppingToken, GatewayRoutingMode.FailClosed, ProxyProtocol.Direct, null, null, null, null);
+
+        public static GatewayRoute CreateDirect(CancellationToken stoppingToken) =>
+            new(stoppingToken, GatewayRoutingMode.Direct, ProxyProtocol.Direct, null, null, null, null);
+
+        public static GatewayRoute CreateUpstream(CancellationToken stoppingToken, ProxyProtocol protocol,
+            IPEndPoint upstream, (byte[] Username, byte[] Password)? credentials, string? tlsTargetHost) =>
+            new(stoppingToken, GatewayRoutingMode.Upstream, protocol, upstream, tlsTargetHost, credentials?.Username, credentials?.Password);
+
+        public void AddRef() => Interlocked.Increment(ref refCount);
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref refCount) == 0)
+                routeCancellation.Dispose();
+        }
+
+        public void RetireAndRelease()
+        {
+            lock (credentialGate)
+            {
+                retired = true;
+                if (username is not null) { CryptographicOperations.ZeroMemory(username); username = null; }
+                if (password is not null) { CryptographicOperations.ZeroMemory(password); password = null; }
+            }
+            try { routeCancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
+            Release();
+        }
+
+        public (byte[] Username, byte[] Password)? CopyCredentialsOrNull()
+        {
+            lock (credentialGate)
+            {
+                if (retired) throw new OperationCanceledException();
+                if (username is null || password is null) return null;
+                return (username.ToArray(), password.ToArray());
+            }
+        }
+    }
+
     private LoopbackProxyGateway(IPEndPoint upstream, ProxyProtocol protocol, HashSet<IPEndPoint> destinations, int connectionLimit,
-        TimeSpan handshakeTimeout, TimeSpan idleTimeout, (byte[] Username, byte[] Password)? credentials, int? controlledHostnamePort, IPAddress listenAddress, bool developerMode = false, string? developerTlsHost = null)
+        TimeSpan handshakeTimeout, TimeSpan idleTimeout, (byte[] Username, byte[] Password)? credentials, int? controlledHostnamePort,
+        IPAddress listenAddress, bool developerMode = false, string? developerTlsHost = null, bool standardProfileDynamic = false)
     {
         this.upstream = upstream;
         this.protocol = protocol;
-        username = credentials?.Username;
-        password = credentials?.Password;
+        username = developerMode ? null : credentials?.Username;
+        password = developerMode ? null : credentials?.Password;
         this.destinations = destinations;
         this.controlledHostnamePort = controlledHostnamePort;
         this.developerMode = developerMode;
-        this.developerTlsHost = developerTlsHost;
+        allowRouteHotSwap = standardProfileDynamic;
         this.handshakeTimeout = handshakeTimeout;
         this.idleTimeout = idleTimeout;
         slots = new SemaphoreSlim(connectionLimit, connectionLimit);
@@ -142,15 +270,24 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
         if (listenAddress.AddressFamily == AddressFamily.InterNetworkV6) listener.Server.DualMode = false;
         listener.Start(connectionLimit);
         Endpoint = (IPEndPoint)listener.LocalEndpoint;
-        if (upstream.Equals(Endpoint) || destinations.Contains(Endpoint) || destinations.Contains(upstream) ||
-            (controlledHostnamePort is int hostnamePort && (hostnamePort == upstream.Port || hostnamePort == Endpoint.Port)))
+        if (!standardProfileDynamic && (upstream.Equals(Endpoint) || destinations.Contains(Endpoint) || destinations.Contains(upstream) ||
+            (controlledHostnamePort is int hostnamePort && (hostnamePort == upstream.Port || hostnamePort == Endpoint.Port))))
         {
             listener.Stop();
             slots.Dispose();
             stopping.Dispose();
-            if (username is not null) CryptographicOperations.ZeroMemory(username);
-            if (password is not null) CryptographicOperations.ZeroMemory(password);
+            if (credentials is { } c)
+            {
+                CryptographicOperations.ZeroMemory(c.Username);
+                CryptographicOperations.ZeroMemory(c.Password);
+            }
             throw new ArgumentException("A proxy route cannot point to the gateway or its upstream.");
+        }
+        if (developerMode)
+        {
+            currentRoute = standardProfileDynamic
+                ? GatewayRoute.CreateFailClosed(stopping.Token)
+                : GatewayRoute.CreateUpstream(stopping.Token, protocol, upstream, credentials, developerTlsHost);
         }
         acceptLoop = AcceptAsync();
     }
@@ -161,6 +298,231 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     // Diagnostic only: concurrent requests can update this observation. It
     // does not authorize browsing or identify a particular request.
     public Failure LastFailure => (Failure)Volatile.Read(ref lastFailure);
+
+    public GatewayRoutingMode CurrentMode
+    {
+        get
+        {
+            lock (routeGate)
+                return currentRoute?.Mode ?? GatewayRoutingMode.Upstream;
+        }
+    }
+
+    public ProxyProtocol CurrentProtocol
+    {
+        get
+        {
+            lock (routeGate)
+                return currentRoute?.Protocol ?? protocol;
+        }
+    }
+
+    public IPEndPoint? CurrentUpstream
+    {
+        get
+        {
+            lock (routeGate)
+                return currentRoute is null ? upstream : currentRoute.Upstream;
+        }
+    }
+
+    /// <summary>
+    /// Starts a per-profile loopback gateway supporting real-time thread-safe hot-swapping
+    /// between direct pass-through, HTTP/HTTPS/SOCKS5h upstreams, and fail-closed blocking.
+    /// Starts fail-closed until a route is explicitly applied.
+    /// </summary>
+    public static LoopbackProxyGateway StartStandardProfile(IPAddress? listenAddress = null)
+    {
+        listenAddress ??= IPAddress.Loopback;
+        if (!listenAddress.Equals(IPAddress.Loopback) && !listenAddress.Equals(IPAddress.IPv6Loopback))
+            throw new ArgumentException("The gateway listener must use an exact loopback address.", nameof(listenAddress));
+        listenAddress = new IPAddress(listenAddress.GetAddressBytes());
+        return new LoopbackProxyGateway(new IPEndPoint(listenAddress, 0), ProxyProtocol.Direct, [], 128,
+            TimeSpan.FromSeconds(10), TimeSpan.FromMinutes(5), null, null, listenAddress,
+            developerMode: true, developerTlsHost: null, standardProfileDynamic: true);
+    }
+
+    public void SwitchToDirect()
+    {
+        EnsureHotSwappable();
+        SwapRoute(GatewayRoute.CreateDirect(stopping.Token));
+    }
+
+    public void FailClose()
+    {
+        EnsureHotSwappable();
+        SwapRoute(GatewayRoute.CreateFailClosed(stopping.Token));
+    }
+
+    public void SwitchToUpstream(ProxyProtocol upstreamProtocol, IPEndPoint upstreamEndpoint,
+        Socks5FixtureCredentials? credentials = null, string? tlsTargetHost = null)
+    {
+        EnsureHotSwappable();
+        ArgumentNullException.ThrowIfNull(upstreamEndpoint);
+        if (upstreamProtocol is not (ProxyProtocol.Http or ProxyProtocol.Https or ProxyProtocol.Socks5))
+            throw new ArgumentException("Upstream protocol must be HTTP, HTTPS, or SOCKS5h.", nameof(upstreamProtocol));
+        if (upstreamEndpoint.Port is < 1 or > 65535 || upstreamEndpoint.Equals(Endpoint))
+            throw new ArgumentException("Upstream endpoint must use a valid port and cannot target this loopback gateway.", nameof(upstreamEndpoint));
+        var copied = credentials?.Copy();
+        try
+        {
+            ValidateRawCredentials(upstreamProtocol, copied);
+            var effectiveTlsHost = upstreamProtocol == ProxyProtocol.Https
+                ? (string.IsNullOrWhiteSpace(tlsTargetHost) ? upstreamEndpoint.Address.ToString() : tlsTargetHost)
+                : null;
+            SwapRoute(GatewayRoute.CreateUpstream(stopping.Token, upstreamProtocol,
+                new IPEndPoint(new IPAddress(upstreamEndpoint.Address.GetAddressBytes()), upstreamEndpoint.Port),
+                copied, effectiveTlsHost));
+        }
+        catch
+        {
+            if (copied is { } c) { CryptographicOperations.ZeroMemory(c.Username); CryptographicOperations.ZeroMemory(c.Password); }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Applies a profile's saved proxy configuration (or Direct pass-through) in real time.
+    /// If a configured proxy fails validation, DPAPI credential reading, or DNS resolution,
+    /// the gateway immediately enters fail-closed mode (502 Bad Gateway, no direct fallback).
+    /// </summary>
+    public async Task<ProfileProxyStatus> ApplyProfileProxyAsync(
+        ProxyConfiguration? configuration,
+        Guid profileId,
+        IProxyCredentialVault? vault,
+        Func<string, CancellationToken, Task<IPAddress[]>>? dnsResolver = null,
+        CancellationToken cancellation = default)
+    {
+        EnsureHotSwappable();
+        if (profileId == Guid.Empty) throw new ArgumentException("A profile identifier is required.", nameof(profileId));
+
+        if (configuration is null || configuration.Settings.Protocol == ProxyProtocol.Direct)
+        {
+            SwitchToDirect();
+            return ProfileProxyStatus.BrowserDefaults();
+        }
+
+        var draft = configuration.Settings;
+        (byte[] Username, byte[] Password)? rawCredentials = null;
+        try
+        {
+            if (configuration.ProfileId != profileId)
+                throw new ArgumentException("The proxy configuration belongs to a different profile.");
+            ProxyValidation.Validate(draft);
+            if (draft.Protocol is not (ProxyProtocol.Http or ProxyProtocol.Https or ProxyProtocol.Socks5))
+                throw new ArgumentException("Unsupported proxy protocol.");
+
+            if (draft.AuthenticationRequired)
+            {
+                if (vault is null || draft.CredentialId is not Guid credId || credId == Guid.Empty)
+                    throw new IOException("Saved proxy credentials are missing.");
+                var stored = vault.Read(profileId, credId);
+                ProxyValidation.ValidateCredentialsForProtocol(draft.Protocol, stored);
+                var userBytes = StrictUtf8.GetBytes(stored.Username);
+                var passBytes = StrictUtf8.GetBytes(stored.Password);
+                rawCredentials = (userBytes, passBytes);
+                ValidateRawCredentials(draft.Protocol, rawCredentials);
+            }
+
+            IPEndPoint resolvedEndpoint;
+            if (IPAddress.TryParse(draft.Host, out var literalAddress))
+            {
+                resolvedEndpoint = new IPEndPoint(literalAddress, draft.Port);
+            }
+            else
+            {
+                using var dnsCts = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+                dnsCts.CancelAfter(TimeSpan.FromSeconds(8));
+                var resolver = dnsResolver ?? ((host, token) => Dns.GetHostAddressesAsync(host, token));
+                var addresses = await resolver(draft.Host, dnsCts.Token).ConfigureAwait(false);
+                var chosen = addresses?.FirstOrDefault(a =>
+                                 a.AddressFamily == AddressFamily.InterNetwork && !new IPEndPoint(a, draft.Port).Equals(Endpoint))
+                             ?? addresses?.FirstOrDefault(a =>
+                                 a.AddressFamily == AddressFamily.InterNetworkV6 && !new IPEndPoint(a, draft.Port).Equals(Endpoint));
+                if (chosen is null)
+                    throw new IOException($"DNS resolution returned no usable address for proxy host '{draft.Host}'.");
+                resolvedEndpoint = new IPEndPoint(new IPAddress(chosen.GetAddressBytes()), draft.Port);
+            }
+
+            if (resolvedEndpoint.Equals(Endpoint))
+                throw new ArgumentException("Proxy endpoint cannot point to this profile's local loopback gateway.");
+
+            var tlsTarget = draft.Protocol == ProxyProtocol.Https ? draft.Host : null;
+            var nextRoute = GatewayRoute.CreateUpstream(stopping.Token, draft.Protocol, resolvedEndpoint, rawCredentials, tlsTarget);
+            rawCredentials = null; // Ownership transferred to nextRoute.
+            SwapRoute(nextRoute);
+            return ProfileProxyStatus.ActiveUpstream(draft.Protocol, draft.Host, draft.Port);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or SocketException or OperationCanceledException or UnauthorizedAccessException)
+        {
+            if (rawCredentials is { } c)
+            {
+                CryptographicOperations.ZeroMemory(c.Username);
+                CryptographicOperations.ZeroMemory(c.Password);
+            }
+            FailClose();
+            var reason = ex switch
+            {
+                SocketException => $"DNS resolution failed for proxy host '{draft.Host}'.",
+                OperationCanceledException when !cancellation.IsCancellationRequested => $"DNS resolution timed out for proxy host '{draft.Host}'.",
+                OperationCanceledException => "Proxy activation was canceled.",
+                UnauthorizedAccessException => "Saved proxy credentials are inaccessible.",
+                _ => ex.Message
+            };
+            return ProfileProxyStatus.FailClosedError(draft.Protocol, reason);
+        }
+    }
+
+    private void EnsureHotSwappable()
+    {
+        if (!allowRouteHotSwap)
+            throw new InvalidOperationException("This gateway instance has a fixed proxy route and cannot be hot-swapped.");
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+    }
+
+    private void SwapRoute(GatewayRoute nextRoute)
+    {
+        GatewayRoute? previous;
+        lock (routeGate)
+        {
+            if (Volatile.Read(ref disposed) != 0)
+            {
+                nextRoute.RetireAndRelease();
+                throw new ObjectDisposedException(nameof(LoopbackProxyGateway));
+            }
+            previous = currentRoute;
+            currentRoute = nextRoute;
+        }
+        previous?.RetireAndRelease();
+    }
+
+    private GatewayRoute AcquireCurrentRoute()
+    {
+        lock (routeGate)
+        {
+            var route = currentRoute ?? throw new InvalidOperationException("Dynamic route is not initialized.");
+            route.AddRef();
+            return route;
+        }
+    }
+
+    private static void ValidateRawCredentials(ProxyProtocol upstreamProtocol, (byte[] Username, byte[] Password)? credentials)
+    {
+        if (credentials is not { } c) return;
+        if (upstreamProtocol == ProxyProtocol.Socks5)
+        {
+            if (c.Username.Length is < 1 or > 255 || c.Password.Length is < 1 or > 255 ||
+                c.Username.Any(b => b < 32 || b == 127) || c.Password.Any(b => b < 32 || b == 127))
+                throw new ArgumentException("SOCKS5h credentials must each contain 1 to 255 printable bytes.");
+        }
+        else if (upstreamProtocol is ProxyProtocol.Http or ProxyProtocol.Https)
+        {
+            if (c.Username.Length < 1 || c.Password.Length < 1 ||
+                c.Username.Any(b => b < 32 || b == 127 || b == (byte)':') ||
+                c.Password.Any(b => b < 32 || b == 127))
+                throw new ArgumentException("HTTP Basic credentials contain unsupported characters.");
+        }
+    }
 
     /// <summary>Opt-in application proxy. This is not an OS network boundary.</summary>
     public static LoopbackProxyGateway StartDeveloper(Uri proxy, Socks5FixtureCredentials? credentials = null)
@@ -185,7 +547,12 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                 c.Password.Any(b => b < 32 || b == 127)))
                 throw new ArgumentException("Invalid developer proxy credentials.");
             return new LoopbackProxyGateway(new IPEndPoint(address, validated.Port),
-                validated.Scheme is "socks5" or "socks5h" ? ProxyProtocol.Socks5 : ProxyProtocol.Http, [], 128,
+                validated.Scheme switch
+                {
+                    "socks5" or "socks5h" => ProxyProtocol.Socks5,
+                    "https" => ProxyProtocol.Https,
+                    _ => ProxyProtocol.Http
+                }, [], 128,
                 TimeSpan.FromSeconds(10), TimeSpan.FromMinutes(5), copied, null, IPAddress.Loopback, developerMode: true,
                 developerTlsHost: validated.Scheme == "https" ? validated.DnsSafeHost : null);
         }
@@ -377,160 +744,227 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
 
     private async Task HandleDeveloperAsync(TcpClient client)
     {
-        using (client)
-        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token))
+        var route = AcquireCurrentRoute();
+        try
         {
-            var stream = client.GetStream();
-            var responseStarted = false;
-            try
+            using (client)
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(route.CancellationToken))
             {
-                deadline.CancelAfter(handshakeTimeout);
-                var header = await ReadDeveloperHeaderAsync(stream, deadline.Token).ConfigureAwait(false);
-                var lines = header.Split("\r\n", StringSplitOptions.None);
-                var first = lines[0].Split(' ');
-                var connect = first.Length == 3 && first[0] == "CONNECT";
-                if (first.Length != 3 || first[2] != "HTTP/1.1" ||
-                    first[0].Length == 0 || first[0].Any(c => !char.IsAsciiLetter(c)) ||
-                    first[1].Any(c => c <= ' ' || c > '~' || c == '\\') ||
-                    !Uri.TryCreate(connect ? "http://" + first[1] : first[1], UriKind.Absolute, out var target) ||
-                    target.Scheme != "http" || target.UserInfo.Length != 0 || target.Fragment.Length != 0 ||
-                    target.Port is < 1 or > 65535 || (connect && (!HasExplicitPort(first[1]) || target.AbsolutePath != "/" || target.Query.Length != 0)))
-                    throw new InvalidDataException("Invalid developer proxy request.");
-                if (lines.Length > MaxHeaderCount + 3) throw new InvalidDataException("Too many request headers.");
-                long? contentLength = null;
-                var chunked = false;
-                var upgrade = false;
-                foreach (var line in lines.Skip(1).Take(lines.Length - 3))
+                var stream = client.GetStream();
+                var responseStarted = false;
+                (byte[] Username, byte[] Password)? routeCredentials = null;
+                try
                 {
-                    var colon = line.IndexOf(':');
-                    if (colon <= 0 || line[0] is ' ' or '\t' || line[..colon].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-'))
-                        throw new InvalidDataException("Invalid developer proxy header.");
-                    var name = line[..colon];
-                    var field = line[(colon + 1)..].Trim();
-                    if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                    deadline.CancelAfter(handshakeTimeout);
+                    var header = await ReadDeveloperHeaderAsync(stream, deadline.Token).ConfigureAwait(false);
+                    if (route.Mode == GatewayRoutingMode.FailClosed)
+                        throw new IOException("Proxy route is fail-closed.");
+
+                    var lines = header.Split("\r\n", StringSplitOptions.None);
+                    var first = lines[0].Split(' ');
+                    var connect = first.Length == 3 && first[0] == "CONNECT";
+                    if (first.Length != 3 || first[2] != "HTTP/1.1" ||
+                        first[0].Length == 0 || first[0].Any(c => !char.IsAsciiLetter(c)) ||
+                        first[1].Any(c => c <= ' ' || c > '~' || c == '\\') ||
+                        !Uri.TryCreate(connect ? "http://" + first[1] : first[1], UriKind.Absolute, out var target) ||
+                        target.Scheme != "http" || target.UserInfo.Length != 0 || target.Fragment.Length != 0 ||
+                        target.Port is < 1 or > 65535 || (connect && (!HasExplicitPort(first[1]) || target.AbsolutePath != "/" || target.Query.Length != 0)))
+                        throw new InvalidDataException("Invalid developer proxy request.");
+                    if (lines.Length > MaxHeaderCount + 3) throw new InvalidDataException("Too many request headers.");
+
+                    var targetHost = target.IdnHost.Trim('[', ']');
+                    var targetIsIp = IPAddress.TryParse(targetHost, out var targetIp);
+                    if (targetIsIp && new IPEndPoint(targetIp!, target.Port).Equals(Endpoint))
+                        throw new InvalidDataException("Proxy self-loop rejected.");
+
+                    long? contentLength = null;
+                    var chunked = false;
+                    var upgrade = false;
+                    foreach (var line in lines.Skip(1).Take(lines.Length - 3))
                     {
-                        if (contentLength is not null || field.Length == 0 || field.Any(c => !char.IsAsciiDigit(c)) ||
-                            !long.TryParse(field, out var length) || length < 0)
-                            throw new InvalidDataException("Invalid request framing.");
-                        contentLength = length;
+                        var colon = line.IndexOf(':');
+                        if (colon <= 0 || line[0] is ' ' or '\t' || line[..colon].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-'))
+                            throw new InvalidDataException("Invalid developer proxy header.");
+                        var name = line[..colon];
+                        var field = line[(colon + 1)..].Trim();
+                        if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (contentLength is not null || field.Length == 0 || field.Any(c => !char.IsAsciiDigit(c)) ||
+                                !long.TryParse(field, out var length) || length < 0)
+                                throw new InvalidDataException("Invalid request framing.");
+                            contentLength = length;
+                        }
+                        if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (chunked || !field.Equals("chunked", StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidDataException("Invalid request framing.");
+                            chunked = true;
+                        }
+                        if (name.Equals("Upgrade", StringComparison.OrdinalIgnoreCase)) upgrade = true;
                     }
-                    if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (chunked || !field.Equals("chunked", StringComparison.OrdinalIgnoreCase))
-                            throw new InvalidDataException("Invalid request framing.");
-                        chunked = true;
-                    }
-                    if (name.Equals("Upgrade", StringComparison.OrdinalIgnoreCase)) upgrade = true;
-                }
-                if ((chunked && contentLength is not null) || (connect && (chunked || contentLength.GetValueOrDefault() != 0)))
-                    throw new InvalidDataException("Invalid request framing.");
-                // Authentication supplied by the local client belongs to this hop,
-                // not to the destination or to the configured upstream. Likewise,
-                // Proxy-Connection has no meaning on an origin connection.
-                header = lines[0] + "\r\n" + string.Concat(lines.Skip(1).Take(lines.Length - 3)
-                    .Where(line => !line.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase) &&
-                                   !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))
-                    .Select(line => line + "\r\n")) + "\r\n";
-                lines = header.Split("\r\n", StringSplitOptions.None);
-                if (!connect && !upgrade)
-                {
-                    // Keep each HTTP request on its own connection so a later request
-                    // cannot bypass authentication or reuse a SOCKS destination.
+                    if ((chunked && contentLength is not null) || (connect && (chunked || contentLength.GetValueOrDefault() != 0)))
+                        throw new InvalidDataException("Invalid request framing.");
+                    // Authentication supplied by the local client belongs to this hop,
+                    // not to the destination or to the configured upstream. Likewise,
+                    // Proxy-Connection has no meaning on an origin connection.
                     header = lines[0] + "\r\n" + string.Concat(lines.Skip(1).Take(lines.Length - 3)
-                        .Where(line => !line.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase) &&
+                        .Where(line => !line.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase) &&
                                        !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))
-                        .Select(line => line + "\r\n")) + "Connection: close\r\n\r\n";
+                        .Select(line => line + "\r\n")) + "\r\n";
                     lines = header.Split("\r\n", StringSplitOptions.None);
-                }
-                using var remote = new TcpClient(upstream.AddressFamily);
-                await remote.ConnectAsync(upstream.Address, upstream.Port, deadline.Token).ConfigureAwait(false);
-                using var tls = developerTlsHost is null ? null : new SslStream(remote.GetStream(), leaveInnerStreamOpen: false);
-                Stream upstreamStream = tls is null ? remote.GetStream() : tls;
-                if (tls is not null)
-                    await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = developerTlsHost! }, deadline.Token).ConfigureAwait(false);
-                if (protocol == ProxyProtocol.Socks5)
-                {
-                    var host = target.IdnHost.Trim('[', ']');
-                    var isIp = IPAddress.TryParse(host, out var ip);
-                    if (!isIp && (host.Length is < 1 or > 255 || host.Any(c => c > 127)))
-                        throw new InvalidDataException("Invalid SOCKS5 destination.");
-                    var request = new Request(isIp ? new IPEndPoint(ip!, target.Port) : null, isIp ? null : host,
-                        target.Port, connect, "", "");
-                    await ConnectSocksAsync(upstreamStream, request, deadline.Token).ConfigureAwait(false);
-                    if (connect)
+                    if (!connect && !upgrade)
                     {
-                        responseStarted = true;
-                        await stream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), deadline.Token).ConfigureAwait(false);
+                        // Keep each HTTP request on its own connection so a later request
+                        // cannot bypass authentication or reuse a SOCKS destination.
+                        header = lines[0] + "\r\n" + string.Concat(lines.Skip(1).Take(lines.Length - 3)
+                            .Where(line => !line.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase) &&
+                                           !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))
+                            .Select(line => line + "\r\n")) + "Connection: close\r\n\r\n";
+                        lines = header.Split("\r\n", StringSplitOptions.None);
                     }
-                    else
+
+                    TcpClient? remote = null;
+                    SslStream? tls = null;
+                    try
                     {
-                        var originHeader = first[0] + " " + target.PathAndQuery + " HTTP/1.1\r\n" +
-                            string.Join("\r\n", lines.Skip(1).Take(lines.Length - 3)
-                                .Where(line => !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))) + "\r\n\r\n";
-                        await upstreamStream.WriteAsync(Encoding.Latin1.GetBytes(originHeader), deadline.Token).ConfigureAwait(false);
+                        Stream upstreamStream;
+                        var routeProtocol = route.Protocol;
+                        if (route.Mode == GatewayRoutingMode.Direct)
+                        {
+                            remote = targetIsIp ? new TcpClient(targetIp!.AddressFamily) : new TcpClient();
+                            if (targetIsIp)
+                                await remote.ConnectAsync(targetIp!, target.Port, deadline.Token).ConfigureAwait(false);
+                            else
+                                await remote.ConnectAsync(targetHost, target.Port, deadline.Token).ConfigureAwait(false);
+                            if (remote.Client.RemoteEndPoint is IPEndPoint remoteEp && remoteEp.Equals(Endpoint))
+                                throw new InvalidDataException("Proxy self-loop rejected.");
+                            upstreamStream = remote.GetStream();
+                            if (connect)
+                            {
+                                responseStarted = true;
+                                await stream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), deadline.Token).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                var originHeader = first[0] + " " + target.PathAndQuery + " HTTP/1.1\r\n" +
+                                    string.Join("\r\n", lines.Skip(1).Take(lines.Length - 3)
+                                        .Where(line => !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))) + "\r\n\r\n";
+                                await upstreamStream.WriteAsync(Encoding.Latin1.GetBytes(originHeader), deadline.Token).ConfigureAwait(false);
+                            }
+                        }
+                        else
+                        {
+                            var routeUpstream = route.Upstream ?? throw new IOException("Upstream endpoint unavailable.");
+                            routeCredentials = route.CopyCredentialsOrNull();
+                            remote = new TcpClient(routeUpstream.AddressFamily);
+                            await remote.ConnectAsync(routeUpstream.Address, routeUpstream.Port, deadline.Token).ConfigureAwait(false);
+                            tls = route.TlsTargetHost is null ? null : new SslStream(remote.GetStream(), leaveInnerStreamOpen: false);
+                            upstreamStream = tls is null ? remote.GetStream() : tls;
+                            if (tls is not null)
+                                await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = route.TlsTargetHost }, deadline.Token).ConfigureAwait(false);
+
+                            if (routeProtocol == ProxyProtocol.Socks5)
+                            {
+                                if (!targetIsIp && (targetHost.Length is < 1 or > 255 || targetHost.Any(c => c > 127)))
+                                    throw new InvalidDataException("Invalid SOCKS5 destination.");
+                                var request = new Request(targetIsIp ? new IPEndPoint(targetIp!, target.Port) : null, targetIsIp ? null : targetHost,
+                                    target.Port, connect, "", "");
+                                await ConnectSocksAsync(upstreamStream, request, routeCredentials, deadline.Token).ConfigureAwait(false);
+                                if (connect)
+                                {
+                                    responseStarted = true;
+                                    await stream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), deadline.Token).ConfigureAwait(false);
+                                }
+                                else
+                                {
+                                    var originHeader = first[0] + " " + target.PathAndQuery + " HTTP/1.1\r\n" +
+                                        string.Join("\r\n", lines.Skip(1).Take(lines.Length - 3)
+                                            .Where(line => !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))) + "\r\n\r\n";
+                                    await upstreamStream.WriteAsync(Encoding.Latin1.GetBytes(originHeader), deadline.Token).ConfigureAwait(false);
+                                }
+                            }
+                            else
+                            {
+                                var upstreamRequest = BuildUpstreamRequest(header, routeCredentials);
+                                try { await upstreamStream.WriteAsync(upstreamRequest, deadline.Token).ConfigureAwait(false); }
+                                finally { CryptographicOperations.ZeroMemory(upstreamRequest); }
+                            }
+                        }
+
+                        using var relay = CancellationTokenSource.CreateLinkedTokenSource(route.CancellationToken);
+                        relay.CancelAfter(idleTimeout);
+                        Task? outbound = null;
+                        var tunnel = (route.Mode == GatewayRoutingMode.Direct || routeProtocol == ProxyProtocol.Socks5) && connect;
+                        if (!connect)
+                            outbound = CopyDeveloperBodyAsync(stream, upstreamStream, contentLength.GetValueOrDefault(), chunked, relay.Token);
+                        if (!tunnel)
+                        {
+                            for (var informational = 0; ; informational++)
+                            {
+                                if (informational > 16) throw new InvalidDataException("Too many informational responses.");
+                                var response = await ReadDeveloperHeaderAsync(upstreamStream, deadline.Token).ConfigureAwait(false);
+                                var responseParts = response.Split("\r\n", 2)[0].Split(' ', 3);
+                                if (responseParts.Length < 2 || responseParts[0] is not ("HTTP/1.0" or "HTTP/1.1") ||
+                                    responseParts[1].Length != 3 || responseParts[1].Any(c => !char.IsAsciiDigit(c)) ||
+                                    !int.TryParse(responseParts[1], out var status) || status is < 100 or > 599)
+                                    throw new InvalidDataException("Invalid upstream response.");
+                                // Authentication challenges belong to the upstream hop. Do
+                                // not forward them to the browser (or expose their contents).
+                                if (route.Mode == GatewayRoutingMode.Upstream && routeProtocol != ProxyProtocol.Socks5 && status == 407)
+                                    throw new Http407ObservedException();
+                                var interim = status is >= 100 and < 200 && status != 101;
+                                if (!interim) responseStarted = true;
+                                await stream.WriteAsync(Encoding.Latin1.GetBytes(response), deadline.Token).ConfigureAwait(false);
+                                if (interim) continue;
+                                tunnel = (connect && status is >= 200 and < 300) || (!connect && upgrade && status == 101);
+                                break;
+                            }
+                        }
+                        deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                        if (tunnel)
+                        {
+                            if (outbound is not null) await outbound.ConfigureAwait(false);
+                            outbound = CopyWithIdleDeadlineAsync(stream, upstreamStream, relay);
+                        }
+                        var inbound = CopyWithIdleDeadlineAsync(upstreamStream, stream, relay);
+                        if (tunnel) await Task.WhenAny(outbound!, inbound).ConfigureAwait(false);
+                        else await inbound.ConfigureAwait(false);
+                        relay.Cancel();
+                        try { await Task.WhenAll(outbound ?? Task.CompletedTask, inbound).ConfigureAwait(false); }
+                        catch (OperationCanceledException) when (relay.IsCancellationRequested) { }
                     }
-                }
-                else
-                {
-                    var upstreamRequest = BuildUpstreamRequest(header);
-                    try { await upstreamStream.WriteAsync(upstreamRequest, deadline.Token).ConfigureAwait(false); }
-                    finally { CryptographicOperations.ZeroMemory(upstreamRequest); }
-                }
-                using var relay = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
-                relay.CancelAfter(idleTimeout);
-                Task? outbound = null;
-                var tunnel = protocol == ProxyProtocol.Socks5 && connect;
-                if (!connect)
-                    outbound = CopyDeveloperBodyAsync(stream, upstreamStream, contentLength.GetValueOrDefault(), chunked, relay.Token);
-                if (!tunnel)
-                {
-                    for (var informational = 0; ; informational++)
+                    finally
                     {
-                        if (informational > 16) throw new InvalidDataException("Too many informational responses.");
-                        var response = await ReadDeveloperHeaderAsync(upstreamStream, deadline.Token).ConfigureAwait(false);
-                        var responseParts = response.Split("\r\n", 2)[0].Split(' ', 3);
-                        if (responseParts.Length < 2 || responseParts[0] is not ("HTTP/1.0" or "HTTP/1.1") ||
-                            responseParts[1].Length != 3 || responseParts[1].Any(c => !char.IsAsciiDigit(c)) ||
-                            !int.TryParse(responseParts[1], out var status) || status is < 100 or > 599)
-                            throw new InvalidDataException("Invalid upstream response.");
-                        // Authentication challenges belong to the upstream hop. Do
-                        // not forward them to the browser (or expose their contents).
-                        if (protocol != ProxyProtocol.Socks5 && status == 407)
-                            throw new Http407ObservedException();
-                        var interim = status is >= 100 and < 200 && status != 101;
-                        if (!interim) responseStarted = true;
-                        await stream.WriteAsync(Encoding.Latin1.GetBytes(response), deadline.Token).ConfigureAwait(false);
-                        if (interim) continue;
-                        tunnel = (connect && status is >= 200 and < 300) || (!connect && upgrade && status == 101);
-                        break;
+                        tls?.Dispose();
+                        remote?.Dispose();
                     }
                 }
-                deadline.CancelAfter(Timeout.InfiniteTimeSpan);
-                if (tunnel)
+                catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or OperationCanceledException or ObjectDisposedException or AuthenticationException)
                 {
-                    if (outbound is not null) await outbound.ConfigureAwait(false);
-                    outbound = CopyWithIdleDeadlineAsync(stream, upstreamStream, relay);
+                    var failure = ex is Http407ObservedException ? Failure.Http407Observed :
+                        ex is ProxyAuthenticationRejectedException ? Failure.AuthenticationRejected :
+                        ex is OperationCanceledException && !stopping.IsCancellationRequested && !route.IsRetired ? Failure.Timeout :
+                        ex is InvalidDataException ? Failure.InvalidMessage : Failure.TransportError;
+                    Volatile.Write(ref lastFailure, (int)failure);
+                    if (!responseStarted && !stopping.IsCancellationRequested)
+                    {
+                        try { await stream.WriteAsync("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), stopping.Token).ConfigureAwait(false); }
+                        catch (Exception error) when (error is IOException or SocketException or OperationCanceledException or ObjectDisposedException) { }
+                    }
                 }
-                var inbound = CopyWithIdleDeadlineAsync(upstreamStream, stream, relay);
-                if (tunnel) await Task.WhenAny(outbound!, inbound).ConfigureAwait(false);
-                else await inbound.ConfigureAwait(false);
-                relay.Cancel();
-                try { await Task.WhenAll(outbound ?? Task.CompletedTask, inbound).ConfigureAwait(false); }
-                catch (OperationCanceledException) when (relay.IsCancellationRequested) { }
+                finally
+                {
+                    if (routeCredentials is { } c)
+                    {
+                        CryptographicOperations.ZeroMemory(c.Username);
+                        CryptographicOperations.ZeroMemory(c.Password);
+                    }
+                }
             }
-            catch (Exception ex) when (ex is IOException or SocketException or InvalidDataException or OperationCanceledException or ObjectDisposedException or AuthenticationException)
-            {
-                var failure = ex is Http407ObservedException ? Failure.Http407Observed :
-                    ex is ProxyAuthenticationRejectedException ? Failure.AuthenticationRejected :
-                    ex is OperationCanceledException && !stopping.IsCancellationRequested ? Failure.Timeout :
-                    ex is InvalidDataException ? Failure.InvalidMessage : Failure.TransportError;
-                Volatile.Write(ref lastFailure, (int)failure);
-                if (!responseStarted && !stopping.IsCancellationRequested)
-                {
-                    try { await stream.WriteAsync("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), stopping.Token).ConfigureAwait(false); }
-                    catch (Exception error) when (error is IOException or SocketException or OperationCanceledException or ObjectDisposedException) { }
-                }
-            }
+        }
+        finally
+        {
+            route.Release();
         }
     }
 
@@ -634,16 +1068,19 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     private sealed class ProxyAuthenticationRejectedException : IOException;
     private sealed class Http407ObservedException : IOException;
 
-    private byte[] BuildUpstreamRequest(string request)
+    private byte[] BuildUpstreamRequest(string request) =>
+        BuildUpstreamRequest(request, username is not null && password is not null ? (username, password) : null);
+
+    private static byte[] BuildUpstreamRequest(string request, (byte[] Username, byte[] Password)? credentials)
     {
         var header = Encoding.Latin1.GetBytes(request);
-        if (username is null || password is null) return header;
-        var raw = new byte[username.Length + 1 + password.Length];
+        if (credentials is not { } c) return header;
+        var raw = new byte[c.Username.Length + 1 + c.Password.Length];
         try
         {
-            username.CopyTo(raw, 0);
-            raw[username.Length] = (byte)':';
-            password.CopyTo(raw, username.Length + 1);
+            c.Username.CopyTo(raw, 0);
+            raw[c.Username.Length] = (byte)':';
+            c.Password.CopyTo(raw, c.Username.Length + 1);
             var prefix = "Proxy-Authorization: Basic "u8;
             var encodedLength = Base64.GetMaxEncodedToUtf8Length(raw.Length);
             var output = new byte[header.Length + prefix.Length + encodedLength + 2];
@@ -788,9 +1225,12 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
         return code;
     }
 
-    private async Task ConnectSocksAsync(Stream stream, Request target, CancellationToken token)
+    private Task ConnectSocksAsync(Stream stream, Request target, CancellationToken token) =>
+        ConnectSocksAsync(stream, target, username is not null && password is not null ? (username, password) : null, token);
+
+    private static async Task ConnectSocksAsync(Stream stream, Request target, (byte[] Username, byte[] Password)? credentials, CancellationToken token)
     {
-        var requiredMethod = username is null ? (byte)0 : (byte)2;
+        var requiredMethod = credentials is null ? (byte)0 : (byte)2;
         await stream.WriteAsync(new byte[] { 5, 1, requiredMethod }, token).ConfigureAwait(false);
         var methodResponse = new byte[2];
         await stream.ReadExactlyAsync(methodResponse, token).ConfigureAwait(false);
@@ -799,16 +1239,16 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
         {
             throw new IOException("SOCKS5 authentication method not selected.");
         }
-        if (username is not null && password is not null)
+        if (credentials is { } c)
         {
-            var authentication = new byte[3 + username.Length + password.Length];
+            var authentication = new byte[3 + c.Username.Length + c.Password.Length];
             try
             {
                 authentication[0] = 1;
-                authentication[1] = (byte)username.Length;
-                username.CopyTo(authentication, 2);
-                authentication[2 + username.Length] = (byte)password.Length;
-                password.CopyTo(authentication, 3 + username.Length);
+                authentication[1] = (byte)c.Username.Length;
+                c.Username.CopyTo(authentication, 2);
+                authentication[2 + c.Username.Length] = (byte)c.Password.Length;
+                c.Password.CopyTo(authentication, 3 + c.Username.Length);
                 await stream.WriteAsync(authentication, token).ConfigureAwait(false);
                 var response = new byte[2];
                 await stream.ReadExactlyAsync(response, token).ConfigureAwait(false);
@@ -895,6 +1335,13 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
         listener.Stop();
         await acceptLoop.ConfigureAwait(false);
         await Task.WhenAll(connections.Values).ConfigureAwait(false);
+        GatewayRoute? finalRoute;
+        lock (routeGate)
+        {
+            finalRoute = currentRoute;
+            currentRoute = null;
+        }
+        finalRoute?.RetireAndRelease();
         // Continuations release slots; avoid disposing the semaphore while one can still run.
         if (username is not null) CryptographicOperations.ZeroMemory(username);
         if (password is not null) CryptographicOperations.ZeroMemory(password);
