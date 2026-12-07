@@ -46,9 +46,11 @@ must consume the gateway's own Proxy-Authorization header rather than forward it
 to the destination, as required by HTTP proxy semantics.
 
 The browser is launched with host resolver rules blocking names other than the
-loopback gateway and with non-proxied WebRTC UDP disabled. These settings do not
-provide operating-system network containment or prove that all other processes
-and platform services are leak-free.
+loopback gateway, QUIC/HTTP3 UDP disabled (`--disable-quic`), DNS prefetching
+disabled (`--dns-prefetch-disable`), and non-proxied WebRTC UDP disabled
+(`--force-webrtc-ip-handling-policy=disable_non_proxied_udp`). These settings do
+not provide operating-system network containment or prove that all other
+processes and platform services are leak-free.
 
 The gateway returns HTTP 502 when it cannot establish a response. A connection
 that has already started a response is closed if the upstream drops, and a
@@ -59,9 +61,10 @@ This is a standard application proxy with no OS kill switch. Other local
 processes can connect to the loopback listener while it is running. It does not
 authorize a protected-proxy profile or provide operating-system containment.
 
-Regional QA settings can be edited per profile, and `--qa-timezone=`,
-`--qa-locale=`, `--qa-lat=`, and `--qa-lon=` are parsed as launch overrides.
-Profiles with regional overrides currently cannot start: the installed WebView2
-runtime accepted a locale override while exposing the host Intl locale, and a
-worker override failed in the offline runtime fixture. Main-frame and worker
-parity must be demonstrated before this startup guard can be removed.
+Regional QA settings (`QA time zone`, `QA locale`, `QA Accept-Language`,
+`QA latitude`, and `QA longitude`) can be edited per profile, and
+`--qa-timezone=`, `--qa-locale=`, `--qa-lat=`, and `--qa-lon=` are parsed as
+launch overrides. Configured overrides apply before navigation across main
+frames, iframes, and Web Workers (`DedicatedWorker`, `SharedWorker`, and
+`ServiceWorker`) on the installed WebView2 Evergreen Runtime, and fail closed
+by closing the view if preflight verification or paused worker attachment fails.

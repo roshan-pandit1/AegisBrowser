@@ -51,6 +51,12 @@ Check(GatewayCore::AegisBrowser.Core.QaCdpProtocol.PreflightSucceeded("{\"result
 var fallbackCalls = GatewayCore::AegisBrowser.Core.QaCdpProtocol.MainFrameOverrides(new() { QaLocale = "fr-FR" });
 using (var languageJson = System.Text.Json.JsonDocument.Parse(fallbackCalls.Last().Parameters))
     Check(languageJson.RootElement.GetProperty("headers").GetProperty("Accept-Language").GetString() == "fr-FR", "locale supplies default language header");
+Check(GatewayCore::AegisBrowser.Core.QaCdpProtocol.ExtractAcceptLanguageTags(qaSettings) == "en-US,en" &&
+      GatewayCore::AegisBrowser.Core.QaCdpProtocol.AppendBrowserLanguageArguments("--disable-quic", qaSettings) == "--disable-quic --lang=en-US --accept-lang=en-US,en",
+    "regional language helper strips quality weights for coherent navigator.languages");
+var uaCalls = GatewayCore::AegisBrowser.Core.QaCdpProtocol.MainFrameOverrides(qaSettings, "Mozilla/5.0 Edg/158.0");
+Check(uaCalls.Any(c => c.Method == "Emulation.setUserAgentOverride" && c.Parameters.Contains("\"acceptLanguage\":\"en-US,en\"", StringComparison.Ordinal)),
+    "main-frame user-agent override aligns acceptLanguage without quality-weight pollution");
 var workerCalls = new List<string>();
 Task RecordWorker(string? session, string method, string parameters)
 {
@@ -58,13 +64,25 @@ Task RecordWorker(string? session, string method, string parameters)
     return Task.CompletedTask;
 }
 await GatewayCore::AegisBrowser.Core.QaCdpProtocol.ConfigureAttachedTargetAsync(qaSettings, "worker-id", "worker", true, RecordWorker);
-Check(workerCalls.SequenceEqual(new[] { "worker-id:Emulation.setTimezoneOverride", "worker-id:Emulation.setLocaleOverride",
-    "worker-id:Target.setAutoAttach", "worker-id:Runtime.runIfWaitingForDebugger" }), "worker overrides and recursive attachment precede resume");
+Check(workerCalls.SequenceEqual(new[] { "worker-id:Emulation.setTimezoneOverride", "worker-id:Network.enable",
+    "worker-id:Network.setExtraHTTPHeaders", "worker-id:Target.setAutoAttach", "worker-id:Runtime.runIfWaitingForDebugger" }) &&
+    !workerCalls.Any(c => c.Contains("setLocaleOverride", StringComparison.Ordinal)),
+    "worker overrides omit unsupported worker setLocaleOverride and precede resume");
+workerCalls.Clear();
+await GatewayCore::AegisBrowser.Core.QaCdpProtocol.ConfigureAttachedTargetAsync(qaSettings, "iframe-id", "iframe", true, RecordWorker);
+Check(workerCalls.SequenceEqual(new[] { "iframe-id:Emulation.setTimezoneOverride", "iframe-id:Emulation.setLocaleOverride",
+    "iframe-id:Emulation.setGeolocationOverride", "iframe-id:Network.enable", "iframe-id:Network.setExtraHTTPHeaders",
+    "iframe-id:Target.setAutoAttach", "iframe-id:Runtime.runIfWaitingForDebugger" }),
+    "OOPIF iframe target receives full regional overrides before resume");
+workerCalls.Clear();
+await GatewayCore::AegisBrowser.Core.QaCdpProtocol.ConfigureAttachedTargetAsync(qaSettings, "sw-id", "service_worker", true, RecordWorker);
+Check(workerCalls.SequenceEqual(new[] { "sw-id:Target.setAutoAttach", "sw-id:Runtime.runIfWaitingForDebugger" }),
+    "service_worker target attaches and resumes without deadlocking pid=0 renderer domains");
 workerCalls.Clear();
 async Task FailWorker(string? session, string method, string parameters)
 {
     await RecordWorker(session, method, parameters);
-    if (method == "Emulation.setLocaleOverride") throw new InvalidOperationException();
+    if (method == "Emulation.setTimezoneOverride") throw new InvalidOperationException();
 }
 try
 {
@@ -293,9 +311,11 @@ Check(!WebView2ParityPolicy.TrackingPreventionEnabled(compat) && WebView2ParityP
 var proxyArguments = WebView2ParityPolicy.BuildBrowserArguments(compat, 12345) ?? "";
 Check(proxyArguments.Contains("--proxy-server=http://127.0.0.1:12345", StringComparison.Ordinal) &&
       proxyArguments.Contains("--proxy-bypass-list=<-loopback>", StringComparison.Ordinal) &&
+      proxyArguments.Contains("--disable-quic", StringComparison.Ordinal) &&
+      proxyArguments.Contains("--dns-prefetch-disable", StringComparison.Ordinal) &&
       proxyArguments.Contains("--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"", StringComparison.Ordinal) &&
       proxyArguments.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal),
-    "developer proxy startup arguments include proxy, DNS and WebRTC restrictions");
+    "developer proxy startup arguments include proxy, QUIC/DNS-prefetch disable, host-resolver and WebRTC restrictions");
 var compatSession = new PrivacySession(compat);
 Check(!compatSession.Evaluate(new NetworkRequest("https://google-analytics.com/tracker.js", "https://example.org/", "script", false)).Blocked,
     "compatibility allows third-party resources");

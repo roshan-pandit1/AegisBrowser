@@ -9,6 +9,7 @@ public sealed class WebView2RegionalQa : IDisposable
 {
     private readonly CoreWebView2 webView;
     private readonly QaRegionalSettings settings;
+    private readonly string userAgent;
     private readonly Action failed;
     private readonly Action<string, Exception>? diagnostic;
     private readonly CoreWebView2DevToolsProtocolEventReceiver receiver;
@@ -18,6 +19,7 @@ public sealed class WebView2RegionalQa : IDisposable
     {
         this.webView = webView;
         this.settings = settings;
+        userAgent = webView.Settings.UserAgent;
         this.failed = failed;
         this.diagnostic = diagnostic;
         receiver = webView.GetDevToolsProtocolEventReceiver("Target.attachedToTarget");
@@ -30,8 +32,8 @@ public sealed class WebView2RegionalQa : IDisposable
         var qa = new WebView2RegionalQa(webView, settings, failed, diagnostic);
         try
         {
-            await QaCdpProtocol.ConfigureMainFrameAsync(settings, qa.SendAsync);
-            if (settings.QaTimezoneId is not null || settings.QaLocale is not null)
+            await QaCdpProtocol.ConfigureMainFrameAsync(settings, qa.SendAsync, qa.userAgent);
+            if (settings.QaTimezoneId is not null || settings.QaLocale is not null || settings.QaAcceptLanguage is not null)
             {
                 var observed = await webView.CallDevToolsProtocolMethodAsync("Runtime.evaluate", QaCdpProtocol.PreflightParameters(settings));
                 if (!QaCdpProtocol.PreflightSucceeded(observed))
@@ -64,7 +66,7 @@ public sealed class WebView2RegionalQa : IDisposable
             var session = data.GetProperty("sessionId").GetString() ?? throw new InvalidDataException();
             var type = data.GetProperty("targetInfo").GetProperty("type").GetString() ?? throw new InvalidDataException();
             var waiting = data.GetProperty("waitingForDebugger").GetBoolean();
-            await QaCdpProtocol.ConfigureAttachedTargetAsync(settings, session, type, waiting, SendAsync);
+            await QaCdpProtocol.ConfigureAttachedTargetAsync(settings, session, type, waiting, SendAsync, userAgent);
         }
         catch (Exception ex)
         {

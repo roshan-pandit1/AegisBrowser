@@ -63,7 +63,11 @@ internal sealed class FixtureForm : Form
         results.Clear();
         var folder = Path.Combine(Environment.CurrentDirectory, "artifacts", "regional-qa-runtime", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
-        var options = new CoreWebView2EnvironmentOptions { Language = settings.QaLocale, AdditionalBrowserArguments = "--lang=" + settings.QaLocale };
+        var options = new CoreWebView2EnvironmentOptions
+        {
+            Language = settings.QaLocale,
+            AdditionalBrowserArguments = QaCdpProtocol.AppendBrowserLanguageArguments(null, settings)
+        };
         var environment = await CoreWebView2Environment.CreateAsync(null, folder, options);
         var main = await CreateViewAsync(environment, settings);
         main.CoreWebView2.NewWindowRequested += async (_, e) =>

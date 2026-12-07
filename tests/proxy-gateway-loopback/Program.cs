@@ -20,6 +20,18 @@ if (args.Length == 1 && args[0] == "--proxy-settings-ui")
     await StandardProfileProxyTests.RunProxySettingsUiOnlyAsync();
     return;
 }
+if (args.Length == 1 && args[0] == "--webview2-hardening")
+{
+    var wvChecks = 0;
+    await WebView2HardeningAndRegionalQaTests.RunAllAsync((ok, desc) =>
+    {
+        if (!ok) throw new InvalidOperationException("FAIL: " + desc);
+        wvChecks++;
+        Console.WriteLine($"PASS {desc}");
+    });
+    Console.WriteLine($"WEBVIEW2_HARDENING_CHECKS={wvChecks}");
+    return;
+}
 if (args.Length == 2 && args[0] == "--mainform")
 {
     await RunMainForm(args[1], false);
@@ -619,6 +631,7 @@ await using (var proxyB = new ForwardingFixture(originB.Port, requireAuthenticat
 }
 
 await StandardProfileProxyTests.RunAllAsync(Check);
+await WebView2HardeningAndRegionalQaTests.RunAllAsync(Check);
 
 Console.WriteLine($"GATEWAY_LOOPBACK_CHECKS={checks}");
 

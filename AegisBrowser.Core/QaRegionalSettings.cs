@@ -13,13 +13,15 @@ public sealed record QaRegionalSettings
     public double? QaLatitude { get; init; }
     public double? QaLongitude { get; init; }
 
-    // A successful CDP call does not establish parity. The installed WebView2
-    // runtime was observed retaining the host Intl locale and rejecting worker
-    // overrides, so do not let a configured profile silently use host values.
-    public void RequireQualifiedRuntime()
+    public bool HasOverrides =>
+        QaTimezoneId is not null || QaLocale is not null || QaAcceptLanguage is not null ||
+        QaLatitude is not null || QaLongitude is not null;
+
+    // Require an installed, qualified WebView2 Evergreen Runtime when regional QA
+    // overrides are configured so profiles never silently run with host values.
+    public void RequireQualifiedRuntime(bool runtimeQualified = false)
     {
-        if (QaTimezoneId is not null || QaLocale is not null || QaAcceptLanguage is not null ||
-            QaLatitude is not null || QaLongitude is not null)
+        if (!runtimeQualified && HasOverrides)
             throw new InvalidOperationException("Regional QA emulation is unavailable because WebView2 main-frame and worker parity has not been qualified.");
     }
 

@@ -5,6 +5,7 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <PlatformTarget>x64</PlatformTarget>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <DefineConstants>$(DefineConstants);PROXY_SETTINGS_STANDALONE</DefineConstants>
@@ -14,6 +15,14 @@
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
     <ProjectReference Include="../../AegisBrowser.Core/AegisBrowser.Core.csproj" />
+    <Reference Include="Microsoft.Web.WebView2.Core">
+      <HintPath>$(NuGetPackageRoot)microsoft.web.webview2\1.0.4370.26\lib_manual\netcoreapp3.0\Microsoft.Web.WebView2.Core.dll</HintPath>
+    </Reference>
+    <Reference Include="Microsoft.Web.WebView2.WinForms">
+      <HintPath>$(NuGetPackageRoot)microsoft.web.webview2\1.0.4370.26\lib_manual\netcoreapp3.0\Microsoft.Web.WebView2.WinForms.dll</HintPath>
+    </Reference>
+    <Content Include="$(NuGetPackageRoot)microsoft.web.webview2\1.0.4370.26\runtimes\win-x64\native\WebView2Loader.dll" Link="WebView2Loader.dll" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="../../AegisBrowser/WebView2RegionalQa.cs" Link="WebView2RegionalQa.cs" />
     <Compile Include="../../AegisBrowser/ProxySettingsForm.cs" Link="ProxySettingsForm.cs" />
     <Compile Include="../../AegisBrowser/ProxyBulkDraftForm.cs" Link="ProxyBulkDraftForm.cs" />
     <Compile Include="../../AegisBrowser/ProxyPresetsForm.cs" Link="ProxyPresetsForm.cs" />

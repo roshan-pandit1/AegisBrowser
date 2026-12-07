@@ -32,9 +32,9 @@ public sealed partial class MainForm
 
     private async Task<CoreWebView2Environment> CreateStandardEnvironmentCoreAsync()
     {
-        var arguments = WebView2ParityPolicy.BuildBrowserArguments(standardStartupConfiguration, standardDeveloperGateway?.Endpoint.Port);
-        if (standardQaSettings.QaLocale is { } locale)
-            arguments = string.IsNullOrEmpty(arguments) ? $"--lang={locale}" : $"{arguments} --lang={locale}";
+        var arguments = QaCdpProtocol.AppendBrowserLanguageArguments(
+            WebView2ParityPolicy.BuildBrowserArguments(standardStartupConfiguration, standardDeveloperGateway?.Endpoint.Port),
+            standardQaSettings);
         var options = new CoreWebView2EnvironmentOptions
         {
             AdditionalBrowserArguments = arguments,

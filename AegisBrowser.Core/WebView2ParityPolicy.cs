@@ -24,7 +24,7 @@ public static class WebView2ParityPolicy
         if (developerProxyPort is int port)
         {
             if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(developerProxyPort));
-            arguments += $" --proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"";
+            arguments += $" --proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --disable-quic --dns-prefetch-disable --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"";
             if (!arguments.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal))
                 arguments += " --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
         }

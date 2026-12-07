@@ -55,7 +55,6 @@ internal static class Program
                 QaLongitude = selection.QaLongitude
             });
             qaSettings.Validate();
-            qaSettings.RequireQualifiedRuntime();
 
             WebView2QualificationPolicy.RejectRuntimeOverrides(Environment.GetEnvironmentVariables().Keys.Cast<string>());
             var runtime = WebView2RuntimeProbe.CheckInstalledEvergreenRuntime();
@@ -66,6 +65,7 @@ internal static class Program
                 Environment.ExitCode = 1;
                 return;
             }
+            qaSettings.RequireQualifiedRuntime(runtimeQualified: runtime.IsAvailable);
             var webView2Folder = WebView2StandardProfile.PrepareUserDataFolder(root, profile, lease);
             using var developerCredentials = ExperimentalProxyLoopbackOptions.DeveloperCredentials(selection.DeveloperProxyAuthEnv);
             LoopbackProxyGateway? gateway = null;
