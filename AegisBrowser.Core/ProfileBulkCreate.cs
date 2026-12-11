@@ -20,7 +20,8 @@ public sealed class ProfileBulkCreateRequest
         string? displayNamePrefix = null,
         bool webCompatibility = false,
         QaRegionalSettings? regionalQa = null,
-        string? rawProxyList = null)
+        string? rawProxyList = null,
+        bool generateUniqueDeviceProfiles = true)
     {
         SlugPrefix = slugPrefix ?? "";
         StartNumber = startNumber;
@@ -29,6 +30,7 @@ public sealed class ProfileBulkCreateRequest
         WebCompatibility = webCompatibility;
         RegionalQa = regionalQa ?? new QaRegionalSettings();
         RawProxyList = rawProxyList;
+        GenerateUniqueDeviceProfiles = generateUniqueDeviceProfiles;
     }
 
     public string SlugPrefix { get; }
@@ -38,9 +40,10 @@ public sealed class ProfileBulkCreateRequest
     public bool WebCompatibility { get; }
     public QaRegionalSettings RegionalQa { get; }
     public string? RawProxyList { get; }
+    public bool GenerateUniqueDeviceProfiles { get; }
 
     public override string ToString() =>
-        $"BulkCreateRequest(prefix={SlugPrefix.Trim()}, start={StartNumber}, count={Count}, compat={WebCompatibility})";
+        $"BulkCreateRequest(prefix={SlugPrefix.Trim()}, start={StartNumber}, count={Count}, compat={WebCompatibility}, deviceProfiles={GenerateUniqueDeviceProfiles})";
 }
 
 /// <summary>Single generated row in a bulk profile creation preview. Redacts proxy credentials.</summary>
@@ -389,7 +392,11 @@ public sealed class ProfileBulkCreateService
             try
             {
                 var draft = new ProfileDraft(row.Slug, row.DisplayName, "", [], []);
-                created = repository.CreateConfigured(draft, snapshot, null);
+                created = repository.CreateConfigured(
+                    draft,
+                    snapshot,
+                    null,
+                    enableDeviceFingerprint: request.GenerateUniqueDeviceProfiles);
                 createdProfiles.Add(created);
 
                 if (row.AssignedProxyLine?.Parsed is { } parsedProxy)

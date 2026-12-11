@@ -20,6 +20,11 @@ if (args.Length == 1 && args[0] == "--proxy-settings-ui")
     await StandardProfileProxyTests.RunProxySettingsUiOnlyAsync();
     return;
 }
+if (args.Length == 1 && args[0] == "--probe-fp")
+{
+    await WebView2FingerprintRuntimeProbe.RunAsync();
+    return;
+}
 if (args.Length == 1 && args[0] == "--webview2-hardening")
 {
     var wvChecks = 0;

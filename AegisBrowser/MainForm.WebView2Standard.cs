@@ -19,6 +19,7 @@ public sealed partial class MainForm
     private ProfileProxyStatus standardProxyStatus = ProfileProxyStatus.BrowserDefaults();
     private ProxySettingsForm? proxyWindow;
     private readonly QaRegionalSettings standardQaSettings = new();
+    private readonly DeviceFingerprintProfile? standardDeviceFingerprint;
     private static readonly SemaphoreSlim StandardEnvironmentCreationGate = new(1, 1);
 
     private WebView2StandardTab? StandardWebViewCurrent =>
@@ -32,9 +33,13 @@ public sealed partial class MainForm
 
     private async Task<CoreWebView2Environment> CreateStandardEnvironmentCoreAsync()
     {
-        var arguments = QaCdpProtocol.AppendBrowserLanguageArguments(
+        var languageArgs = QaCdpProtocol.AppendBrowserLanguageArguments(
             WebView2ParityPolicy.BuildBrowserArguments(standardStartupConfiguration, standardDeveloperGateway?.Endpoint.Port),
             standardQaSettings);
+        var arguments = DeviceFingerprintProtocol.AppendBrowserArguments(
+            languageArgs,
+            standardDeviceFingerprint,
+            standardWebViewVersion);
         var options = new CoreWebView2EnvironmentOptions
         {
             AdditionalBrowserArguments = arguments,
@@ -96,6 +101,7 @@ public sealed partial class MainForm
             getProxyStatus: () => Volatile.Read(ref standardProxyStatus),
             startupConfiguration: standardStartupConfiguration,
             qaSettings: standardQaSettings,
+            deviceFingerprint: standardDeviceFingerprint,
             reportStatus: Report,
             onCommittedUrl: committedUrl => Post(() =>
             {

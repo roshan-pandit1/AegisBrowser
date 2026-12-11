@@ -435,7 +435,8 @@ public sealed class ProfileManagerForm : Form
         openDetails.Enabled = p?.CanLaunch == true; editDetails.Enabled = proxyDetails.Enabled = p is not null;
         if (p is null) { details.Text = "Select a profile to view its details."; return; }
         var m = p.Metadata;
-        details.Text = $"{p.DisplayName}\r\nStatus: {StatusText(p.Status.Activity)}\r\nSaved proxy: {ProxyStateText(p.ProxyState)}\r\n{p.Status.Detail}\r\n\r\n" +
+        var deviceInfo = m is null ? "—" : (repository.GetDeviceFingerprint(m.Id)?.SummaryText ?? "Disabled");
+        details.Text = $"{p.DisplayName}\r\nStatus: {StatusText(p.Status.Activity)}\r\nSaved proxy: {ProxyStateText(p.ProxyState)}\r\nDevice profile: {deviceInfo}\r\n{p.Status.Detail}\r\n\r\n" +
             $"Profile ID: {m?.Id.ToString("D") ?? "Not registered"}\r\nStorage slug: {p.Slug}\r\n" +
             $"Metadata version: {m?.MetadataVersion.ToString() ?? "—"}\r\nRevision: {m?.Revision.ToString() ?? "—"}\r\n" +
             $"Created: {m?.MetadataCreatedUtc.ToLocalTime().ToString("g") ?? "—"}\r\nUpdated: {m?.UpdatedUtc.ToLocalTime().ToString("g") ?? "—"}\r\n\r\n" +

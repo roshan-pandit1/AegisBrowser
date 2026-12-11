@@ -83,6 +83,16 @@ internal sealed class ProfileBulkCreateForm : Form
         Anchor = AnchorStyles.Left,
         Margin = new Padding(14, 6, 0, 4)
     };
+    private readonly CheckBox uniqueDeviceProfiles = new()
+    {
+        Name = "BulkUniqueDeviceProfiles",
+        Text = "Generate unique device profiles",
+        AccessibleName = "Generate unique device profiles",
+        Checked = true,
+        AutoSize = true,
+        Anchor = AnchorStyles.Left,
+        Margin = new Padding(14, 6, 0, 4)
+    };
 
     // Collapsible Regional QA defaults section (collapsed by default).
     private readonly Button qaToggle = new()
@@ -259,8 +269,8 @@ internal sealed class ProfileBulkCreateForm : Form
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(820, 620);
-        MinimumSize = new Size(690, 520);
+        ClientSize = new Size(860, 620);
+        MinimumSize = new Size(730, 520);
 
         SuspendLayout();
 
@@ -323,16 +333,18 @@ internal sealed class ProfileBulkCreateForm : Form
             Dock = DockStyle.Fill,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 2,
+            ColumnCount = 3,
             RowCount = 1,
             Margin = new Padding(0, 3, 0, 2)
         };
         displayCompatRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
         displayCompatRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        displayCompatRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         displayCompatRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         displayNamePrefix.Margin = Padding.Empty;
         displayCompatRow.Controls.Add(displayNamePrefix, 0, 0);
         displayCompatRow.Controls.Add(webCompatibility, 1, 0);
+        displayCompatRow.Controls.Add(uniqueDeviceProfiles, 2, 0);
 
         namingTable.Controls.Add(FieldLabel("Display name prefix", "BulkDisplayNamePrefixLabel"), 0, 1);
         namingTable.Controls.Add(displayCompatRow, 1, 1);
@@ -443,6 +455,7 @@ internal sealed class ProfileBulkCreateForm : Form
         profileCount.ValueChanged += (_, _) => RefreshLivePreview();
         displayNamePrefix.TextChanged += (_, _) => RefreshLivePreview();
         webCompatibility.CheckedChanged += (_, _) => RefreshLivePreview();
+        uniqueDeviceProfiles.CheckedChanged += (_, _) => RefreshLivePreview();
         qaTimezone.TextChanged += (_, _) => RefreshLivePreview();
         qaLocale.TextChanged += (_, _) => RefreshLivePreview();
         qaAcceptLanguage.TextChanged += (_, _) => RefreshLivePreview();
@@ -546,7 +559,8 @@ internal sealed class ProfileBulkCreateForm : Form
             displayNamePrefix: displayNamePrefix.Text,
             webCompatibility: webCompatibility.Checked,
             regionalQa: regional,
-            rawProxyList: proxyList.Text);
+            rawProxyList: proxyList.Text,
+            generateUniqueDeviceProfiles: uniqueDeviceProfiles.Checked);
 
         return (request, coordError);
     }
@@ -603,7 +617,7 @@ internal sealed class ProfileBulkCreateForm : Form
     private void SetBusy(bool busy)
     {
         slugPrefix.Enabled = startNumber.Enabled = profileCount.Enabled = !busy;
-        displayNamePrefix.Enabled = webCompatibility.Enabled = qaToggle.Enabled = !busy;
+        displayNamePrefix.Enabled = webCompatibility.Enabled = uniqueDeviceProfiles.Enabled = qaToggle.Enabled = !busy;
         qaTimezone.Enabled = qaLocale.Enabled = qaAcceptLanguage.Enabled = qaLatitude.Enabled = qaLongitude.Enabled = !busy;
         proxyList.Enabled = !busy;
         closeButton.Enabled = !busy;

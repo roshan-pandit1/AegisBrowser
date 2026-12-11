@@ -39,18 +39,21 @@ public sealed partial class MainForm : Form
 
     public MainForm(string profile, string profilePath, string webView2UserDataFolder, ProfileLease lease, string webView2RuntimeVersion,
         bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null, QaRegionalSettings? qaSettings = null,
-        string? profilesRoot = null, bool developerCliOverride = false, ProfileProxyStatus? initialProxyStatus = null)
+        string? profilesRoot = null, bool developerCliOverride = false, ProfileProxyStatus? initialProxyStatus = null,
+        DeviceFingerprintProfile? deviceFingerprint = null)
         : this(profile, profilePath, privacyLoadWarning: null, bookmarkLease: lease,
                webView2UserDataFolder: webView2UserDataFolder, webView2RuntimeVersion: webView2RuntimeVersion,
                compatibilityPreset: compatibilityPreset, developerGateway: developerGateway, qaSettings: qaSettings,
-               profilesRoot: profilesRoot, developerCliOverride: developerCliOverride, initialProxyStatus: initialProxyStatus)
+               profilesRoot: profilesRoot, developerCliOverride: developerCliOverride, initialProxyStatus: initialProxyStatus,
+               deviceFingerprint: deviceFingerprint)
     {
     }
 
     internal MainForm(string profile, string? profilePath, Action<string>? privacyLoadWarning = null,
         ProfileLease? bookmarkLease = null, string? webView2UserDataFolder = null, string? webView2RuntimeVersion = null,
         bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null, QaRegionalSettings? qaSettings = null,
-        string? profilesRoot = null, bool developerCliOverride = false, ProfileProxyStatus? initialProxyStatus = null)
+        string? profilesRoot = null, bool developerCliOverride = false, ProfileProxyStatus? initialProxyStatus = null,
+        DeviceFingerprintProfile? deviceFingerprint = null)
     {
         if (profilePath is not null && bookmarkLease is not null)
         {
@@ -82,6 +85,7 @@ public sealed partial class MainForm : Form
                 ? ProfileProxyStatus.BrowserDefaults()
                 : ProfileProxyStatus.DeveloperCliOverride());
         standardQaSettings = qaSettings ?? new QaRegionalSettings();
+        standardDeviceFingerprint = deviceFingerprint;
         privacyLoadBlocksTabs = privacyWarning is not null;
         privacy = new(configuration);
         letterboxingAtStartup = configuration.LetterboxWebContent;

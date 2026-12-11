@@ -7,6 +7,7 @@ namespace AegisBrowser.Core;
 public sealed class ProfileRepository : IProfileRepository
 {
     public const int CurrentVersion = 1;
+    public const int CurrentSchemaVersion = 2;
     public const string DatabaseFileName = "profile-metadata.sqlite3";
     public const string BackupDirectoryName = "metadata-backups";
     private readonly string root;
@@ -47,7 +48,11 @@ public sealed class ProfileRepository : IProfileRepository
 
     public ProfileDefinition Create(ProfileDraft draft) => CreateConfigured(draft, new ProfileSettingsSnapshot(null, null), null);
 
-    public ProfileDefinition CreateConfigured(ProfileDraft draft, ProfileSettingsSnapshot settings, ProfileDefinition? source)
+    public ProfileDefinition CreateConfigured(
+        ProfileDraft draft,
+        ProfileSettingsSnapshot settings,
+        ProfileDefinition? source,
+        bool enableDeviceFingerprint = true)
     {
         ArgumentNullException.ThrowIfNull(draft);
         ArgumentNullException.ThrowIfNull(settings);
@@ -69,6 +74,9 @@ public sealed class ProfileRepository : IProfileRepository
             if (ReadBySlug(db, slug) is not null) throw new IOException("That browser profile already has metadata.");
             using var transaction = db.BeginTransaction();
             Insert(db, transaction, definition);
+            var existingFingerprints = ReadAllDeviceFingerprints(db, transaction);
+            var generatedFingerprint = DeviceFingerprintGenerator.CreateUnique(existingFingerprints, enabled: enableDeviceFingerprint);
+            UpsertDeviceFingerprintCore(db, transaction, definition.Id, generatedFingerprint, FormatTime(definition.UpdatedUtc));
             var directoryCreated = false;
             try
             {
@@ -109,13 +117,27 @@ public sealed class ProfileRepository : IProfileRepository
         {
             CheckProfilePath(slug, mustExist: true);
             var existing = ReadBySlug(db, slug);
-            if (existing is not null) return existing;
+            if (existing is not null)
+            {
+                if (ReadDeviceFingerprintCore(db, null, existing.Id) is null)
+                {
+                    using var ensureTx = db.BeginTransaction();
+                    var siblings = ReadAllDeviceFingerprints(db, ensureTx);
+                    var migratedFp = DeviceFingerprintGenerator.CreateUnique(siblings, enabled: false);
+                    UpsertDeviceFingerprintCore(db, ensureTx, existing.Id, migratedFp, FormatTime(DateTimeOffset.UtcNow));
+                    ensureTx.Commit();
+                }
+                return existing;
+            }
 
             // A consistent, validated snapshot is required before importing a legacy directory.
             BackupBeforeMigration(db);
             var definition = NewDefinition(slug);
             using var transaction = db.BeginTransaction();
             Insert(db, transaction, definition);
+            var existingFingerprints = ReadAllDeviceFingerprints(db, transaction);
+            var legacyFingerprint = DeviceFingerprintGenerator.CreateUnique(existingFingerprints, enabled: false);
+            UpsertDeviceFingerprintCore(db, transaction, definition.Id, legacyFingerprint, FormatTime(definition.UpdatedUtc));
             transaction.Commit();
             return definition;
         });
@@ -198,6 +220,82 @@ public sealed class ProfileRepository : IProfileRepository
         });
     }
 
+    public DeviceFingerprintProfile? GetDeviceFingerprint(Guid profileId)
+    {
+        if (profileId == Guid.Empty) throw new ArgumentException("A profile ID is required.", nameof(profileId));
+        if (!Directory.Exists(root)) return null;
+        CheckNotLink(root);
+        if (!Exists(DatabasePath)) return null;
+        return WithStore(db => ReadDeviceFingerprintCore(db, null, profileId));
+    }
+
+    public DeviceFingerprintProfile? GetDeviceFingerprintBySlug(string slug)
+    {
+        slug = NormalizeSlug(slug);
+        if (!Directory.Exists(root)) return null;
+        CheckNotLink(root);
+        if (!Exists(DatabasePath)) return null;
+        return WithStore(db =>
+        {
+            var profile = ReadBySlug(db, slug);
+            return profile is null ? null : ReadDeviceFingerprintCore(db, null, profile.Id);
+        });
+    }
+
+    public DeviceFingerprintProfile SaveDeviceFingerprint(ProfileDefinition expected, DeviceFingerprintProfile fingerprint)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(fingerprint);
+        fingerprint.Validate();
+        return WithStore(db =>
+        {
+            var current = ReadBySlug(db, expected.Slug);
+            if (current is null || !MatchesSnapshot(current, expected))
+                throw new IOException("Profile metadata changed; reload it before saving device profile settings.");
+            using var tx = db.BeginTransaction();
+            UpsertDeviceFingerprintCore(db, tx, current.Id, fingerprint, FormatTime(DateTimeOffset.UtcNow));
+            tx.Commit();
+            return fingerprint;
+        });
+    }
+
+    public DeviceFingerprintProfile SetDeviceFingerprintEnabled(ProfileDefinition expected, bool enabled)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        return WithStore(db =>
+        {
+            var current = ReadBySlug(db, expected.Slug);
+            if (current is null || !MatchesSnapshot(current, expected))
+                throw new IOException("Profile metadata changed; reload it before saving device profile settings.");
+            using var tx = db.BeginTransaction();
+            var existing = ReadDeviceFingerprintCore(db, tx, current.Id);
+            var updated = existing is not null
+                ? existing with { Enabled = enabled }
+                : DeviceFingerprintGenerator.CreateUnique(ReadAllDeviceFingerprints(db, tx), enabled: enabled);
+            UpsertDeviceFingerprintCore(db, tx, current.Id, updated, FormatTime(DateTimeOffset.UtcNow));
+            tx.Commit();
+            return updated;
+        });
+    }
+
+    public DeviceFingerprintProfile RegenerateDeviceFingerprint(ProfileDefinition expected, bool enabled = true)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        return WithStore(db =>
+        {
+            var current = ReadBySlug(db, expected.Slug);
+            if (current is null || !MatchesSnapshot(current, expected))
+                throw new IOException("Profile metadata changed; reload it before regenerating the device profile.");
+            using var tx = db.BeginTransaction();
+            var previous = ReadDeviceFingerprintCore(db, tx, current.Id);
+            var siblings = ReadAllDeviceFingerprints(db, tx, excludeProfileId: current.Id);
+            var regenerated = DeviceFingerprintGenerator.CreateUnique(siblings, enabled: enabled, avoidPrevious: previous);
+            UpsertDeviceFingerprintCore(db, tx, current.Id, regenerated, FormatTime(DateTimeOffset.UtcNow));
+            tx.Commit();
+            return regenerated;
+        });
+    }
+
     private T WithStore<T>(Func<SqliteConnection, T> action)
     {
         if (Exists(root)) CheckNotLink(root);
@@ -214,6 +312,7 @@ public sealed class ProfileRepository : IProfileRepository
             ValidateDatabase(db);
             // Enable WAL only after checking the version, so a newer database is never changed.
             Execute(db, null, "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
+            MigrateSchemaIfNeeded(db);
             return action(db);
         }
         catch (SqliteException ex)
@@ -244,7 +343,14 @@ public sealed class ProfileRepository : IProfileRepository
                     CREATE TABLE folders (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL COLLATE NOCASE UNIQUE);
                     CREATE TABLE profile_tags (profile_id TEXT NOT NULL REFERENCES profiles(id), tag_id TEXT NOT NULL REFERENCES tags(id), PRIMARY KEY(profile_id, tag_id));
                     CREATE TABLE profile_folders (profile_id TEXT NOT NULL REFERENCES profiles(id), folder_id TEXT NOT NULL REFERENCES folders(id), PRIMARY KEY(profile_id, folder_id));
-                    PRAGMA user_version=1;
+                    CREATE TABLE profile_device_fingerprints (
+                        profile_id TEXT PRIMARY KEY NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                        enabled INTEGER NOT NULL,
+                        profile_seed TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        updated_utc TEXT NOT NULL
+                    );
+                    PRAGMA user_version=2;
                     """);
                 tx.Commit();
                 ValidateDatabase(db);
@@ -252,6 +358,44 @@ public sealed class ProfileRepository : IProfileRepository
             File.Move(temporary, DatabasePath); // Never overwrite an existing database.
         }
         finally { if (ownsTemporary && File.Exists(temporary)) File.Delete(temporary); }
+    }
+
+    private void MigrateSchemaIfNeeded(SqliteConnection db)
+    {
+        var version = Convert.ToInt64(Scalar(db, "PRAGMA user_version"), CultureInfo.InvariantCulture);
+        if (version >= CurrentSchemaVersion) return;
+        if (version == 1)
+        {
+            BackupBeforeMigration(db);
+            using var tx = db.BeginTransaction();
+            Execute(db, tx, """
+                CREATE TABLE IF NOT EXISTS profile_device_fingerprints (
+                    profile_id TEXT PRIMARY KEY NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    enabled INTEGER NOT NULL,
+                    profile_seed TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
+                );
+                """);
+            var existingIds = new List<Guid>();
+            using (var listCmd = Command(db, tx, "SELECT id FROM profiles ORDER BY created_utc, slug COLLATE NOCASE"))
+            using (var reader = listCmd.ExecuteReader())
+            {
+                while (reader.Read())
+                    existingIds.Add(Guid.Parse(reader.GetString(0)));
+            }
+            var assigned = new List<DeviceFingerprintProfile>(existingIds.Count);
+            var now = FormatTime(DateTimeOffset.UtcNow);
+            foreach (var id in existingIds)
+            {
+                var fp = DeviceFingerprintGenerator.CreateUnique(assigned, enabled: false);
+                assigned.Add(fp);
+                UpsertDeviceFingerprintCore(db, tx, id, fp, now);
+            }
+            Execute(db, tx, "PRAGMA user_version=2;");
+            tx.Commit();
+            ValidateDatabase(db);
+        }
     }
 
     private void BackupBeforeMigration(SqliteConnection db)
@@ -283,7 +427,7 @@ public sealed class ProfileRepository : IProfileRepository
     private static void ValidateDatabase(SqliteConnection db)
     {
         var version = Convert.ToInt64(Scalar(db, "PRAGMA user_version"), CultureInfo.InvariantCulture);
-        if (version != CurrentVersion)
+        if (version is < 1 or > CurrentSchemaVersion)
             throw new IOException($"Unsupported profile metadata version {version}; the database was not modified. Restore a compatible version or update Aegis Browser.");
         if (!string.Equals(Convert.ToString(Scalar(db, "PRAGMA quick_check"), CultureInfo.InvariantCulture), "ok", StringComparison.Ordinal))
             throw new IOException("Profile metadata failed its integrity check; the database was not modified.");
@@ -295,6 +439,75 @@ public sealed class ProfileRepository : IProfileRepository
         _ = Scalar(db, "SELECT COUNT(*) FROM folders");
         _ = Scalar(db, "SELECT COUNT(*) FROM profile_tags");
         _ = Scalar(db, "SELECT COUNT(*) FROM profile_folders");
+        if (version >= 2)
+            _ = Scalar(db, "SELECT COUNT(*) FROM profile_device_fingerprints");
+    }
+
+    private static DeviceFingerprintProfile? ReadDeviceFingerprintCore(SqliteConnection db, SqliteTransaction? tx, Guid profileId)
+    {
+        using var cmd = Command(db, tx, "SELECT enabled, profile_seed, payload_json FROM profile_device_fingerprints WHERE profile_id=$id");
+        cmd.Parameters.AddWithValue("$id", profileId.ToString("D"));
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+        try
+        {
+            var enabled = reader.GetInt64(0) != 0;
+            var seed = reader.GetString(1);
+            var json = reader.GetString(2);
+            var parsed = DeviceFingerprintGenerator.Deserialize(json);
+            if (!string.Equals(parsed.ProfileSeed, seed, StringComparison.Ordinal))
+                throw new InvalidDataException("Device fingerprint seed mismatch.");
+            return parsed with { Enabled = enabled };
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidDataException or System.Text.Json.JsonException or FormatException or InvalidCastException)
+        {
+            throw new IOException("Device fingerprint metadata is malformed; the database was preserved.", ex);
+        }
+    }
+
+    private static IReadOnlyList<DeviceFingerprintProfile> ReadAllDeviceFingerprints(
+        SqliteConnection db,
+        SqliteTransaction? tx,
+        Guid? excludeProfileId = null)
+    {
+        using var cmd = Command(db, tx, "SELECT profile_id, enabled, profile_seed, payload_json FROM profile_device_fingerprints");
+        using var reader = cmd.ExecuteReader();
+        var list = new List<DeviceFingerprintProfile>();
+        while (reader.Read())
+        {
+            var id = Guid.Parse(reader.GetString(0));
+            if (excludeProfileId == id) continue;
+            var enabled = reader.GetInt64(1) != 0;
+            var json = reader.GetString(3);
+            var parsed = DeviceFingerprintGenerator.Deserialize(json) with { Enabled = enabled };
+            list.Add(parsed);
+        }
+        return list;
+    }
+
+    private static void UpsertDeviceFingerprintCore(
+        SqliteConnection db,
+        SqliteTransaction tx,
+        Guid profileId,
+        DeviceFingerprintProfile fingerprint,
+        string updatedUtc)
+    {
+        var json = DeviceFingerprintGenerator.Serialize(fingerprint);
+        using var cmd = Command(db, tx, """
+            INSERT INTO profile_device_fingerprints (profile_id, enabled, profile_seed, payload_json, updated_utc)
+            VALUES ($id, $enabled, $seed, $json, $updated)
+            ON CONFLICT(profile_id) DO UPDATE SET
+                enabled=$enabled,
+                profile_seed=$seed,
+                payload_json=$json,
+                updated_utc=$updated;
+            """);
+        cmd.Parameters.AddWithValue("$id", profileId.ToString("D"));
+        cmd.Parameters.AddWithValue("$enabled", fingerprint.Enabled ? 1 : 0);
+        cmd.Parameters.AddWithValue("$seed", fingerprint.ProfileSeed);
+        cmd.Parameters.AddWithValue("$json", json);
+        cmd.Parameters.AddWithValue("$updated", updatedUtc);
+        cmd.ExecuteNonQuery();
     }
 
     private static ProfileDefinition? ReadBySlug(SqliteConnection db, string slug)

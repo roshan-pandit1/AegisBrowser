@@ -19,6 +19,7 @@ internal sealed class WebView2StandardTab : IDisposable
     private readonly Func<ProfileProxyStatus> getProxyStatus;
     private readonly PrivacyConfiguration startupConfiguration;
     private readonly QaRegionalSettings qaSettings;
+    private readonly DeviceFingerprintProfile? deviceFingerprint;
     private readonly Action<string> reportStatus;
     private readonly Action<string> onCommittedUrl;
     private readonly Action<string> onTitleUpdated;
@@ -57,6 +58,7 @@ internal sealed class WebView2StandardTab : IDisposable
         Func<ProfileProxyStatus> getProxyStatus,
         PrivacyConfiguration startupConfiguration,
         QaRegionalSettings qaSettings,
+        DeviceFingerprintProfile? deviceFingerprint,
         Action<string> reportStatus,
         Action<string> onCommittedUrl,
         Action<string> onTitleUpdated,
@@ -77,6 +79,7 @@ internal sealed class WebView2StandardTab : IDisposable
         this.getProxyStatus = getProxyStatus;
         this.startupConfiguration = startupConfiguration;
         this.qaSettings = qaSettings;
+        this.deviceFingerprint = deviceFingerprint;
         this.reportStatus = reportStatus;
         this.onCommittedUrl = onCommittedUrl;
         this.onTitleUpdated = onTitleUpdated;
@@ -119,12 +122,17 @@ internal sealed class WebView2StandardTab : IDisposable
 
         var webView = control.CoreWebView2;
         ConfigureSettingsAndPolicies(webView);
-        if (QaCdpProtocol.MainFrameOverrides(qaSettings).Count != 0)
-            regionalQa = await WebView2RegionalQa.ConfigureAsync(webView, qaSettings, () =>
-            {
-                reportStatus("Regional QA override failed; the view was closed.");
-                Dispose();
-            });
+        if (QaCdpProtocol.MainFrameOverrides(qaSettings, deviceFingerprint: deviceFingerprint).Count != 0)
+            regionalQa = await WebView2RegionalQa.ConfigureAsync(
+                webView,
+                qaSettings,
+                () =>
+                {
+                    reportStatus("Profile regional or device isolation override failed; the view was closed.");
+                    Dispose();
+                },
+                deviceFingerprint: deviceFingerprint,
+                runtimeVersion: runtimeVersion);
         if (closing || disposed || control.IsDisposed)
         {
             regionalQa?.Dispose();

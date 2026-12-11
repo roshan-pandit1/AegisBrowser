@@ -43,7 +43,9 @@ internal static class Program
             ProfileRepository.CheckSafeProfilePath(root, profile);
             lease = new ProfileLease(path);
             ProfileSettingsTransactions.EnsureNoPending(root, profile);
-            var definition = new ProfileRepository(root).GetOrMigrate(profile, lease);
+            var profileRepository = new ProfileRepository(root);
+            var definition = profileRepository.GetOrMigrate(profile, lease);
+            var deviceFingerprint = profileRepository.GetDeviceFingerprint(definition.Id);
             var proxyRepository = new ProxyRepository(root);
             proxyRepository.EnsureRuntimeReady(definition, lease);
             _ = new PrivacySettingsStore(path, requireExistingDirectory: true).Load();
@@ -90,7 +92,8 @@ internal static class Program
 
                 using var webViewWindow = new MainForm(profile, path, webView2Folder, lease, runtime.Version!,
                     selection.CompatibilityPreset, gateway, qaSettings,
-                    profilesRoot: root, developerCliOverride: developerCliOverride, initialProxyStatus: initialProxyStatus);
+                    profilesRoot: root, developerCliOverride: developerCliOverride, initialProxyStatus: initialProxyStatus,
+                    deviceFingerprint: deviceFingerprint);
                 Application.Run(webViewWindow);
             }
             finally { if (gateway is not null) gateway.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
