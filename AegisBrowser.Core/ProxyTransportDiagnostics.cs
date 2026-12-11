@@ -1,7 +1,11 @@
+using System.Buffers.Text;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
-using System.Net.Http;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -13,7 +17,7 @@ public enum ProxyTransportOutcome
     TimedOut, TlsFailed, EndpointOrProxyFailed, Unsupported, Inconclusive, Canceled
 }
 
-/// <summary>A .NET transport observation, never a claim about the active Chromium route.</summary>
+/// <summary>A .NET transport observation, never a claim about OS containment.</summary>
 public sealed record ProxyTransportResult(ProxyProtocol Protocol, ProxyTransportOutcome Outcome, DateTimeOffset TestedUtc,
     TimeSpan Elapsed, string? ReportedIp, string Detail);
 
@@ -22,10 +26,12 @@ public interface IProxyTransportTester
     Task<ProxyTransportResult> TestAsync(ProxyDraft draft, ProxyCredentials? credentials, string endpoint, CancellationToken cancellation);
 }
 
-/// <summary>Opt-in preflight using a fixed proxy, standard TLS and no browser state.</summary>
+/// <summary>Opt-in preflight testing HTTP, HTTPS and SOCKS5h proxy endpoints directly and reporting exact HTTP/SOCKS status.</summary>
 public sealed class ProxyTransportTester : IProxyTransportTester
 {
     private const int MaxResponseBytes = 4096;
+    private const int MaxHeaderBytes = 16 * 1024;
+    private const int MaxHeaderLines = 64;
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private readonly TimeSpan timeout;
 
@@ -43,76 +49,188 @@ public sealed class ProxyTransportTester : IProxyTransportTester
         var timer = Stopwatch.StartNew();
         ProxyTransportResult Finish(ProxyTransportOutcome outcome, string detail, string? ip = null) =>
             new(draft.Protocol, outcome, DateTimeOffset.UtcNow, timer.Elapsed, ip, detail);
+
         if (draft.Protocol == ProxyProtocol.Direct)
             return Finish(ProxyTransportOutcome.Unsupported, "Browser-default networking is not tested by this proxy preflight.");
-        if (draft.Protocol == ProxyProtocol.Socks5 && draft.AuthenticationRequired)
-            return Finish(ProxyTransportOutcome.Unsupported, "SOCKS5 authentication is not supported by the documented Chromium implementation.");
         if (draft.AuthenticationRequired && credentials is null)
-            return Finish(ProxyTransportOutcome.MissingCredentials, "The saved proxy credentials are unavailable.");
-        if (!draft.AuthenticationRequired && credentials is not null) throw new ArgumentException("Credentials were supplied for an unauthenticated proxy.");
-        var proxyUri = new UriBuilder(draft.Protocol switch
-        {
-            ProxyProtocol.Http => "http", ProxyProtocol.Https => "https", ProxyProtocol.Socks5 => "socks5",
-            _ => throw new ArgumentException("Unsupported proxy protocol.")
-        }, draft.Host, draft.Port).Uri;
-        if (string.Equals(proxyUri.Host, destination.Host, StringComparison.OrdinalIgnoreCase) && proxyUri.Port == destination.Port)
+            return Finish(ProxyTransportOutcome.MissingCredentials, "The proxy credentials are unavailable.");
+        if (!draft.AuthenticationRequired && credentials is not null)
+            throw new ArgumentException("Credentials were supplied for an unauthenticated proxy.");
+        if (credentials is not null)
+            ProxyValidation.ValidateCredentialsForProtocol(draft.Protocol, credentials);
+
+        var destinationHost = destination.IdnHost.Trim('[', ']');
+        if (string.Equals(draft.Host, destinationHost, StringComparison.OrdinalIgnoreCase) && draft.Port == destination.Port)
             throw new ArgumentException("The diagnostic endpoint must differ from the proxy endpoint.");
-        var proxy = new FixedProxy(proxyUri, credentials is null ? null : new NetworkCredential(credentials.Username, credentials.Password));
-        using var handler = new HttpClientHandler
-        {
-            UseProxy = true, Proxy = proxy, UseCookies = false, AllowAutoRedirect = false,
-            UseDefaultCredentials = false, Credentials = null, PreAuthenticate = false,
-            AutomaticDecompression = DecompressionMethods.None, MaxResponseHeadersLength = 16
-        };
-        using var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
-        using var request = new HttpRequestMessage(HttpMethod.Get, destination)
-        { Version = HttpVersion.Version11, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
-        request.Headers.ConnectionClose = true;
-        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellation); bounded.CancelAfter(timeout);
+
+        if (cancellation.IsCancellationRequested)
+            return Finish(ProxyTransportOutcome.Canceled, "The diagnostic was canceled.");
+
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        bounded.CancelAfter(timeout);
+
         try
         {
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, bounded.Token).ConfigureAwait(false);
-            if (response.StatusCode == HttpStatusCode.ProxyAuthenticationRequired)
-                return Finish(ProxyTransportOutcome.AuthenticationFailed, "The proxy rejected authentication.");
-            if (!response.IsSuccessStatusCode)
-                return Finish(ProxyTransportOutcome.EndpointOrProxyFailed, "The endpoint or proxy returned HTTP " + (int)response.StatusCode + ".");
-            if (response.Content.Headers.ContentLength > MaxResponseBytes)
-                return Finish(ProxyTransportOutcome.Inconclusive, "The diagnostic response exceeded the size limit.");
-            await using var stream = await response.Content.ReadAsStreamAsync(bounded.Token).ConfigureAwait(false);
-            var buffer = new byte[MaxResponseBytes + 1]; var length = 0;
-            while (length < buffer.Length)
+            var proxyAddress = await ResolveProxyAddressAsync(draft.Host, bounded.Token).ConfigureAwait(false);
+            using var tcp = new TcpClient(proxyAddress.AddressFamily);
+            await tcp.ConnectAsync(proxyAddress, draft.Port, bounded.Token).ConfigureAwait(false);
+            using var proxyTls = draft.Protocol == ProxyProtocol.Https ? new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false) : null;
+            if (proxyTls is not null)
             {
-                var read = await stream.ReadAsync(buffer.AsMemory(length, buffer.Length - length), bounded.Token).ConfigureAwait(false);
-                if (read == 0) break;
-                length += read;
+                await proxyTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = draft.Host
+                }, bounded.Token).ConfigureAwait(false);
             }
-            if (length > MaxResponseBytes) return Finish(ProxyTransportOutcome.Inconclusive, "The diagnostic response exceeded the size limit.");
-            var ip = ParseReportedIp(buffer.AsSpan(0, length));
-            return Finish(ProxyTransportOutcome.Connected, ip is null
-                ? "The .NET transport received a successful proxied response; no valid IP address was reported."
-                : "The .NET transport received a successful proxied response that reported an IP address.", ip);
+            Stream proxyStream = proxyTls is null ? tcp.GetStream() : proxyTls;
+
+            if (draft.Protocol == ProxyProtocol.Socks5)
+            {
+                var socksHandshake = await NegotiateSocks5ConnectAsync(proxyStream, destinationHost, destination.Port, credentials, bounded.Token).ConfigureAwait(false);
+                if (socksHandshake.Outcome != ProxyTransportOutcome.Connected)
+                    return Finish(socksHandshake.Outcome, socksHandshake.Detail);
+
+                using var targetTls = destination.Scheme == Uri.UriSchemeHttps
+                    ? new SslStream(proxyStream, leaveInnerStreamOpen: false)
+                    : null;
+                if (targetTls is not null)
+                {
+                    await targetTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                    {
+                        TargetHost = destinationHost
+                    }, bounded.Token).ConfigureAwait(false);
+                }
+                Stream targetStream = targetTls is null ? proxyStream : targetTls;
+                var originRequest = Encoding.ASCII.GetBytes(
+                    $"GET {destination.PathAndQuery} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nConnection: close\r\n\r\n");
+                await targetStream.WriteAsync(originRequest, bounded.Token).ConfigureAwait(false);
+                return await ReadDiagnosticHttpResponseAsync(targetStream, "SOCKS5h 0x00 Succeeded; ", allow407AsProxyAuth: false, Finish, bounded.Token).ConfigureAwait(false);
+            }
+
+            if (destination.Scheme == Uri.UriSchemeHttp)
+            {
+                var baseRequest = $"GET {destination.AbsoluteUri} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nConnection: close\r\n\r\n";
+                var requestBytes = BuildHttpProxyRequest(baseRequest, credentials);
+                try { await proxyStream.WriteAsync(requestBytes, bounded.Token).ConfigureAwait(false); }
+                finally { CryptographicOperations.ZeroMemory(requestBytes); }
+                return await ReadDiagnosticHttpResponseAsync(proxyStream, "", allow407AsProxyAuth: true, Finish, bounded.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                var authority = AuthorityWithPort(destination);
+                var connectRequest = $"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n";
+                var connectBytes = BuildHttpProxyRequest(connectRequest, credentials);
+                try { await proxyStream.WriteAsync(connectBytes, bounded.Token).ConfigureAwait(false); }
+                finally { CryptographicOperations.ZeroMemory(connectBytes); }
+
+                var connectHeader = await ReadHttpHeaderAsync(proxyStream, bounded.Token).ConfigureAwait(false);
+                var (connectStatus, connectStatusText, _, _) = ParseHttpResponseHeader(connectHeader);
+                if (connectStatus == 407)
+                    return Finish(ProxyTransportOutcome.AuthenticationFailed, $"HTTP {connectStatusText} (CONNECT).");
+                if (connectStatus is < 200 or > 299)
+                    return Finish(ProxyTransportOutcome.EndpointOrProxyFailed, $"HTTP {connectStatusText} (CONNECT).");
+
+                using var targetTls = new SslStream(proxyStream, leaveInnerStreamOpen: false);
+                await targetTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = destinationHost
+                }, bounded.Token).ConfigureAwait(false);
+
+                var originRequest = Encoding.ASCII.GetBytes(
+                    $"GET {destination.PathAndQuery} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nConnection: close\r\n\r\n");
+                await targetTls.WriteAsync(originRequest, bounded.Token).ConfigureAwait(false);
+                return await ReadDiagnosticHttpResponseAsync(targetTls, $"CONNECT {connectStatusText}; ", allow407AsProxyAuth: false, Finish, bounded.Token).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         { return Finish(ProxyTransportOutcome.Canceled, "The diagnostic was canceled."); }
         catch (OperationCanceledException)
         { return Finish(ProxyTransportOutcome.TimedOut, "The diagnostic timed out; the proxy or endpoint may be unavailable."); }
-        catch (HttpRequestException ex)
+        catch (ProxyDnsResolutionException)
+        { return Finish(ProxyTransportOutcome.NameResolutionFailed, "Proxy DNS name resolution failed."); }
+        catch (AuthenticationException)
+        { return Finish(ProxyTransportOutcome.TlsFailed, "A TLS handshake with the proxy or endpoint failed certificate validation."); }
+        catch (SocketException ex)
+        { return Finish(ProxyTransportOutcome.ConnectionFailed, $"Connection to proxy or endpoint failed ({ex.SocketErrorCode})."); }
+        catch (IOException)
+        { return Finish(ProxyTransportOutcome.Inconclusive, "The transport ended without a complete HTTP/SOCKS response."); }
+        catch (NotSupportedException)
+        { return Finish(ProxyTransportOutcome.Unsupported, "This proxy transport is unavailable."); }
+    }
+
+    /// <summary>
+    /// Tests the proxy endpoint and authentication directly when no external diagnostic URL is supplied.
+    /// Uses SOCKS5h greeting/auth for SOCKS5h, or an RFC 2606 .invalid HEAD probe for HTTP/HTTPS proxies.
+    /// </summary>
+    public async Task<ProxyTransportResult> TestProxyHandshakeAsync(ProxyDraft draft, ProxyCredentials? credentials, CancellationToken cancellation)
+    {
+        ProxyValidation.Validate(draft);
+        var timer = Stopwatch.StartNew();
+        ProxyTransportResult Finish(ProxyTransportOutcome outcome, string detail) =>
+            new(draft.Protocol, outcome, DateTimeOffset.UtcNow, timer.Elapsed, null, detail);
+
+        if (draft.Protocol == ProxyProtocol.Direct)
+            return Finish(ProxyTransportOutcome.Unsupported, "Select HTTP, HTTPS, or SOCKS5h to test a proxy endpoint.");
+        if (draft.AuthenticationRequired && credentials is null)
+            return Finish(ProxyTransportOutcome.MissingCredentials, "The proxy credentials are unavailable.");
+        if (!draft.AuthenticationRequired && credentials is not null)
+            throw new ArgumentException("Credentials were supplied for an unauthenticated proxy.");
+        if (credentials is not null)
+            ProxyValidation.ValidateCredentialsForProtocol(draft.Protocol, credentials);
+        if (cancellation.IsCancellationRequested)
+            return Finish(ProxyTransportOutcome.Canceled, "The diagnostic was canceled.");
+
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        bounded.CancelAfter(timeout);
+
+        try
         {
-            if (ex.StatusCode == HttpStatusCode.ProxyAuthenticationRequired)
-                return Finish(ProxyTransportOutcome.AuthenticationFailed, "Proxy authentication failed or was rejected.");
-            return ex.HttpRequestError switch
+            var proxyAddress = await ResolveProxyAddressAsync(draft.Host, bounded.Token).ConfigureAwait(false);
+            using var tcp = new TcpClient(proxyAddress.AddressFamily);
+            await tcp.ConnectAsync(proxyAddress, draft.Port, bounded.Token).ConfigureAwait(false);
+            using var proxyTls = draft.Protocol == ProxyProtocol.Https ? new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false) : null;
+            if (proxyTls is not null)
             {
-                HttpRequestError.NameResolutionError => Finish(ProxyTransportOutcome.NameResolutionFailed, "Proxy or endpoint name resolution failed."),
-                HttpRequestError.ConnectionError => Finish(ProxyTransportOutcome.ConnectionFailed, "A connection to the proxy or endpoint failed."),
-                HttpRequestError.SecureConnectionError => Finish(ProxyTransportOutcome.TlsFailed, "A TLS handshake with the proxy or endpoint failed."),
-                HttpRequestError.UserAuthenticationError => Finish(ProxyTransportOutcome.EndpointOrProxyFailed, "Authentication at the proxy or endpoint could not be completed."),
-                HttpRequestError.ProxyTunnelError => Finish(ProxyTransportOutcome.EndpointOrProxyFailed, "The proxy tunnel could not be established."),
-                _ => Finish(ProxyTransportOutcome.Inconclusive, "The transport test failed without a definitive diagnosis.")
-            };
+                await proxyTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = draft.Host
+                }, bounded.Token).ConfigureAwait(false);
+            }
+            Stream proxyStream = proxyTls is null ? tcp.GetStream() : proxyTls;
+
+            if (draft.Protocol == ProxyProtocol.Socks5)
+            {
+                var authResult = await NegotiateSocks5AuthOnlyAsync(proxyStream, credentials, bounded.Token).ConfigureAwait(false);
+                return Finish(authResult.Outcome, authResult.Detail);
+            }
+
+            const string probeRequest = "HEAD http://aegis-proxy-probe.invalid/ HTTP/1.1\r\nHost: aegis-proxy-probe.invalid\r\nConnection: close\r\n\r\n";
+            var requestBytes = BuildHttpProxyRequest(probeRequest, credentials);
+            try { await proxyStream.WriteAsync(requestBytes, bounded.Token).ConfigureAwait(false); }
+            finally { CryptographicOperations.ZeroMemory(requestBytes); }
+
+            var header = await ReadHttpHeaderAsync(proxyStream, bounded.Token).ConfigureAwait(false);
+            var (status, statusText, _, _) = ParseHttpResponseHeader(header);
+            if (status == 407)
+                return Finish(ProxyTransportOutcome.AuthenticationFailed, $"HTTP {statusText}.");
+            if (status is >= 200 and <= 299)
+                return Finish(ProxyTransportOutcome.Connected, $"HTTP {statusText}.");
+            if (status is 502 or 503 or 504)
+                return Finish(ProxyTransportOutcome.Connected, $"Proxy reachable (HTTP {statusText} for reserved .invalid probe; enter a Diagnostic URL to test 200 OK forwarding).");
+            return Finish(ProxyTransportOutcome.EndpointOrProxyFailed, $"HTTP {statusText}.");
         }
-        catch (SocketException) { return Finish(ProxyTransportOutcome.ConnectionFailed, "A connection to the proxy or endpoint failed."); }
-        catch (IOException) { return Finish(ProxyTransportOutcome.Inconclusive, "The transport ended without a definitive diagnosis."); }
-        catch (NotSupportedException) { return Finish(ProxyTransportOutcome.Unsupported, "This .NET proxy transport is unavailable."); }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        { return Finish(ProxyTransportOutcome.Canceled, "The diagnostic was canceled."); }
+        catch (OperationCanceledException)
+        { return Finish(ProxyTransportOutcome.TimedOut, "The diagnostic timed out; the proxy may be unavailable."); }
+        catch (ProxyDnsResolutionException)
+        { return Finish(ProxyTransportOutcome.NameResolutionFailed, "Proxy DNS name resolution failed."); }
+        catch (AuthenticationException)
+        { return Finish(ProxyTransportOutcome.TlsFailed, "TLS handshake with HTTPS proxy failed certificate validation."); }
+        catch (SocketException ex)
+        { return Finish(ProxyTransportOutcome.ConnectionFailed, $"Connection to proxy failed ({ex.SocketErrorCode})."); }
+        catch (IOException)
+        { return Finish(ProxyTransportOutcome.Inconclusive, "The proxy closed the connection without a valid HTTP/SOCKS response."); }
     }
 
     public static Uri ValidateEndpoint(string endpoint)
@@ -124,6 +242,328 @@ public sealed class ProxyTransportTester : IProxyTransportTester
             throw new ArgumentException("Use an HTTPS diagnostic URL without credentials, query or fragment; HTTP is allowed only for loopback fixtures.");
         return uri;
     }
+
+    private sealed class ProxyDnsResolutionException : Exception;
+
+    private static async Task<IPAddress> ResolveProxyAddressAsync(string host, CancellationToken token)
+    {
+        if (IPAddress.TryParse(host, out var literal)) return literal;
+        try
+        {
+            var addresses = await Dns.GetHostAddressesAsync(host, token).ConfigureAwait(false);
+            var selected = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
+                ?? addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetworkV6);
+            return selected ?? throw new ProxyDnsResolutionException();
+        }
+        catch (SocketException)
+        {
+            throw new ProxyDnsResolutionException();
+        }
+    }
+
+    private static byte[] BuildHttpProxyRequest(string requestWithoutAuth, ProxyCredentials? credentials)
+    {
+        var header = Encoding.ASCII.GetBytes(requestWithoutAuth);
+        if (credentials is null) return header;
+        var userBytes = Utf8.GetBytes(credentials.Username);
+        var passBytes = Utf8.GetBytes(credentials.Password);
+        var raw = new byte[userBytes.Length + 1 + passBytes.Length];
+        try
+        {
+            userBytes.CopyTo(raw, 0);
+            raw[userBytes.Length] = (byte)':';
+            passBytes.CopyTo(raw, userBytes.Length + 1);
+            var prefix = "Proxy-Authorization: Basic "u8;
+            var encodedLength = Base64.GetMaxEncodedToUtf8Length(raw.Length);
+            var output = new byte[header.Length + prefix.Length + encodedLength + 2];
+            header.AsSpan(0, header.Length - 2).CopyTo(output);
+            prefix.CopyTo(output.AsSpan(header.Length - 2));
+            var status = Base64.EncodeToUtf8(raw, output.AsSpan(header.Length - 2 + prefix.Length, encodedLength), out var consumed, out var written);
+            if (status != System.Buffers.OperationStatus.Done || consumed != raw.Length || written != encodedLength)
+            {
+                CryptographicOperations.ZeroMemory(output);
+                throw new InvalidOperationException("Failed to encode proxy credentials.");
+            }
+            "\r\n\r\n"u8.CopyTo(output.AsSpan(header.Length - 2 + prefix.Length + written));
+            return output;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(userBytes);
+            CryptographicOperations.ZeroMemory(passBytes);
+            CryptographicOperations.ZeroMemory(raw);
+            CryptographicOperations.ZeroMemory(header);
+        }
+    }
+
+    private static async Task<(ProxyTransportOutcome Outcome, string Detail)> NegotiateSocks5AuthOnlyAsync(
+        Stream stream, ProxyCredentials? credentials, CancellationToken token)
+    {
+        var requiredMethod = credentials is null ? (byte)0x00 : (byte)0x02;
+        await stream.WriteAsync(new byte[] { 0x05, 0x01, requiredMethod }, token).ConfigureAwait(false);
+        var greetingReply = new byte[2];
+        await stream.ReadExactlyAsync(greetingReply, token).ConfigureAwait(false);
+        if (greetingReply[0] != 0x05)
+            return (ProxyTransportOutcome.EndpointOrProxyFailed, $"Invalid SOCKS version 0x{greetingReply[0]:X2}.");
+        if (greetingReply[1] == 0xFF)
+            return (ProxyTransportOutcome.AuthenticationFailed,
+                credentials is null
+                    ? "SOCKS5h status 0xFF (No Acceptable Methods — proxy authentication required)."
+                    : "SOCKS5h status 0xFF (proxy rejected username/password authentication method).");
+        if (greetingReply[1] != requiredMethod)
+            return (ProxyTransportOutcome.EndpointOrProxyFailed, $"Unexpected SOCKS5h method selection 0x{greetingReply[1]:X2}.");
+
+        if (credentials is not null)
+        {
+            var userBytes = Utf8.GetBytes(credentials.Username);
+            var passBytes = Utf8.GetBytes(credentials.Password);
+            var authFrame = new byte[3 + userBytes.Length + passBytes.Length];
+            try
+            {
+                authFrame[0] = 0x01;
+                authFrame[1] = (byte)userBytes.Length;
+                userBytes.CopyTo(authFrame, 2);
+                authFrame[2 + userBytes.Length] = (byte)passBytes.Length;
+                passBytes.CopyTo(authFrame, 3 + userBytes.Length);
+                await stream.WriteAsync(authFrame, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(userBytes);
+                CryptographicOperations.ZeroMemory(passBytes);
+                CryptographicOperations.ZeroMemory(authFrame);
+            }
+            var authReply = new byte[2];
+            await stream.ReadExactlyAsync(authReply, token).ConfigureAwait(false);
+            if (authReply[0] != 0x01)
+                return (ProxyTransportOutcome.EndpointOrProxyFailed, $"Invalid SOCKS5h RFC 1929 auth version 0x{authReply[0]:X2}.");
+            if (authReply[1] != 0x00)
+                return (ProxyTransportOutcome.AuthenticationFailed, $"SOCKS5h authentication failed (RFC 1929 status 0x{authReply[1]:X2} Rejected).");
+            return (ProxyTransportOutcome.Connected, "SOCKS5h 0x00 OK (authentication accepted; enter a Diagnostic URL to test target forwarding).");
+        }
+
+        return (ProxyTransportOutcome.Connected, "SOCKS5h 0x00 OK (handshake accepted; enter a Diagnostic URL to test target forwarding).");
+    }
+
+    private static async Task<(ProxyTransportOutcome Outcome, string Detail)> NegotiateSocks5ConnectAsync(
+        Stream stream, string destinationHost, int destinationPort, ProxyCredentials? credentials, CancellationToken token)
+    {
+        var auth = await NegotiateSocks5AuthOnlyAsync(stream, credentials, token).ConfigureAwait(false);
+        if (auth.Outcome != ProxyTransportOutcome.Connected) return auth;
+
+        var isIp = IPAddress.TryParse(destinationHost, out var ip);
+        byte[] addressBytes = isIp ? ip!.GetAddressBytes() : Encoding.ASCII.GetBytes(destinationHost);
+        if (!isIp && addressBytes.Length is < 1 or > 255)
+            throw new ArgumentException("Invalid SOCKS5h destination hostname length.");
+        var request = new byte[6 + addressBytes.Length + (isIp ? 0 : 1)];
+        request[0] = 0x05;
+        request[1] = 0x01;
+        request[2] = 0x00;
+        request[3] = !isIp ? (byte)0x03 : ip!.AddressFamily == AddressFamily.InterNetwork ? (byte)0x01 : (byte)0x04;
+        if (!isIp)
+        {
+            request[4] = (byte)addressBytes.Length;
+            addressBytes.CopyTo(request, 5);
+        }
+        else
+        {
+            addressBytes.CopyTo(request, 4);
+        }
+        request[^2] = (byte)(destinationPort >> 8);
+        request[^1] = (byte)destinationPort;
+        await stream.WriteAsync(request, token).ConfigureAwait(false);
+
+        var reply = new byte[4];
+        await stream.ReadExactlyAsync(reply, token).ConfigureAwait(false);
+        if (reply[0] != 0x05)
+            return (ProxyTransportOutcome.EndpointOrProxyFailed, $"Invalid SOCKS5h reply version 0x{reply[0]:X2}.");
+        if (reply[1] != 0x00)
+            return (ProxyTransportOutcome.EndpointOrProxyFailed, $"SOCKS5h CONNECT failed: 0x{reply[1]:X2} ({SocksReplyReason(reply[1])}).");
+
+        int addrLen = reply[3] switch
+        {
+            0x01 => 4,
+            0x04 => 16,
+            0x03 => await ReadSingleByteLengthAsync(stream, token).ConfigureAwait(false),
+            _ => throw new IOException("Unsupported SOCKS5h bind address type.")
+        };
+        var remainder = new byte[addrLen + 2];
+        await stream.ReadExactlyAsync(remainder, token).ConfigureAwait(false);
+        return (ProxyTransportOutcome.Connected, "SOCKS5h 0x00 Succeeded.");
+    }
+
+    private static async Task<int> ReadSingleByteLengthAsync(Stream stream, CancellationToken token)
+    {
+        var b = new byte[1];
+        await stream.ReadExactlyAsync(b, token).ConfigureAwait(false);
+        return b[0];
+    }
+
+    private static string SocksReplyReason(byte code) => code switch
+    {
+        0x00 => "Succeeded",
+        0x01 => "General SOCKS server failure",
+        0x02 => "Connection not allowed by ruleset",
+        0x03 => "Network unreachable",
+        0x04 => "Host unreachable",
+        0x05 => "Connection refused",
+        0x06 => "TTL expired",
+        0x07 => "Command not supported",
+        0x08 => "Address type not supported",
+        _ => "Unassigned error"
+    };
+
+    private static async Task<ProxyTransportResult> ReadDiagnosticHttpResponseAsync(
+        Stream stream,
+        string prefix,
+        bool allow407AsProxyAuth,
+        Func<ProxyTransportOutcome, string, string?, ProxyTransportResult> finish,
+        CancellationToken token)
+    {
+        string header;
+        int status;
+        string statusText;
+        long? contentLength;
+        bool chunked;
+        for (var interim = 0; ; interim++)
+        {
+            if (interim > 8) return finish(ProxyTransportOutcome.Inconclusive, "Too many informational HTTP responses.", null);
+            header = await ReadHttpHeaderAsync(stream, token).ConfigureAwait(false);
+            (status, statusText, contentLength, chunked) = ParseHttpResponseHeader(header);
+            if (status is >= 100 and < 200 && status != 101) continue;
+            break;
+        }
+
+        if (allow407AsProxyAuth && status == 407)
+            return finish(ProxyTransportOutcome.AuthenticationFailed, $"{prefix}HTTP {statusText}.", null);
+        if (status is < 200 or > 299)
+            return finish(ProxyTransportOutcome.EndpointOrProxyFailed, $"{prefix}HTTP {statusText}.", null);
+        if (contentLength > MaxResponseBytes)
+            return finish(ProxyTransportOutcome.Inconclusive, $"HTTP {statusText}, but the diagnostic response exceeded the size limit.", null);
+
+        var body = await ReadBoundedBodyAsync(stream, contentLength, chunked, token).ConfigureAwait(false);
+        if (body is null)
+            return finish(ProxyTransportOutcome.Inconclusive, $"HTTP {statusText}, but the diagnostic response exceeded the size limit.", null);
+
+        var ip = ParseReportedIp(body);
+        return finish(ProxyTransportOutcome.Connected, $"{prefix}HTTP {statusText}.", ip);
+    }
+
+    private static async Task<string> ReadHttpHeaderAsync(Stream stream, CancellationToken token)
+    {
+        var buffer = new byte[MaxHeaderBytes];
+        var single = new byte[1];
+        for (var count = 0; count < buffer.Length; count++)
+        {
+            if (await stream.ReadAsync(single, token).ConfigureAwait(false) != 1)
+                throw new IOException("Incomplete HTTP response header.");
+            buffer[count] = single[0];
+            if (count >= 3 && buffer[count - 3] == 13 && buffer[count - 2] == 10 && buffer[count - 1] == 13 && buffer[count] == 10)
+                return Encoding.Latin1.GetString(buffer, 0, count + 1);
+        }
+        throw new IOException("HTTP response header exceeded limit.");
+    }
+
+    private static (int StatusCode, string StatusText, long? ContentLength, bool Chunked) ParseHttpResponseHeader(string header)
+    {
+        var lines = header.Split("\r\n", StringSplitOptions.None);
+        if (lines.Length < 3 || lines.Length > MaxHeaderLines + 3)
+            throw new IOException("Invalid HTTP response header.");
+        var statusLine = lines[0];
+        var parts = statusLine.Split(' ', 3, StringSplitOptions.None);
+        if (parts.Length < 2 || parts[0] is not ("HTTP/1.0" or "HTTP/1.1") || parts[1].Length != 3 ||
+            parts[1].Any(c => !char.IsAsciiDigit(c)) || !int.TryParse(parts[1], CultureInfo.InvariantCulture, out var code) || code is < 100 or > 599)
+            throw new IOException("Invalid HTTP status line.");
+
+        var statusText = parts.Length == 3 && !string.IsNullOrWhiteSpace(parts[2])
+            ? $"{code} {SanitizeReasonPhrase(parts[2])}"
+            : code.ToString(CultureInfo.InvariantCulture);
+
+        long? contentLength = null;
+        var chunked = false;
+        foreach (var line in lines.Skip(1).Take(lines.Length - 3))
+        {
+            var colon = line.IndexOf(':');
+            if (colon <= 0) continue;
+            var name = line[..colon].Trim();
+            var value = line[(colon + 1)..].Trim();
+            if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+            {
+                if (long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed))
+                    contentLength = parsed;
+            }
+            else if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) &&
+                     value.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+            {
+                chunked = true;
+            }
+        }
+        return (code, statusText, contentLength, chunked);
+    }
+
+    private static string SanitizeReasonPhrase(string phrase)
+    {
+        var trimmed = phrase.Trim();
+        if (trimmed.Length > 80) trimmed = trimmed[..80];
+        return new string(trimmed.Where(c => c >= ' ' && c <= '~').ToArray());
+    }
+
+    private static async Task<byte[]?> ReadBoundedBodyAsync(Stream stream, long? contentLength, bool chunked, CancellationToken token)
+    {
+        if (chunked)
+        {
+            using var output = new MemoryStream();
+            while (true)
+            {
+                var sizeLine = await ReadCrlfLineAsync(stream, token).ConfigureAwait(false);
+                var semi = sizeLine.IndexOf(';');
+                var hex = semi >= 0 ? sizeLine[..semi].Trim() : sizeLine.Trim();
+                if (!int.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var chunkSize) || chunkSize < 0)
+                    throw new IOException("Invalid chunked diagnostic body.");
+                if (chunkSize == 0) return output.ToArray();
+                if (output.Length + chunkSize > MaxResponseBytes) return null;
+                var chunk = new byte[chunkSize];
+                await stream.ReadExactlyAsync(chunk, token).ConfigureAwait(false);
+                output.Write(chunk, 0, chunk.Length);
+                var crlf = new byte[2];
+                await stream.ReadExactlyAsync(crlf, token).ConfigureAwait(false);
+                if (crlf[0] != 13 || crlf[1] != 10) throw new IOException("Invalid chunk ending.");
+            }
+        }
+
+        if (contentLength is 0) return [];
+        var buffer = new byte[MaxResponseBytes + 1];
+        var length = 0;
+        var target = contentLength is long cl ? (int)Math.Min(cl, buffer.Length) : buffer.Length;
+        while (length < target)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(length, target - length), token).ConfigureAwait(false);
+            if (read == 0) break;
+            length += read;
+        }
+        if (length > MaxResponseBytes) return null;
+        return buffer.AsSpan(0, length).ToArray();
+    }
+
+    private static async Task<string> ReadCrlfLineAsync(Stream stream, CancellationToken token)
+    {
+        var bytes = new List<byte>(64);
+        var single = new byte[1];
+        while (bytes.Count < 1024)
+        {
+            await stream.ReadExactlyAsync(single, token).ConfigureAwait(false);
+            bytes.Add(single[0]);
+            if (bytes.Count >= 2 && bytes[^2] == 13 && bytes[^1] == 10)
+                return Encoding.ASCII.GetString(bytes.ToArray(), 0, bytes.Count - 2);
+        }
+        throw new IOException("Chunk header line too long.");
+    }
+
+    private static string FormatHostHeader(Uri uri) =>
+        uri.IsDefaultPort ? uri.Host : $"{uri.Host}:{uri.Port.ToString(CultureInfo.InvariantCulture)}";
+
+    private static string AuthorityWithPort(Uri uri) =>
+        $"{uri.Host}:{uri.Port.ToString(CultureInfo.InvariantCulture)}";
 
     private static string? ParseReportedIp(ReadOnlySpan<byte> bytes)
     {
@@ -138,12 +578,5 @@ public sealed class ProxyTransportTester : IProxyTransportTester
                 IPAddress.TryParse(values[0].Value.GetString(), out ip) ? ip.ToString() : null;
         }
         catch (Exception ex) when (ex is JsonException or DecoderFallbackException or ArgumentException) { return null; }
-    }
-
-    private sealed class FixedProxy(Uri address, ICredentials? credentials) : IWebProxy
-    {
-        public ICredentials? Credentials { get; set; } = credentials;
-        public Uri GetProxy(Uri destination) => address;
-        public bool IsBypassed(Uri host) => false;
     }
 }

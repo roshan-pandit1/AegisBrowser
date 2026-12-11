@@ -18,7 +18,29 @@ public interface IProxyRepository
     ProxyConfiguration Save(ProfileDefinition profile, ProfileLease lease, ProxyDraft draft, long expectedRevision);
 }
 
-public enum SavedProxyState { NotInspected, BrowserDefaults, RequiredDraft, NeedsRepair }
+public enum SavedProxyState { NotInspected, BrowserDefaults, StandardProxy, RequiredDraft, NeedsRepair }
+
+// Do not use a record: compiler-generated ToString must never expose credentials.
+public sealed class ProxyCredentials
+{
+    public ProxyCredentials(string username, string password)
+    {
+        if (string.IsNullOrEmpty(username) || username.Length > 512 || username.Any(char.IsControl) ||
+            string.IsNullOrEmpty(password) || password.Length > 4096 || password.Contains('\0'))
+            throw new ArgumentException("Invalid proxy credentials.");
+        Username = username; Password = password;
+    }
+    public string Username { get; }
+    public string Password { get; }
+    public override string ToString() => "[proxy credentials redacted]";
+}
+
+public interface IProxyCredentialVault
+{
+    Guid Store(Guid profileId, ProxyCredentials credentials);
+    ProxyCredentials Read(Guid profileId, Guid credentialId);
+    void Delete(Guid profileId, Guid credentialId);
+}
 
 public interface IProxyStatusProvider
 {
@@ -27,6 +49,49 @@ public interface IProxyStatusProvider
 
 public static class ProxyValidation
 {
+    private static readonly System.Text.UTF8Encoding StrictUtf8 = new(false, true);
+
+    public static void ValidateCredentialsForProtocol(ProxyProtocol protocol, ProxyCredentials credentials)
+    {
+        ArgumentNullException.ThrowIfNull(credentials);
+        byte[] userBytes;
+        byte[] passBytes;
+        try
+        {
+            userBytes = StrictUtf8.GetBytes(credentials.Username);
+            passBytes = StrictUtf8.GetBytes(credentials.Password);
+        }
+        catch (System.Text.EncoderFallbackException)
+        {
+            throw new ArgumentException("Invalid proxy credentials.");
+        }
+        try
+        {
+            if (protocol == ProxyProtocol.Socks5)
+            {
+                if (userBytes.Length is < 1 or > 255 || passBytes.Length is < 1 or > 255 ||
+                    userBytes.Any(b => b < 32 || b == 127) || passBytes.Any(b => b < 32 || b == 127))
+                    throw new ArgumentException("SOCKS5h credentials must each contain 1 to 255 printable UTF-8 bytes.");
+            }
+            else if (protocol is ProxyProtocol.Http or ProxyProtocol.Https)
+            {
+                if (userBytes.Length < 1 || passBytes.Length < 1 ||
+                    userBytes.Any(b => b < 32 || b == 127 || b == (byte)':') ||
+                    passBytes.Any(b => b < 32 || b == 127))
+                    throw new ArgumentException("HTTP proxy credentials cannot contain control characters or a colon in the username.");
+            }
+            else
+            {
+                throw new ArgumentException("Direct mode cannot use proxy credentials.");
+            }
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(userBytes);
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(passBytes);
+        }
+    }
+
     public static void Validate(ProxyDraft draft)
     {
         ArgumentNullException.ThrowIfNull(draft);

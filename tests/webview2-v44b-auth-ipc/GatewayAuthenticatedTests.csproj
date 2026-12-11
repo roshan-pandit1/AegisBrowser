@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../AegisBrowser.GatewayDev/GatewaySyntheticProtocol.cs" Link="GatewaySyntheticProtocol.cs" />
+    <Compile Include="../../AegisBrowser.GatewayDev/GatewayAuthenticatedIpc.cs" Link="GatewayAuthenticatedIpc.cs" />
+    <Compile Include="../../AegisBrowser.GatewayDev/GatewayAuthenticatedSupervisor.cs" Link="GatewayAuthenticatedSupervisor.cs" />
+  </ItemGroup>
+</Project>

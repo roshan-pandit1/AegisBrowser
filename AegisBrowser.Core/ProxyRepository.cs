@@ -47,7 +47,7 @@ public sealed class ProxyRepository : IProxyRepository, IProxyStatusProvider
                         var guarded = Exists(marker);
                         var saved = db is null ? null : Read(db, profile.Id);
                         states[profile.Id] = saved is not null && saved.Settings.Protocol != ProxyProtocol.Direct
-                            ? SavedProxyState.RequiredDraft
+                            ? (guarded ? SavedProxyState.StandardProxy : SavedProxyState.NeedsRepair)
                             : guarded ? SavedProxyState.NeedsRepair : SavedProxyState.BrowserDefaults;
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
@@ -125,8 +125,25 @@ public sealed class ProxyRepository : IProxyRepository, IProxyStatusProvider
         var configuration = Get(profile, lease); // Corruption or unsupported versions must fail closed.
         var marker = Marker(profile);
         RejectLink(marker);
-        if (Exists(marker) || (configuration is not null && configuration.Settings.Protocol != ProxyProtocol.Direct))
-            throw new IOException("This profile has a required or interrupted proxy configuration. Proxy networking is not available in this build; the profile was not started. Restore the configuration or explicitly select Direct in a compatible management tool.");
+        var guarded = Exists(marker);
+        if (configuration is null || configuration.Settings.Protocol == ProxyProtocol.Direct)
+        {
+            if (guarded)
+                throw new IOException("This profile has an interrupted proxy configuration guard. Restore the configuration or explicitly select Direct in Proxy Settings before starting.");
+            return;
+        }
+        if (!guarded)
+            throw new IOException("This profile has an incomplete proxy configuration guard. Re-save its proxy settings before starting.");
+        if (configuration.Settings.AuthenticationRequired)
+        {
+            if (configuration.Settings.CredentialId is not Guid credentialId || credentialId == Guid.Empty)
+                throw new IOException("Required proxy credentials are missing. Re-enter credentials in Proxy Settings before starting.");
+            if (OperatingSystem.IsWindows())
+            {
+                var credentials = new ProxyCredentialVault(root).Read(profile.Id, credentialId);
+                ProxyValidation.ValidateCredentialsForProtocol(configuration.Settings.Protocol, credentials);
+            }
+        }
     }
 
     // P2 transfer formats do not carry proxy policy. Refuse to create an apparently

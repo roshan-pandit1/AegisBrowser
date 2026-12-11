@@ -21,13 +21,14 @@ public sealed class PrivacySession
     public int RuleCount => Volatile.Read(ref state).Filter.RuleCount;
     public PrivacySession(PrivacyConfiguration? configuration = null)
     {
-        var config = configuration ?? new();
+        var config = (configuration ?? new()).Effective();
         PrivacySettingsStore.Validate(config);
         config = Copy(config);
         state = new(config, new(config));
     }
     public void Apply(PrivacyConfiguration configuration, Action<PrivacyConfiguration>? persist = null)
     {
+        configuration = configuration.Effective();
         PrivacySettingsStore.Validate(configuration);
         configuration = Copy(configuration);
         var next = new PolicyState(configuration, new(configuration));

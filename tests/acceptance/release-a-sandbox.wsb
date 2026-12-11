@@ -1,0 +1,14 @@
+<Configuration>
+  <VGpu>Enable</VGpu>
+  <Networking>Disable</Networking>
+  <MappedFolders>
+    <MappedFolder>
+      <HostFolder>C:\Users\rosha\AegisBrowser\artifacts\release-a-preview-unpacked\AegisBrowser</HostFolder>
+      <SandboxFolder>C:\Users\WDAGUtilityAccount\Desktop\AegisBrowser</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -NoExit -NoProfile -Command "Set-Location C:\Users\WDAGUtilityAccount\Desktop\AegisBrowser; Write-Host 'Run .\verification\verify-release-a-vm.ps1 -AppDirectory C:\Users\WDAGUtilityAccount\Desktop\AegisBrowser to generate the Release A evidence report on the Desktop.' -ForegroundColor Cyan"</Command>
+  </LogonCommand>
+</Configuration>

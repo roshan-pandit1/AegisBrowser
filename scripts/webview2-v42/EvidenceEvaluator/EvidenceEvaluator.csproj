@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../AegisBrowser.Core/WebView2Diagnostics.cs" Link="WebView2Diagnostics.cs" />
+    <Compile Include="../../../AegisBrowser.Core/WebView2Scenario.cs" Link="WebView2Scenario.cs" />
+  </ItemGroup>
+</Project>

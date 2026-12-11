@@ -68,6 +68,17 @@ internal static class ProxyBulkTests
             profiles.Update(second with { Notes = "changed elsewhere" }, second.Revision);
             Check(bulk.Apply(metadataPreview, proxy, CancellationToken.None)[0].Outcome == ProfileOperationOutcome.Failed,
                 "metadata revision change prevents stale batch update");
+
+            var updatedSecond = profiles.GetBySlug(second.Slug)!;
+            var listPreview = bulk.Preview([first, updatedSecond], CancellationToken.None);
+            var listPlan = ProxyBulkDrafts.BuildOneToOnePlan(
+                [first, updatedSecond],
+                "one.example:8080:u_one:p_one:colon\nsocks5h://u_two:p_two@two.example:1080",
+                listPreview);
+            var listApplied = bulk.ApplyOneToOne(listPreview, listPlan);
+            Check(listApplied.All(r => r.Outcome == ProfileOperationOutcome.Succeeded) &&
+                  editor.Load(first)?.Settings.CredentialId != editor.Load(updatedSecond)?.Settings.CredentialId,
+                "1-to-1 bulk assignment saves distinct DPAPI credentials per profile");
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
         Console.WriteLine($"PASS: {count} bulk proxy draft checks");

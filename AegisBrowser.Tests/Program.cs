@@ -2,6 +2,83 @@ using AegisBrowser.Core;
 using System.Diagnostics;
 using System.Reflection;
 using Microsoft.Data.Sqlite;
+using AegisBrowser.Testing;
+
+var governance = TestGovernance.Evaluate(TestGovernance.ProgramKind.Core, args);
+if (governance.Disposition == TestGovernance.Disposition.RunSelfTest)
+{
+    Environment.ExitCode = TestGovernanceTests.Run();
+    return;
+}
+if (!TestGovernance.AllowLegacyExecution(governance))
+{
+    Environment.ExitCode = TestGovernance.Report(governance);
+    return;
+}
+
+if (args.Length == 2 && args[0] == "--probe-dpapi")
+{
+    Environment.ExitCode = DpapiDiagnostic.Run(args[1]);
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--bookmark-sharing")
+{
+    BookmarkSharingIsolationTests.Run();
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--download-junction-observation")
+{
+    if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows is required.");
+    await DownloadJunctionObservationTests.RunDisposable();
+    return;
+}
+if (args.Length == 6 && args[0] == "--download-junction-worker")
+{
+    if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows is required.");
+    await DownloadJunctionObservationTests.RunWorker(args);
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--download-acl-race-observation")
+{
+    if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows is required.");
+    await DownloadAclRaceObservationTests.RunDisposable();
+    return;
+}
+if (args.Length == 6 && args[0] == "--download-acl-race-worker")
+{
+    if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows is required.");
+    await DownloadAclRaceObservationTests.RunWorker(args);
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--download-directory-sharing-observation")
+{
+    DownloadDirectoryObservationTests.RunDisposableSharingObservation();
+    return;
+}
+if (args.Length == 1 && args[0] == "--download-directory-delete-diagnostic")
+{
+    DownloadDirectoryObservationTests.RunDisposableDeleteDiagnostic();
+    return;
+}
+if (args.Length == 1 && args[0] == "--download-directory-list-access-diagnostic")
+{
+    DownloadDirectoryObservationTests.RunDisposableListAccessDiagnostic();
+    return;
+}
+if (args.Length == 1 && args[0] == "--download-publication-observation")
+{
+    DownloadPublicationObservationTests.RunDisposable();
+    return;
+}
+if (args.Length == 1 && args[0] == "--download-publication-native-observation")
+{
+    DownloadPublicationObservationTests.RunDisposable(native: true);
+    return;
+}
 
 // A child process proves that the OS lease is exclusive beyond this process.
 if (args.Length == 2 && args[0] == "--probe-lock")
@@ -53,8 +130,27 @@ if (args.Length == 2 && args[0] == "--hold-metadata-transaction")
     return;
 }
 
+// Verify the actual executing runtime and process architecture, rather than
+// inferring either from the project target or installed SDK. This core test
+// does not prove which runtime the separately published browser includes.
+if (Environment.Version.Major != 10 || Environment.Version < new Version(10, 0, 15))
+    throw new Exception($"FAIL: Expected patched .NET 10.0.15 or later; running {Environment.Version}.");
+if (OperatingSystem.IsWindows() && System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64)
+    throw new Exception("FAIL: Windows regression tests must run as an x64 process.");
+Console.WriteLine($"PASS: core tests run on .NET {Environment.Version}, process architecture {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}.");
+
+DependencyUpgradeTests.Run();
 PrivacyTests.Run();
+BookmarkTests.Run();
+BookmarkSharingIsolationTests.Run();
+SessionHistoryTests.Run();
+ViewportLetterboxingTests.Run();
+ViewportZoomQueryTests.Run();
 AddressTests.Run();
+DownloadFileNameTests.Run();
+DownloadHistoryTests.Run();
+DownloadCloseBarrierTests.Run();
+DownloadDirectoryObservationTests.Run();
 ProfileCatalogTests.Run();
 ProfileRepositoryTests.Run();
 ProfileDashboardTests.Run();
@@ -64,6 +160,9 @@ ProfileTransferTests.Run();
 ProfileBackupTests.Run();
 ProfileSettingsTransactionTests.Run();
 ProxyTests.Run();
+ProxyStartupSafetyTests.Run();
+ProfileLeaseRevocationTests.Run();
+ProtectedProxyPreparationTests.Run();
 ProxyAuthenticationTests.Run();
 ProxyBulkTests.Run();
 ProxyPresetTests.Run();

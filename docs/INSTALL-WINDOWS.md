@@ -1,37 +1,53 @@
-# Aegis Browser v0.1.0 — Windows portable release candidate
+# Aegis Browser — Windows 11 Installation & Usage Guide (Release A RC)
 
-This is a release candidate, not a stable-release certification. Check BUILD-STATUS.md and the linked CI run before distribution. Full manual GUI and real-site authentication acceptance remains required.
+> **Release Status:** Unsigned Windows 11 x64 Release Candidate (`AegisBrowser-Release-A-RC-win-x64-unsigned.zip`). Authenticode code signing (`A-RELEASE-01`) is not yet configured. Always verify the SHA-256 checksum before launching.
 
-## Install and start
+## 1. System Requirements
 
-1. Use Windows 10/11 x64. The archive includes the .NET runtime; the .NET SDK is not needed to run it. CefSharp may require the Microsoft Visual C++ x64 Redistributable: https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist . Install that prerequisite using Microsoft's installer if native runtime DLLs are missing.
-2. Download the portable artifact from the PR's successful Windows Actions run. The Actions artifact wrapper contains `AegisBrowser-v0.1.0-rc1-win-x64-portable.zip` and its `.sha256` file.
-3. Verify the inner ZIP using PowerShell `Get-FileHash .\AegisBrowser-v0.1.0-rc1-win-x64-portable.zip -Algorithm SHA256` and compare it with the accompanying checksum and CI log.
-4. Extract the ZIP completely to a writable folder. Keep every file and subfolder together. Do not run the executable inside the ZIP or copy only the EXE.
-5. Open `AegisBrowser\AegisBrowser.exe`. No administrator privileges are required for the browser. This build is not code-signed; follow your organization's application trust policy.
+- **Operating System:** Windows 11 x64 (or Windows 10 22H2 x64).
+- **.NET Runtime:** Bundled self-contained (`.NET 10.0.15` is included inside the ZIP; no separate `.NET` installation is needed).
+- **Browser Engine:** **Microsoft Edge WebView2 Evergreen Runtime** (preinstalled and serviced by Windows Update on Windows 11).
+  - Legacy `CefSharp` / `libcef.dll` binaries have been completely removed in Release A (~200 MB smaller footprint; renderer processes run sandboxed at Untrusted Mandatory Level `S-1-16-0`).
+  - If the WebView2 Evergreen Runtime is missing or damaged on a machine, Aegis Browser displays a clear startup message rather than crashing. Repair it via **Windows Settings > Apps > Installed apps > Microsoft Edge WebView2 Runtime > Modify > Repair** or install it from Microsoft's official WebView2 page.
 
-For a separate persistent profile:
+## 2. Verify Checksum, Unpack & Handle Windows SmartScreen
 
-```powershell
-.\AegisBrowser\AegisBrowser.exe --profile=Research
-```
+1. **Download** both `AegisBrowser-Release-A-RC-win-x64-unsigned.zip` and `SHA256SUMS.txt` from the GitHub Release page.
+2. **Verify the SHA-256 checksum** in PowerShell before extracting:
+   ```powershell
+   Get-FileHash .\AegisBrowser-Release-A-RC-win-x64-unsigned.zip -Algorithm SHA256
+   Get-Content .\SHA256SUMS.txt
+   ```
+   Confirm the 64-character hex digest matches `SHA256SUMS.txt` byte-for-byte. Stop immediately if the hash does not match.
+3. **Optional — Clear Mark-of-the-Web after verifying the hash** (or review SmartScreen interactively in Step 5):
+   ```powershell
+   Unblock-File .\AegisBrowser-Release-A-RC-win-x64-unsigned.zip
+   ```
+4. **Extract the entire archive** to a writable local folder (for example, `C:\Users\<You>\Apps\AegisBrowser`). Keep all `.dll` files, `third-party-licenses\`, and documentation files together—do **not** double-click `AegisBrowser.exe` from inside File Explorer's ZIP preview or move `AegisBrowser.exe` out of its folder.
+5. **Launching & Windows Defender SmartScreen:**
+   - Run `AegisBrowser\AegisBrowser.exe` (standard user; administrator privileges are **not** required).
+   - Because this Release Candidate is **unsigned** (no Authenticode certificate configured yet), Windows Defender SmartScreen may show **"Windows protected your PC"**. After confirming your `Get-FileHash` SHA-256 matched the official release checksum in Step 2, click **More info** -> **Run anyway** (per your organization's policy for unsigned software).
 
-The first tab displays local diagnostics. Use the address bar to navigate; Privacy opens filtering settings and the request inspector. Standard enables the starter/imported list, Strict blocks third-party subresources, and Custom applies user rules with optional tracking-list support. Apply edits and reload affected pages. Explicit site/resource exceptions or temporary pause can restore third-party content. See PRIVACY.md for syntax and limitations.
+## 3. Multi-Profile Usage
 
-## Data, updates and removal
+- **Default profile:** Run `.\AegisBrowser\AegisBrowser.exe`
+- **Named isolated profile:**
+  ```powershell
+  .\AegisBrowser\AegisBrowser.exe --profile=Personal
+  .\AegisBrowser\AegisBrowser.exe --profile=Research
+  ```
+- **Profile Manager window:**
+  ```powershell
+  .\AegisBrowser\AegisBrowser.exe --profiles
+  ```
 
-“Portable” describes the application folder, not its data location. Profiles and privacy settings are stored under `%LOCALAPPDATA%\AegisBrowser\Profiles\profile-<name>`. Pause and inspector history reset on exit. Each profile can be opened by only one process at a time.
+Each profile acquires an exclusive `.profile.lock` lease under `%LOCALAPPDATA%\AegisBrowser\Profiles\profile-<name>` and stores its isolated WebView2 cookies, cache, IndexedDB, and service workers inside `profile-<name>\webview2-data`. Opening the first tab loads local offline diagnostics (`aegis:diagnostics`).
 
-The package includes `PROFILE-MANAGER.md`, which explains the separate metadata database, migration backups and recovery steps.
+## 4. Intentional Release A Boundaries & Caveats
 
-Close every browser window before replacing the application folder with a newly extracted version. Keep a backup of profile data before upgrades. Do not mix files from different releases. There is no automatic Chromium updater; use reviewed builds with current engine security fixes.
-
-To remove the application, close it and delete its extracted folder. Removing profile directories separately permanently erases cookies, storage and settings; keep them if you intend to reinstall. Copying the executable folder alone does not back up profiles.
-
-## Troubleshooting and release limits
-
-- Keep native DLLs, CEF subprocess, locales and resource files together. For startup failures inspect the selected profile's `chromium.log` and the startup dialog.
-- A malformed `privacy.json` is preserved and reported. Repair or rename it while the browser is closed, then restart; defaults become active if it is absent.
-- Strict mode can break embedded login, payment, media and CDN dependencies. Use explicit exceptions; the browser does not bypass security checks or invalid certificates.
-- Denied permissions and missing OS hardware access must not be mistaken for a browser crash. Screen sharing and unsupported permissions remain denied.
-- Do not disable certificate validation, web security or the sandbox to work around failures. Report the source revision from VERSION.txt, Windows version, exact reproduction steps and relevant logs with secrets removed.
+- **Downloads disabled by design:** File downloads are blocked (`DownloadStarting` canceled) in Release A while safe download quarantine/publication controls remain gated.
+- **Protected-proxy profiles blocked (`NO_GO`):** Profiles configured to require a proxy are refused at startup by `ProxyRepository.EnsureRuntimeReady` until Release B OS-level WFP network containment is independently verified.
+- **Documented WebView2 privacy caveats (`PRIVACY.md`):**
+  - *Disable WebGL* blocks main-frame `<canvas>` WebGL1/WebGL2 contexts, while Dedicated Worker `OffscreenCanvas` WebGL contexts remain available in WebView2 Evergreen `158.0.4370.45`.
+  - *Restrict non-proxied WebRTC UDP* passes Chromium's non-proxied UDP restriction flag, while local loopback (`127.0.0.1`) STUN packets remain observable; browser flags are not an OS firewall.
+- **Upgrades & removal:** Close all Aegis Browser windows before replacing the extracted application folder. Deleting the extracted folder removes the application while leaving user profile data intact under `%LOCALAPPDATA%\AegisBrowser\Profiles`.

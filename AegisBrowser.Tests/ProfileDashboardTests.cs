@@ -66,11 +66,17 @@ internal static class ProfileDashboardTests
             ProxyConfiguration betaProxy;
             using (var lease = new ProfileLease(betaPath))
                 betaProxy = proxyRepository.Save(b, lease, new ProxyDraft(ProxyProtocol.Http, "proxy.example", 8080, false, null, "", true), 0);
-            var blockedRow = proxyDashboard.Load().Single(p => p.Slug == "beta");
-            Check(blockedRow.ProxyState == SavedProxyState.RequiredDraft && !blockedRow.CanLaunch, "saved proxy draft is visible and blocks dashboard launch");
-            Reject(() => proxyDashboard.Launch(blockedRow), "dashboard rechecks saved proxy state before launch");
+            var configuredRow = proxyDashboard.Load().Single(p => p.Slug == "beta");
+            Check(configuredRow.ProxyState == SavedProxyState.StandardProxy && configuredRow.CanLaunch, "saved proxy is visible and allows dashboard launch");
+            proxyDashboard.Launch(configuredRow); count++;
             using (var lease = new ProfileLease(betaPath))
                 proxyRepository.Save(b, lease, new ProxyDraft(ProxyProtocol.Direct, "", 0, false, null, "", false), betaProxy.Revision);
+            File.WriteAllText(Path.Combine(betaPath, ProxyRepository.RequiredMarkerName), "interrupted");
+            var damagedRow = proxyDashboard.Load().Single(p => p.Slug == "beta");
+            Check(damagedRow.ProxyState == SavedProxyState.NeedsRepair && !damagedRow.CanLaunch, "interrupted proxy guard blocks dashboard launch");
+            Reject(() => proxyDashboard.Launch(damagedRow), "dashboard rechecks damaged proxy state before launch");
+            using (var lease = new ProfileLease(betaPath))
+                proxyRepository.Save(b, lease, new ProxyDraft(ProxyProtocol.Direct, "", 0, false, null, "", false), betaProxy.Revision + 1);
             Check(proxyDashboard.Load().Single(p => p.Slug == "beta").ProxyState == SavedProxyState.BrowserDefaults,
                 "dashboard shows browser defaults after explicit draft removal");
             Reject(() => dashboard.Launch(list.Single(p => p.Slug == "alpha")), "external held lease prevents launch");

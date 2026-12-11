@@ -1,0 +1,8 @@
+# RELEASE CANDIDATE (UNSIGNED): Portable Package Status
+
+This portable Windows 11 x64 archive (`AegisBrowser-Release-A-RC-win-x64-unsigned.zip`) is a **Release A Release Candidate**, not an Authenticode-signed final release (`A-RELEASE-01` remains open pending code-signing certificate configuration and final manual upgrade/rollback sign-off in `docs/windows-net10-manual-acceptance.md`).
+
+- **Engine & Sandbox (`A-SANDBOX-01` & `A-ENGINE-01` Closed):** Standard profiles run on the Microsoft Edge WebView2 Evergreen Runtime (verified on Windows 11 Build 26300 with Evergreen `158.0.4370.45`, renderer subprocesses at Untrusted Mandatory Level `S-1-16-0` inside a Win32 Job object, isolated per-profile `webview2-data`). Legacy unsandboxed `CefSharp` / `libcef.dll` 154 binaries have been completely removed.
+- **Runtime:** Self-contained `.NET 10.0.15` (`win-x64`). Verify the archive's SHA-256 against `SHA256SUMS.txt` before extraction; a SHA-256 digest detects accidental corruption or tampering in transit when compared against a trusted channel, but does not replace an Authenticode publisher signature.
+- **Enforced Release A Boundaries:** File downloads remain disabled (`DownloadStarting` canceled), and profiles configured to require a proxy remain fail-closed (`ProxyRepository.EnsureRuntimeReady`) while Release B OS network containment remains `NO_GO`.
+- **Documented Privacy Caveats:** Read `PRIVACY.md` for the two verified WebView2 runtime caveats (Dedicated Worker `OffscreenCanvas` WebGL availability under `--disable-3d-apis`, and loopback `127.0.0.1` STUN visibility under `disable_non_proxied_udp`). Follow `INSTALL-WINDOWS.md` for checksum verification, Windows SmartScreen handling, and profile management.

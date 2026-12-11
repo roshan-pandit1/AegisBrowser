@@ -30,7 +30,94 @@ public sealed class ProfileDashboard(string root, IProfileRepository repository,
     }
 
     public ProfileDefinition Create(ProfileDraft draft) => repository.Create(draft);
+    public ProfileDefinition CreateWebCompatibility(ProfileDraft draft) => repository is ProfileRepository profiles
+        ? profiles.CreateConfigured(draft, new ProfileSettingsSnapshot(new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility }.Effective(), null), null)
+        : throw new InvalidOperationException("This profile repository cannot create profiles with initial privacy settings.");
     public ProfileDefinition Save(ProfileDefinition profile) => repository.Update(profile, profile.Revision);
+
+    public QaRegionalSettings ReadRegionalSettings(string slug)
+    {
+        slug = BrowserPolicy.ReadProfile(["--profile=" + slug]);
+        ProfileRepository.CheckSafeProfilePath(root, slug);
+        return new QaRegionalSettingsStore(BrowserPolicy.ProfilePath(root, slug)).Load();
+    }
+
+    public DeviceFingerprintProfile? ReadDeviceFingerprint(string slug)
+    {
+        slug = BrowserPolicy.ReadProfile(["--profile=" + slug]);
+        return repository is ProfileRepository profiles ? profiles.GetDeviceFingerprintBySlug(slug) : null;
+    }
+
+    public DeviceFingerprintProfile PreviewNewDeviceFingerprint(bool enabled = true)
+    {
+        if (repository is ProfileRepository profiles)
+        {
+            var existing = profiles.List()
+                .Select(p => profiles.GetDeviceFingerprint(p.Id))
+                .Where(fp => fp is not null)
+                .Select(fp => fp!)
+                .ToArray();
+            return DeviceFingerprintGenerator.CreateUnique(existing, enabled: enabled);
+        }
+        return DeviceFingerprintGenerator.CreateUnique([], enabled: enabled);
+    }
+
+    public ProfileDefinition CreateWithRegionalSettings(
+        ProfileDraft draft,
+        QaRegionalSettings settings,
+        bool compatibility,
+        bool enableDeviceFingerprint = true,
+        DeviceFingerprintProfile? explicitDeviceFingerprint = null)
+    {
+        settings.Validate();
+        explicitDeviceFingerprint?.Validate();
+        if (repository is not ProfileRepository profiles)
+            throw new InvalidOperationException("This profile repository cannot create profiles with regional settings.");
+        var privacy = compatibility ? new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility }.Effective() : null;
+        var created = profiles.CreateConfigured(draft, new ProfileSettingsSnapshot(privacy, null, settings), null, enableDeviceFingerprint: enableDeviceFingerprint);
+        if (explicitDeviceFingerprint is not null)
+            _ = profiles.SaveDeviceFingerprint(created, explicitDeviceFingerprint with { Enabled = enableDeviceFingerprint });
+        return created;
+    }
+
+    public ProfileDefinition SaveWithRegionalSettings(
+        ProfileDefinition profile,
+        QaRegionalSettings previous,
+        QaRegionalSettings settings,
+        DeviceFingerprintProfile? updatedDeviceFingerprint = null)
+    {
+        settings.Validate();
+        updatedDeviceFingerprint?.Validate();
+        if (previous == settings && updatedDeviceFingerprint is null)
+            return Save(profile);
+
+        if (previous == settings && updatedDeviceFingerprint is not null)
+        {
+            var savedMetaOnly = Save(profile);
+            if (repository is ProfileRepository repoMeta)
+                _ = repoMeta.SaveDeviceFingerprint(savedMetaOnly, updatedDeviceFingerprint);
+            return savedMetaOnly;
+        }
+
+        ProfileRepository.CheckSafeProfilePath(root, profile.Slug);
+        var path = BrowserPolicy.ProfilePath(root, profile.Slug);
+        using var lease = new ProfileLease(path);
+        var store = new QaRegionalSettingsStore(path);
+        if (store.Load() != previous) throw new IOException("Regional settings changed; reload the profile before saving.");
+        store.Save(settings);
+        try
+        {
+            var saved = Save(profile);
+            if (updatedDeviceFingerprint is not null && repository is ProfileRepository repoWithQa)
+                _ = repoWithQa.SaveDeviceFingerprint(saved, updatedDeviceFingerprint);
+            return saved;
+        }
+        catch
+        {
+            store.Save(previous);
+            throw;
+        }
+    }
 
     public ProfileDefinition PrepareEdit(string slug)
     {
@@ -52,7 +139,7 @@ public sealed class ProfileDashboard(string root, IProfileRepository repository,
             ? proxyStatus.Inspect([profile.Metadata]).GetValueOrDefault(profile.Metadata.Id, SavedProxyState.NeedsRepair)
             : SavedProxyState.NotInspected;
         if (state is SavedProxyState.RequiredDraft or SavedProxyState.NeedsRepair)
-            throw new IOException("This profile has a required or damaged proxy draft. Edit or repair the draft before launching.");
+            throw new IOException("This profile has a damaged or unsupported proxy configuration. Repair the proxy settings before launching.");
         var current = new DashboardProfile(profile.Slug, profile.Metadata, processes.GetStatus(profile.Slug), state);
         if (current.Status.Activity == ProfileActivity.Missing && repository.GetBySlug(profile.Slug) is not null)
             throw new IOException("The registered profile directory is missing. Restore it before launching.");
