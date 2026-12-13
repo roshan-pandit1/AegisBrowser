@@ -18,16 +18,23 @@ public static class DeviceFingerprintProtocol
         string? runtimeVersionOrUserAgent = null)
     {
         if (fingerprint is not { Enabled: true })
-            return string.IsNullOrWhiteSpace(baseArguments) ? null : baseArguments;
+            return WebView2ParityPolicy.ConsolidateDisableFeatures(baseArguments);
 
         fingerprint.Validate();
         var major = DeviceFingerprintProfile.ResolveMajorVersion(runtimeVersionOrUserAgent);
         var ua = fingerprint.BuildUserAgent(major);
 
+        var withBlink = fingerprint.UsesHardwareSpoofing
+            ? WebView2ParityPolicy.ConsolidateDisableBlinkFeatures(baseArguments, "AutomationControlled", "WebGPU")
+            : WebView2ParityPolicy.ConsolidateDisableBlinkFeatures(baseArguments, "AutomationControlled");
+
+        var consolidated = fingerprint.UsesHardwareSpoofing
+            ? WebView2ParityPolicy.ConsolidateDisableFeatures(withBlink, "WebGPU", "WebGPUService")
+            : WebView2ParityPolicy.ConsolidateDisableFeatures(withBlink);
+
         var parts = new List<string>();
-        if (!string.IsNullOrWhiteSpace(baseArguments))
-            parts.Add(baseArguments);
-        parts.Add("--disable-blink-features=AutomationControlled");
+        if (!string.IsNullOrWhiteSpace(consolidated))
+            parts.Add(consolidated);
         parts.Add($"--user-agent=\"{ua}\"");
         return string.Join(" ", parts);
     }
@@ -96,19 +103,30 @@ public static class DeviceFingerprintProtocol
             });
     }
 
-    public static string BuildAddScriptParametersJson(DeviceFingerprintProfile fingerprint, int majorVersion) =>
-        JsonSerializer.Serialize(new { source = BuildWindowBootstrapScript(fingerprint, majorVersion) });
+    public static string BuildAddScriptParametersJson(
+        DeviceFingerprintProfile fingerprint,
+        int majorVersion,
+        IReadOnlyList<string>? allowedVoiceLanguageTags = null) =>
+        JsonSerializer.Serialize(new { source = BuildWindowBootstrapScript(fingerprint, majorVersion, allowedVoiceLanguageTags) });
 
     public static string BuildRuntimeEvaluateParametersJson(string scriptSource) =>
         JsonSerializer.Serialize(new { expression = scriptSource, returnByValue = false });
 
-    private static string BuildConfigJson(DeviceFingerprintProfile fp, int majorVersion)
+    private static string BuildConfigJson(
+        DeviceFingerprintProfile fp,
+        int majorVersion,
+        IReadOnlyList<string>? allowedVoiceLanguageTags = null)
     {
         var allowedFonts = DeviceFingerprintGenerator.BaselineWindowsFonts
             .Concat(fp.OptionalWindowsFonts)
             .Select(f => f.Trim().ToLowerInvariant())
             .Distinct(StringComparer.Ordinal)
             .OrderBy(f => f, StringComparer.Ordinal)
+            .ToArray();
+        var voiceTags = (allowedVoiceLanguageTags ?? Array.Empty<string>())
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Select(t => t.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
         var ua = fp.BuildUserAgent(majorVersion);
@@ -153,22 +171,29 @@ public static class DeviceFingerprintProtocol
             mediaAudioOut = fp.DeriveDomainHex("media-audiooutput-id", 64),
             mediaGroupAudio = fp.DeriveDomainHex("media-group-audio", 64),
             mediaGroupVideo = fp.DeriveDomainHex("media-group-video", 64),
-            allowedFonts
+            allowedFonts,
+            voiceTags
         };
         return JsonSerializer.Serialize(payload);
     }
 
-    public static string BuildWorkerBootstrapScript(DeviceFingerprintProfile fingerprint, int majorVersion)
+    public static string BuildWorkerBootstrapScript(
+        DeviceFingerprintProfile fingerprint,
+        int majorVersion,
+        IReadOnlyList<string>? allowedVoiceLanguageTags = null)
     {
         fingerprint.Validate();
-        var cfgJson = BuildConfigJson(fingerprint, majorVersion);
+        var cfgJson = BuildConfigJson(fingerprint, majorVersion, allowedVoiceLanguageTags);
         return "(function(){\"use strict\";const CFG=" + cfgJson + ";" + CoreRealmInstallerJs + "installWorkerRealm(self);})();";
     }
 
-    public static string BuildWindowBootstrapScript(DeviceFingerprintProfile fingerprint, int majorVersion)
+    public static string BuildWindowBootstrapScript(
+        DeviceFingerprintProfile fingerprint,
+        int majorVersion,
+        IReadOnlyList<string>? allowedVoiceLanguageTags = null)
     {
         fingerprint.Validate();
-        var cfgJson = BuildConfigJson(fingerprint, majorVersion);
+        var cfgJson = BuildConfigJson(fingerprint, majorVersion, allowedVoiceLanguageTags);
         return "(function(){\"use strict\";const CFG=" + cfgJson + ";" + CoreRealmInstallerJs + "installWindowRealm(window);})();";
     }
 
@@ -179,6 +204,20 @@ public static class DeviceFingerprintProtocol
         const wmGet = WeakMap.prototype.get;
         const wmSet = WeakMap.prototype.set;
         const wmHas = WeakMap.prototype.has;
+        const realmGuardToken = 'aegis:' + CFG.kCanvasA + ':' + CFG.kWebGlA + ':' + CFG.kAudioA;
+
+        function isRealmAlreadyPatched(g) {
+            if (wsHas.call(patchedRealms, g)) return true;
+            try {
+                const fnProto = g.Function && g.Function.prototype;
+                if (fnProto && typeof fnProto.toString === 'function' &&
+                    fnProto.toString.call(fnProto.toString, realmGuardToken) === realmGuardToken) {
+                    wsAdd.call(patchedRealms, g);
+                    return true;
+                }
+            } catch {}
+            return false;
+        }
 
         function mix32(h) {
             h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
@@ -233,6 +272,9 @@ public static class DeviceFingerprintProtocol
             }
 
             const wrappedToString = ({ toString() {
+                if (this === wrappedToString && arguments.length === 1 && arguments[0] === realmGuardToken) {
+                    return realmGuardToken;
+                }
                 if (typeof this === 'function' && wmHas.call(nativeMap, this)) {
                     return wmGet.call(nativeMap, this);
                 }
@@ -562,6 +604,14 @@ public static class DeviceFingerprintProtocol
 
             patchWebGlPrototype(g.WebGLRenderingContext && g.WebGLRenderingContext.prototype);
             patchWebGlPrototype(g.WebGL2RenderingContext && g.WebGL2RenderingContext.prototype);
+
+            let gpuProto = g.GPU && g.GPU.prototype;
+            if (!gpuProto && g.navigator && g.navigator.gpu) {
+                try { gpuProto = g.Object.getPrototypeOf(g.navigator.gpu); } catch {}
+            }
+            if (gpuProto && typeof gpuProto.requestAdapter === 'function') {
+                tk.patchMethod(gpuProto, 'requestAdapter', 0, () => g.Promise.resolve(null));
+            }
         }
 
         function patchAudio(g, tk) {
@@ -797,6 +847,70 @@ public static class DeviceFingerprintProtocol
             });
         }
 
+        function parseBcp47LangAndRegion(rawTag) {
+            if (typeof rawTag !== 'string') return null;
+            const clean = rawTag.trim().replace(/_/g, '-').toLowerCase();
+            if (!clean) return null;
+            const parts = clean.split('-').filter(Boolean);
+            if (parts.length === 0) return null;
+            const lang = parts[0];
+            let region = null;
+            for (let i = 1; i < parts.length; i++) {
+                const sub = parts[i];
+                if ((sub.length === 2 && /^[a-z]{2}$/.test(sub)) || (sub.length === 3 && /^\d{3}$/.test(sub))) {
+                    region = sub;
+                    break;
+                }
+            }
+            return { lang, region };
+        }
+
+        function buildVoiceLocaleFilter(g) {
+            const tags = (Array.isArray(CFG.voiceTags) && CFG.voiceTags.length > 0)
+                ? CFG.voiceTags
+                : (g.navigator && typeof g.navigator.language === 'string' && g.navigator.language
+                    ? [g.navigator.language]
+                    : []);
+            const byLang = new Map();
+            for (let i = 0; i < tags.length; i++) {
+                const parsed = parseBcp47LangAndRegion(tags[i]);
+                if (!parsed) continue;
+                let entry = byLang.get(parsed.lang);
+                if (!entry) {
+                    entry = new Set();
+                    byLang.set(parsed.lang, entry);
+                }
+                if (parsed.region) entry.add(parsed.region);
+            }
+            return byLang;
+        }
+
+        function patchSpeechSynthesis(g, tk) {
+            let proto = g.SpeechSynthesis && g.SpeechSynthesis.prototype;
+            if (!proto && g.speechSynthesis) {
+                try { proto = g.Object.getPrototypeOf(g.speechSynthesis); } catch {}
+            }
+            if (!proto || typeof proto.getVoices !== 'function') return;
+            tk.patchMethod(proto, 'getVoices', 0, (orig, self, args) => {
+                const voices = orig.apply(self, args);
+                if (!Array.isArray(voices) || voices.length === 0) return voices;
+                const allowedByLang = buildVoiceLocaleFilter(g);
+                if (allowedByLang.size === 0) return voices;
+                const filtered = [];
+                for (let i = 0; i < voices.length; i++) {
+                    const v = voices[i];
+                    const parsed = v && parseBcp47LangAndRegion(v.lang);
+                    if (!parsed) continue;
+                    const regions = allowedByLang.get(parsed.lang);
+                    if (!regions) continue;
+                    if (regions.size === 0 || parsed.region === null || regions.has(parsed.region)) {
+                        filtered.push(v);
+                    }
+                }
+                return filtered;
+            });
+        }
+
         function patchSameOriginIframeAccessors(g, tk) {
             const IFrame = g.HTMLIFrameElement;
             if (IFrame && IFrame.prototype) {
@@ -830,7 +944,7 @@ public static class DeviceFingerprintProtocol
 
         function installWorkerRealm(g) {
             if (!g || (typeof g !== 'object' && typeof g !== 'function')) return;
-            if (wsHas.call(patchedRealms, g)) return;
+            if (isRealmAlreadyPatched(g)) return;
             wsAdd.call(patchedRealms, g);
             const tk = createRealmToolkit(g);
             const dynamicFonts = new Set();
@@ -846,7 +960,7 @@ public static class DeviceFingerprintProtocol
             } catch {
                 return;
             }
-            if (wsHas.call(patchedRealms, g)) return;
+            if (isRealmAlreadyPatched(g)) return;
             wsAdd.call(patchedRealms, g);
             const tk = createRealmToolkit(g);
             const dynamicFonts = new Set();
@@ -855,6 +969,7 @@ public static class DeviceFingerprintProtocol
             patchCanvasAndWebGl(g, tk, dynamicFonts);
             patchAudio(g, tk);
             patchWindowFontsDomAndMedia(g, tk, dynamicFonts);
+            patchSpeechSynthesis(g, tk);
             patchSameOriginIframeAccessors(g, tk);
         }
         """;

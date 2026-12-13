@@ -17,6 +17,8 @@ internal sealed class WebView2StandardTab : IDisposable
     private readonly bool disableWebGl;
     private readonly bool disableRemoteFonts;
     private readonly Func<ProfileProxyStatus> getProxyStatus;
+    private readonly Func<string?>? getUpstreamProxyError;
+    private readonly Action? onNavigationCompletedProxyRefresh;
     private readonly PrivacyConfiguration startupConfiguration;
     private readonly QaRegionalSettings qaSettings;
     private readonly DeviceFingerprintProfile? deviceFingerprint;
@@ -63,7 +65,9 @@ internal sealed class WebView2StandardTab : IDisposable
         Action<string> onCommittedUrl,
         Action<string> onTitleUpdated,
         Action onNavigationStateChanged,
-        Func<Keys, bool> dispatchShortcut)
+        Func<Keys, bool> dispatchShortcut,
+        Func<string?>? getUpstreamProxyError = null,
+        Action? onNavigationCompletedProxyRefresh = null)
     {
         this.ownerForm = ownerForm;
         this.page = page;
@@ -77,6 +81,8 @@ internal sealed class WebView2StandardTab : IDisposable
         this.disableWebGl = disableWebGl;
         this.disableRemoteFonts = disableRemoteFonts;
         this.getProxyStatus = getProxyStatus;
+        this.getUpstreamProxyError = getUpstreamProxyError;
+        this.onNavigationCompletedProxyRefresh = onNavigationCompletedProxyRefresh;
         this.startupConfiguration = startupConfiguration;
         this.qaSettings = qaSettings;
         this.deviceFingerprint = deviceFingerprint;
@@ -359,12 +365,29 @@ internal sealed class WebView2StandardTab : IDisposable
                 }
             }
 
+            var proxyStatusNow = getProxyStatus();
+            var upstreamProxyError = getUpstreamProxyError?.Invoke();
             if (!e.IsSuccess && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
-                reportStatus($"Load failed: {e.WebErrorStatus} at {BrowserPolicy.DisplayOrigin(currentUrl)}. Reload to retry.");
+            {
+                if (proxyStatusNow.IsFailClosed && !string.IsNullOrWhiteSpace(proxyStatusNow.ErrorMessage))
+                    reportStatus($"Proxy fail-closed (502 Bad Gateway — {proxyStatusNow.ErrorMessage}) at {BrowserPolicy.DisplayOrigin(currentUrl)}.");
+                else if (!string.IsNullOrWhiteSpace(upstreamProxyError))
+                    reportStatus($"Proxy error ({upstreamProxyError}) at {BrowserPolicy.DisplayOrigin(currentUrl)}. Check proxy settings or reload to retry.");
+                else
+                    reportStatus($"Load failed: {e.WebErrorStatus} at {BrowserPolicy.DisplayOrigin(currentUrl)}. Reload to retry.");
+            }
             else if (e.HttpStatusCode >= 400)
-                reportStatus($"HTTP {e.HttpStatusCode} from {BrowserPolicy.DisplayOrigin(currentUrl)}. Reload to retry.");
+            {
+                if (e.HttpStatusCode == 502 && !string.IsNullOrWhiteSpace(upstreamProxyError))
+                    reportStatus($"Proxy error ({upstreamProxyError}) from {BrowserPolicy.DisplayOrigin(currentUrl)}. Check proxy settings or reload to retry.");
+                else
+                    reportStatus($"HTTP {e.HttpStatusCode} from {BrowserPolicy.DisplayOrigin(currentUrl)}. Reload to retry.");
+            }
             else
+            {
                 reportStatus("Ready");
+            }
+            onNavigationCompletedProxyRefresh?.Invoke();
 
             if (letterboxing) ResizeLetterbox();
             onNavigationStateChanged();
@@ -509,6 +532,7 @@ internal sealed class WebView2StandardTab : IDisposable
              (!string.IsNullOrEmpty(pendingMainFrameUrl) && string.Equals(e.Request.Uri, pendingMainFrameUrl, StringComparison.Ordinal)));
 
         var topUrl = isMainFrame ? e.Request.Uri : (string.IsNullOrEmpty(webView.Source) ? pendingMainFrameUrl : webView.Source);
+        var initiator = ExtractInitiatorHeader(e.Request.Headers);
         var surface = WebView2ParityPolicy.BuildPrivacySurfaceSummary(startupConfiguration);
         var evaluation = WebView2ParityPolicy.EvaluateResourceRequest(
             e.Request.Uri,
@@ -517,22 +541,27 @@ internal sealed class WebView2StandardTab : IDisposable
             e.ResourceContext.ToString(),
             isMainFrame,
             disableRemoteFonts,
-            privacy.Evaluate);
+            privacy.Evaluate,
+            initiator);
 
         if (evaluation.Action == WebView2ResourceAction.ServeDiagnostics)
         {
             pendingDiagnosticsMainFrame = false;
             var currentProxy = getProxyStatus();
+            var upstreamErr = getUpstreamProxyError?.Invoke();
+            var boundaryText = !string.IsNullOrWhiteSpace(upstreamErr)
+                ? $"{currentProxy.ProxyBoundaryText} · Last upstream error: {upstreamErr}"
+                : currentProxy.ProxyBoundaryText;
             var body = DiagnosticsDocument.RenderWebView2Utf8(
                 profileName,
-                runtimeVersion,
+                webView.Environment.BrowserVersionString ?? runtimeVersion,
                 startupConfiguration,
                 surface.TrackingLevel,
                 letterboxing,
                 disableWebGl,
                 disableRemoteFonts,
                 currentProxy.ProxyModeText,
-                currentProxy.ProxyBoundaryText);
+                boundaryText);
             e.Response = webView.Environment.CreateWebResourceResponse(
                 new MemoryStream(body),
                 200,
@@ -567,6 +596,29 @@ internal sealed class WebView2StandardTab : IDisposable
             // Older installed runtimes may not expose PreferredTrackingPreventionLevel;
             // Aegis's in-process PrivacySession request filter remains active regardless.
         }
+    }
+
+    internal static string? ExtractInitiatorHeader(CoreWebView2HttpRequestHeaders headers)
+    {
+        try
+        {
+            if (headers.Contains("Origin"))
+            {
+                var origin = headers.GetHeader("Origin");
+                if (!string.IsNullOrWhiteSpace(origin) && !origin.Equals("null", StringComparison.OrdinalIgnoreCase))
+                    return origin;
+            }
+            if (headers.Contains("Referer"))
+            {
+                var referer = headers.GetHeader("Referer");
+                if (!string.IsNullOrWhiteSpace(referer))
+                    return referer;
+            }
+        }
+        catch (Exception)
+        {
+        }
+        return null;
     }
 
     internal static void RegisterResourceFilter(CoreWebView2 webView)
@@ -751,6 +803,7 @@ internal sealed class WebView2PopupWindow : Form
                 : (!string.IsNullOrEmpty(webView.Source) && webView.Source != "about:blank"
                     ? webView.Source
                     : (string.IsNullOrEmpty(originBox.Text) ? initialUri : originBox.Text));
+            var initiator = WebView2StandardTab.ExtractInitiatorHeader(e.Request.Headers);
             var eval = WebView2ParityPolicy.EvaluateResourceRequest(
                 e.Request.Uri,
                 e.Request.Method,
@@ -758,7 +811,8 @@ internal sealed class WebView2PopupWindow : Form
                 e.ResourceContext.ToString(),
                 isMain,
                 disableRemoteFonts,
-                privacy.Evaluate);
+                privacy.Evaluate,
+                initiator);
             if (eval.Action != WebView2ResourceAction.Allow)
             {
                 e.Response = webView.Environment.CreateWebResourceResponse(

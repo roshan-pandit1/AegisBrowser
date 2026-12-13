@@ -7,7 +7,7 @@ namespace AegisBrowser.Core;
 public sealed class ProfileRepository : IProfileRepository
 {
     public const int CurrentVersion = 1;
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
     public const string DatabaseFileName = "profile-metadata.sqlite3";
     public const string BackupDirectoryName = "metadata-backups";
     private readonly string root;
@@ -52,11 +52,15 @@ public sealed class ProfileRepository : IProfileRepository
         ProfileDraft draft,
         ProfileSettingsSnapshot settings,
         ProfileDefinition? source,
-        bool enableDeviceFingerprint = true)
+        bool enableDeviceFingerprint = true,
+        FingerprintIsolationMode? fingerprintMode = null)
     {
         ArgumentNullException.ThrowIfNull(draft);
         ArgumentNullException.ThrowIfNull(settings);
         ProfileSettings.Validate(settings);
+        var effectiveFpMode = fingerprintMode ?? (enableDeviceFingerprint ? FingerprintIsolationMode.FullDeterministic : FingerprintIsolationMode.Off);
+        if (!Enum.IsDefined(effectiveFpMode))
+            throw new ArgumentException("Unsupported fingerprint isolation mode.", nameof(fingerprintMode));
         var slug = NormalizeSlug(draft.Slug);
         var definition = NewDefinition(slug) with { DisplayName = draft.DisplayName, Notes = draft.Notes, Tags = draft.Tags, Folders = draft.Folders };
         // Validate before creating the database or profile directory.
@@ -75,7 +79,10 @@ public sealed class ProfileRepository : IProfileRepository
             using var transaction = db.BeginTransaction();
             Insert(db, transaction, definition);
             var existingFingerprints = ReadAllDeviceFingerprints(db, transaction);
-            var generatedFingerprint = DeviceFingerprintGenerator.CreateUnique(existingFingerprints, enabled: enableDeviceFingerprint);
+            var generatedFingerprint = DeviceFingerprintGenerator.CreateUnique(
+                existingFingerprints,
+                enabled: effectiveFpMode != FingerprintIsolationMode.Off,
+                mode: effectiveFpMode);
             UpsertDeviceFingerprintCore(db, transaction, definition.Id, generatedFingerprint, FormatTime(definition.UpdatedUtc));
             var directoryCreated = false;
             try
@@ -259,9 +266,14 @@ public sealed class ProfileRepository : IProfileRepository
         });
     }
 
-    public DeviceFingerprintProfile SetDeviceFingerprintEnabled(ProfileDefinition expected, bool enabled)
+    public DeviceFingerprintProfile SetDeviceFingerprintEnabled(ProfileDefinition expected, bool enabled) =>
+        SetDeviceFingerprintMode(expected, enabled ? FingerprintIsolationMode.FullDeterministic : FingerprintIsolationMode.Off);
+
+    public DeviceFingerprintProfile SetDeviceFingerprintMode(ProfileDefinition expected, FingerprintIsolationMode mode)
     {
         ArgumentNullException.ThrowIfNull(expected);
+        if (!Enum.IsDefined(mode))
+            throw new ArgumentException("Unsupported fingerprint isolation mode.", nameof(mode));
         return WithStore(db =>
         {
             var current = ReadBySlug(db, expected.Slug);
@@ -270,8 +282,11 @@ public sealed class ProfileRepository : IProfileRepository
             using var tx = db.BeginTransaction();
             var existing = ReadDeviceFingerprintCore(db, tx, current.Id);
             var updated = existing is not null
-                ? existing with { Enabled = enabled }
-                : DeviceFingerprintGenerator.CreateUnique(ReadAllDeviceFingerprints(db, tx), enabled: enabled);
+                ? existing with { Mode = mode }
+                : DeviceFingerprintGenerator.CreateUnique(
+                    ReadAllDeviceFingerprints(db, tx),
+                    enabled: mode != FingerprintIsolationMode.Off,
+                    mode: mode);
             UpsertDeviceFingerprintCore(db, tx, current.Id, updated, FormatTime(DateTimeOffset.UtcNow));
             tx.Commit();
             return updated;
@@ -288,8 +303,17 @@ public sealed class ProfileRepository : IProfileRepository
                 throw new IOException("Profile metadata changed; reload it before regenerating the device profile.");
             using var tx = db.BeginTransaction();
             var previous = ReadDeviceFingerprintCore(db, tx, current.Id);
+            var targetMode = !enabled
+                ? FingerprintIsolationMode.Off
+                : (previous is { Mode: FingerprintIsolationMode.CdpOnlyClean }
+                    ? FingerprintIsolationMode.CdpOnlyClean
+                    : FingerprintIsolationMode.FullDeterministic);
             var siblings = ReadAllDeviceFingerprints(db, tx, excludeProfileId: current.Id);
-            var regenerated = DeviceFingerprintGenerator.CreateUnique(siblings, enabled: enabled, avoidPrevious: previous);
+            var regenerated = DeviceFingerprintGenerator.CreateUnique(
+                siblings,
+                enabled: enabled,
+                avoidPrevious: previous,
+                mode: targetMode);
             UpsertDeviceFingerprintCore(db, tx, current.Id, regenerated, FormatTime(DateTimeOffset.UtcNow));
             tx.Commit();
             return regenerated;
@@ -346,11 +370,12 @@ public sealed class ProfileRepository : IProfileRepository
                     CREATE TABLE profile_device_fingerprints (
                         profile_id TEXT PRIMARY KEY NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
                         enabled INTEGER NOT NULL,
+                        isolation_mode INTEGER NOT NULL DEFAULT 0,
                         profile_seed TEXT NOT NULL,
                         payload_json TEXT NOT NULL,
                         updated_utc TEXT NOT NULL
                     );
-                    PRAGMA user_version=2;
+                    PRAGMA user_version=3;
                     """);
                 tx.Commit();
                 ValidateDatabase(db);
@@ -372,6 +397,7 @@ public sealed class ProfileRepository : IProfileRepository
                 CREATE TABLE IF NOT EXISTS profile_device_fingerprints (
                     profile_id TEXT PRIMARY KEY NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
                     enabled INTEGER NOT NULL,
+                    isolation_mode INTEGER NOT NULL DEFAULT 0,
                     profile_seed TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     updated_utc TEXT NOT NULL
@@ -388,11 +414,25 @@ public sealed class ProfileRepository : IProfileRepository
             var now = FormatTime(DateTimeOffset.UtcNow);
             foreach (var id in existingIds)
             {
-                var fp = DeviceFingerprintGenerator.CreateUnique(assigned, enabled: false);
+                var fp = DeviceFingerprintGenerator.CreateUnique(assigned, enabled: false, mode: FingerprintIsolationMode.Off);
                 assigned.Add(fp);
                 UpsertDeviceFingerprintCore(db, tx, id, fp, now);
             }
-            Execute(db, tx, "PRAGMA user_version=2;");
+            Execute(db, tx, "PRAGMA user_version=3;");
+            tx.Commit();
+            ValidateDatabase(db);
+            return;
+        }
+        if (version == 2)
+        {
+            BackupBeforeMigration(db);
+            using var tx = db.BeginTransaction();
+            Execute(db, tx, """
+                ALTER TABLE profile_device_fingerprints ADD COLUMN isolation_mode INTEGER NOT NULL DEFAULT 0;
+                UPDATE profile_device_fingerprints
+                SET isolation_mode = CASE WHEN enabled != 0 THEN 2 ELSE 0 END;
+                PRAGMA user_version=3;
+                """);
             tx.Commit();
             ValidateDatabase(db);
         }
@@ -441,23 +481,40 @@ public sealed class ProfileRepository : IProfileRepository
         _ = Scalar(db, "SELECT COUNT(*) FROM profile_folders");
         if (version >= 2)
             _ = Scalar(db, "SELECT COUNT(*) FROM profile_device_fingerprints");
+        if (version >= 3)
+        {
+            var invalidModes = Convert.ToInt64(
+                Scalar(db, "SELECT COUNT(*) FROM profile_device_fingerprints WHERE isolation_mode NOT IN (0, 1, 2)"),
+                CultureInfo.InvariantCulture);
+            if (invalidModes != 0)
+                throw new IOException("Profile device fingerprint metadata contains an unsupported isolation mode.");
+        }
     }
 
     private static DeviceFingerprintProfile? ReadDeviceFingerprintCore(SqliteConnection db, SqliteTransaction? tx, Guid profileId)
     {
-        using var cmd = Command(db, tx, "SELECT enabled, profile_seed, payload_json FROM profile_device_fingerprints WHERE profile_id=$id");
+        using var cmd = Command(db, tx, "SELECT enabled, isolation_mode, profile_seed, payload_json FROM profile_device_fingerprints WHERE profile_id=$id");
         cmd.Parameters.AddWithValue("$id", profileId.ToString("D"));
         using var reader = cmd.ExecuteReader();
         if (!reader.Read()) return null;
         try
         {
             var enabled = reader.GetInt64(0) != 0;
-            var seed = reader.GetString(1);
-            var json = reader.GetString(2);
+            var rawMode = reader.GetInt64(1);
+            if (rawMode is < 0 or > 2)
+                throw new InvalidDataException("Unsupported fingerprint isolation mode.");
+            var mode = (FingerprintIsolationMode)rawMode;
+            if (!enabled)
+                mode = FingerprintIsolationMode.Off;
+            else if (mode == FingerprintIsolationMode.Off)
+                mode = FingerprintIsolationMode.FullDeterministic;
+
+            var seed = reader.GetString(2);
+            var json = reader.GetString(3);
             var parsed = DeviceFingerprintGenerator.Deserialize(json);
             if (!string.Equals(parsed.ProfileSeed, seed, StringComparison.Ordinal))
                 throw new InvalidDataException("Device fingerprint seed mismatch.");
-            return parsed with { Enabled = enabled };
+            return parsed with { Mode = mode };
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidDataException or System.Text.Json.JsonException or FormatException or InvalidCastException)
         {
@@ -470,7 +527,7 @@ public sealed class ProfileRepository : IProfileRepository
         SqliteTransaction? tx,
         Guid? excludeProfileId = null)
     {
-        using var cmd = Command(db, tx, "SELECT profile_id, enabled, profile_seed, payload_json FROM profile_device_fingerprints");
+        using var cmd = Command(db, tx, "SELECT profile_id, enabled, isolation_mode, profile_seed, payload_json FROM profile_device_fingerprints");
         using var reader = cmd.ExecuteReader();
         var list = new List<DeviceFingerprintProfile>();
         while (reader.Read())
@@ -478,8 +535,14 @@ public sealed class ProfileRepository : IProfileRepository
             var id = Guid.Parse(reader.GetString(0));
             if (excludeProfileId == id) continue;
             var enabled = reader.GetInt64(1) != 0;
-            var json = reader.GetString(3);
-            var parsed = DeviceFingerprintGenerator.Deserialize(json) with { Enabled = enabled };
+            var rawMode = reader.GetInt64(2);
+            var mode = rawMode is >= 0 and <= 2 ? (FingerprintIsolationMode)rawMode : FingerprintIsolationMode.Off;
+            if (!enabled)
+                mode = FingerprintIsolationMode.Off;
+            else if (mode == FingerprintIsolationMode.Off)
+                mode = FingerprintIsolationMode.FullDeterministic;
+            var json = reader.GetString(4);
+            var parsed = DeviceFingerprintGenerator.Deserialize(json) with { Mode = mode };
             list.Add(parsed);
         }
         return list;
@@ -494,16 +557,18 @@ public sealed class ProfileRepository : IProfileRepository
     {
         var json = DeviceFingerprintGenerator.Serialize(fingerprint);
         using var cmd = Command(db, tx, """
-            INSERT INTO profile_device_fingerprints (profile_id, enabled, profile_seed, payload_json, updated_utc)
-            VALUES ($id, $enabled, $seed, $json, $updated)
+            INSERT INTO profile_device_fingerprints (profile_id, enabled, isolation_mode, profile_seed, payload_json, updated_utc)
+            VALUES ($id, $enabled, $mode, $seed, $json, $updated)
             ON CONFLICT(profile_id) DO UPDATE SET
                 enabled=$enabled,
+                isolation_mode=$mode,
                 profile_seed=$seed,
                 payload_json=$json,
                 updated_utc=$updated;
             """);
         cmd.Parameters.AddWithValue("$id", profileId.ToString("D"));
         cmd.Parameters.AddWithValue("$enabled", fingerprint.Enabled ? 1 : 0);
+        cmd.Parameters.AddWithValue("$mode", (int)fingerprint.Mode);
         cmd.Parameters.AddWithValue("$seed", fingerprint.ProfileSeed);
         cmd.Parameters.AddWithValue("$json", json);
         cmd.Parameters.AddWithValue("$updated", updatedUtc);

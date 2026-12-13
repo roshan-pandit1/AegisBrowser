@@ -6,6 +6,7 @@ namespace AegisBrowser;
 /// <summary>Profile dashboard. Browser processes retain their own native close lifecycle.</summary>
 public sealed class ProfileManagerForm : Form
 {
+    private readonly string rootPath;
     private readonly ProfileProcessSupervisor processes;
     private readonly ProfileDashboard dashboard;
     private readonly IProfileDuplicationService duplication;
@@ -58,6 +59,7 @@ public sealed class ProfileManagerForm : Form
         IProxyConfigurationEditor? activeProfileProxyEditor = null,
         Action<ProfileDefinition, ProxyConfiguration>? onActiveProfileProxyApplied = null)
     {
+        this.rootPath = Path.GetFullPath(root);
         this.activeProfileSlug = activeProfileSlug;
         this.openActiveProfileProxySettings = openActiveProfileProxySettings;
         var executable = Environment.ProcessPath ?? throw new IOException("Could not find the application executable.");
@@ -510,18 +512,38 @@ public sealed class ProfileManagerForm : Form
             var definition = await Task.Run(() => dashboard.PrepareEdit(selected.Slug));
             var saved = await Task.Run(() => proxyEditor.Load(definition));
             if (IsDisposed) return;
+            var tester = new ProxyTransportTester();
             using var dialog = new ProxySettingsForm(
                 proxyEditor,
                 definition,
                 saved,
                 diagnostics: proxyDiagnostics,
                 transfer: proxyConfigurationTransfer,
-                transportTester: new ProxyTransportTester(),
-                credentialVault: proxyVault);
+                transportTester: tester,
+                credentialVault: proxyVault,
+                geoResolver: tester,
+                onRegionalSettingsSynced: synced =>
+                {
+                    ProfileRepository.CheckSafeProfilePath(rootPath, definition.Slug);
+                    var profileDir = BrowserPolicy.ProfilePath(rootPath, definition.Slug);
+                    using var lease = new ProfileLease(profileDir);
+                    var store = new QaRegionalSettingsStore(profileDir);
+                    var existingQa = store.Load();
+                    var mergedQa = synced.QaLatitude.HasValue
+                        ? synced
+                        : synced with { QaLatitude = existingQa.QaLatitude, QaLongitude = existingQa.QaLongitude };
+                    mergedQa.Validate();
+                    store.Save(mergedQa);
+                });
             if (dialog.ShowDialog(this) == DialogResult.OK)
             {
                 await RefreshProfiles(definition.Slug, true);
                 if (!IsDisposed) feedback.Text = dialog.SavedMessage ?? "Proxy settings saved.";
+            }
+            else if (dialog.SyncedRegionalSettings is { } syncedOnly && !IsDisposed)
+            {
+                await RefreshProfiles(definition.Slug, true);
+                feedback.Text = $"Synced Regional QA ({syncedOnly.QaTimezoneId}, {syncedOnly.QaLocale}).";
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)

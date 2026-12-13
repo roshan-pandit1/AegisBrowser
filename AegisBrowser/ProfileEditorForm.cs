@@ -12,14 +12,14 @@ internal sealed class ProfileEditorForm : Form
     private readonly TextBox tags = new() { Name = "EditTags", AccessibleName = "Tags, one per line", Dock = DockStyle.Fill, Multiline = true, ScrollBars = ScrollBars.Vertical };
     private readonly TextBox folders = new() { Name = "EditFolders", AccessibleName = "Folders, one per line", Dock = DockStyle.Fill, Multiline = true, ScrollBars = ScrollBars.Vertical };
     private readonly CheckBox compatibility = new() { Name = "WebCompatibilityPreset", Text = "Web compatibility preset", AutoSize = true };
-    private readonly CheckBox deviceIsolation = new()
+    private readonly ComboBox deviceIsolationMode = new()
     {
-        Name = "DeviceFingerprintEnabled",
-        Text = "Isolate device fingerprint",
-        AccessibleName = "Enable per-profile device fingerprint isolation",
-        AutoSize = true,
+        Name = "DeviceFingerprintMode",
+        AccessibleName = "Fingerprint isolation mode",
+        DropDownStyle = ComboBoxStyle.DropDownList,
+        Width = 290,
         Anchor = AnchorStyles.Left,
-        Margin = new Padding(0, 4, 8, 2)
+        Margin = new Padding(0, 2, 8, 2)
     };
     private readonly Button regenerateDevice = new()
     {
@@ -111,7 +111,12 @@ internal sealed class ProfileEditorForm : Form
             WrapContents = true,
             Margin = Padding.Empty
         };
-        deviceHeaderRow.Controls.AddRange([deviceIsolation, regenerateDevice]);
+        deviceIsolationMode.Items.AddRange([
+            "Off (host browser defaults)",
+            "CDP-only clean (native overrides, zero JS hooks)",
+            "Full deterministic (Canvas / WebGL / Audio / Font)"
+        ]);
+        deviceHeaderRow.Controls.AddRange([deviceIsolationMode, regenerateDevice]);
         devicePanel.Controls.Add(deviceHeaderRow, 0, 0);
         devicePanel.Controls.Add(deviceSummary, 0, 1);
         Field(fieldNames[10], devicePanel, 11);
@@ -124,21 +129,26 @@ internal sealed class ProfileEditorForm : Form
         originalRegional = original is null ? new QaRegionalSettings() : dashboard.ReadRegionalSettings(original.Slug);
         originalDeviceFingerprint = original is null ? null : dashboard.ReadDeviceFingerprint(original.Slug);
         currentDeviceFingerprint = originalDeviceFingerprint ?? dashboard.PreviewNewDeviceFingerprint(enabled: original is null);
-        deviceIsolation.Checked = currentDeviceFingerprint.Enabled;
+        deviceIsolationMode.SelectedIndex = (int)currentDeviceFingerprint.Mode;
         UpdateDeviceSummary();
 
-        deviceIsolation.CheckedChanged += (_, _) =>
+        deviceIsolationMode.SelectedIndexChanged += (_, _) =>
         {
-            currentDeviceFingerprint = currentDeviceFingerprint with { Enabled = deviceIsolation.Checked };
+            var selectedMode = (FingerprintIsolationMode)Math.Clamp(deviceIsolationMode.SelectedIndex, 0, 2);
+            currentDeviceFingerprint = currentDeviceFingerprint with { Mode = selectedMode };
             UpdateDeviceSummary();
         };
         regenerateDevice.Click += (_, _) =>
         {
+            var nextMode = currentDeviceFingerprint.Mode == FingerprintIsolationMode.CdpOnlyClean
+                ? FingerprintIsolationMode.CdpOnlyClean
+                : FingerprintIsolationMode.FullDeterministic;
             currentDeviceFingerprint = DeviceFingerprintGenerator.CreateUnique(
                 [currentDeviceFingerprint],
                 enabled: true,
-                avoidPrevious: currentDeviceFingerprint);
-            deviceIsolation.Checked = true;
+                avoidPrevious: currentDeviceFingerprint,
+                mode: nextMode);
+            deviceIsolationMode.SelectedIndex = (int)nextMode;
             UpdateDeviceSummary();
         };
 
@@ -168,7 +178,8 @@ internal sealed class ProfileEditorForm : Form
         var selectedTags = Lines(tags); var selectedFolders = Lines(folders);
         var storageSlug = slug.Text.Trim();
         var createCompatibility = compatibility.Checked;
-        var selectedDeviceProfile = currentDeviceFingerprint with { Enabled = deviceIsolation.Checked };
+        var selectedMode = (FingerprintIsolationMode)Math.Clamp(deviceIsolationMode.SelectedIndex, 0, 2);
+        var selectedDeviceProfile = currentDeviceFingerprint with { Mode = selectedMode };
         var deviceChanged = original is not null && originalDeviceFingerprint != selectedDeviceProfile;
         try
         {

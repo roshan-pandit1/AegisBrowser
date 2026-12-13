@@ -48,8 +48,9 @@ public sealed class ProfileDashboard(string root, IProfileRepository repository,
         return repository is ProfileRepository profiles ? profiles.GetDeviceFingerprintBySlug(slug) : null;
     }
 
-    public DeviceFingerprintProfile PreviewNewDeviceFingerprint(bool enabled = true)
+    public DeviceFingerprintProfile PreviewNewDeviceFingerprint(bool enabled = true, FingerprintIsolationMode? mode = null)
     {
+        var effectiveMode = mode ?? (enabled ? FingerprintIsolationMode.FullDeterministic : FingerprintIsolationMode.Off);
         if (repository is ProfileRepository profiles)
         {
             var existing = profiles.List()
@@ -57,9 +58,9 @@ public sealed class ProfileDashboard(string root, IProfileRepository repository,
                 .Where(fp => fp is not null)
                 .Select(fp => fp!)
                 .ToArray();
-            return DeviceFingerprintGenerator.CreateUnique(existing, enabled: enabled);
+            return DeviceFingerprintGenerator.CreateUnique(existing, enabled: effectiveMode != FingerprintIsolationMode.Off, mode: effectiveMode);
         }
-        return DeviceFingerprintGenerator.CreateUnique([], enabled: enabled);
+        return DeviceFingerprintGenerator.CreateUnique([], enabled: effectiveMode != FingerprintIsolationMode.Off, mode: effectiveMode);
     }
 
     public ProfileDefinition CreateWithRegionalSettings(
@@ -74,9 +75,18 @@ public sealed class ProfileDashboard(string root, IProfileRepository repository,
         if (repository is not ProfileRepository profiles)
             throw new InvalidOperationException("This profile repository cannot create profiles with regional settings.");
         var privacy = compatibility ? new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility }.Effective() : null;
-        var created = profiles.CreateConfigured(draft, new ProfileSettingsSnapshot(privacy, null, settings), null, enableDeviceFingerprint: enableDeviceFingerprint);
+        var targetMode = explicitDeviceFingerprint?.Mode
+            ?? (enableDeviceFingerprint ? FingerprintIsolationMode.FullDeterministic : FingerprintIsolationMode.Off);
+        if (!enableDeviceFingerprint && explicitDeviceFingerprint is null)
+            targetMode = FingerprintIsolationMode.Off;
+        var created = profiles.CreateConfigured(
+            draft,
+            new ProfileSettingsSnapshot(privacy, null, settings),
+            null,
+            enableDeviceFingerprint: targetMode != FingerprintIsolationMode.Off,
+            fingerprintMode: targetMode);
         if (explicitDeviceFingerprint is not null)
-            _ = profiles.SaveDeviceFingerprint(created, explicitDeviceFingerprint with { Enabled = enableDeviceFingerprint });
+            _ = profiles.SaveDeviceFingerprint(created, explicitDeviceFingerprint with { Mode = targetMode });
         return created;
     }
 

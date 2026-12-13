@@ -14,11 +14,14 @@ internal sealed class ProxySettingsForm : Form
     private readonly IProxySavedDiagnostics? diagnostics;
     private readonly IProxyConfigurationTransfer? transfer;
     private readonly IProxyTransportTester? transportTester;
+    private readonly IProxyGeoResolver? geoResolver;
     private readonly IProxyCredentialVault? credentialVault;
     private readonly bool isLiveProfile;
     private readonly bool hasCliProxyOverride;
     private ProfileProxyStatus? activeStatus;
+    private readonly string? lastUpstreamError;
     private readonly Func<ProxyConfiguration, Task<ProfileProxyStatus>>? onSavedLiveAsync;
+    private readonly Action<QaRegionalSettings>? onRegionalSettingsSynced;
     private readonly Func<string?> chooseExportPath, chooseImportPath;
 
     private readonly Panel bodyScrollPanel = new()
@@ -151,6 +154,14 @@ internal sealed class ProxySettingsForm : Form
         AutoSize = true,
         Margin = new Padding(0, 0, 8, 0)
     };
+    private readonly Button syncRegion = new()
+    {
+        Name = "SyncRegionFromProxy",
+        Text = "Sync Region from Proxy",
+        AccessibleName = "Sync Regional QA settings from proxy IP",
+        AutoSize = true,
+        Margin = new Padding(0, 0, 8, 0)
+    };
     private readonly Button cancelTest = new()
     {
         Name = "CancelProxyTest",
@@ -277,6 +288,7 @@ internal sealed class ProxySettingsForm : Form
     private bool advancedExpanded;
 
     public string? SavedMessage { get; private set; }
+    public QaRegionalSettings? SyncedRegionalSettings { get; private set; }
 
     public ProxySettingsForm(
         IProxyConfigurationEditor editor,
@@ -292,7 +304,10 @@ internal sealed class ProxySettingsForm : Form
         bool isLiveProfile = false,
         bool hasCliProxyOverride = false,
         ProfileProxyStatus? activeStatus = null,
-        Func<ProxyConfiguration, Task<ProfileProxyStatus>>? onSavedLiveAsync = null)
+        Func<ProxyConfiguration, Task<ProfileProxyStatus>>? onSavedLiveAsync = null,
+        IProxyGeoResolver? geoResolver = null,
+        Action<QaRegionalSettings>? onRegionalSettingsSynced = null,
+        string? lastUpstreamError = null)
     {
         this.editor = editor;
         this.profile = profile;
@@ -300,11 +315,14 @@ internal sealed class ProxySettingsForm : Form
         this.diagnostics = diagnostics;
         this.transfer = transfer;
         this.transportTester = transportTester ?? (diagnostics is null ? new ProxyTransportTester() : null);
+        this.geoResolver = geoResolver ?? (this.transportTester as IProxyGeoResolver) ?? (diagnostics is null ? new ProxyTransportTester() : null);
         this.credentialVault = credentialVault;
         this.isLiveProfile = isLiveProfile;
         this.hasCliProxyOverride = hasCliProxyOverride;
         this.activeStatus = activeStatus;
+        this.lastUpstreamError = lastUpstreamError;
         this.onSavedLiveAsync = onSavedLiveAsync;
+        this.onRegionalSettingsSynced = onRegionalSettingsSynced;
         this.chooseExportPath = chooseExportPath ?? ChooseExportPath;
         this.chooseImportPath = chooseImportPath ?? ChooseImportPath;
         this.confirm = confirm ?? (message => MessageBox.Show(this, message, "Proxy settings", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes);
@@ -413,24 +431,26 @@ internal sealed class ProxySettingsForm : Form
         AddFieldRow(FieldLabel("Password", "ProxyPasswordLabel"), passwordRow, 6);
         bodyLayout.Controls.Add(credentialHint, 1, 7);
 
-        // Row 8: Prominent Test connection button + Cancel test (while running) + inline plain-language result.
+        // Row 8: Prominent Test connection + Sync Region from Proxy + Cancel test (while running) + inline plain-language result.
         var testRow = new TableLayoutPanel
         {
             Name = "ProxyTestRow",
             Dock = DockStyle.Fill,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 3,
+            ColumnCount = 4,
             RowCount = 1,
             Margin = new Padding(0, 6, 0, 2)
         };
         testRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         testRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        testRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         testRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
         testRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         testRow.Controls.Add(test, 0, 0);
-        testRow.Controls.Add(cancelTest, 1, 0);
-        testRow.Controls.Add(testResult, 2, 0);
+        testRow.Controls.Add(syncRegion, 1, 0);
+        testRow.Controls.Add(cancelTest, 2, 0);
+        testRow.Controls.Add(testResult, 3, 0);
         bodyLayout.Controls.Add(testRow, 1, 8);
 
         // Row 9 & 10: Collapsible "Advanced ▸" section (collapsed by default).
@@ -574,6 +594,7 @@ internal sealed class ProxySettingsForm : Form
         export.Click += async (_, _) => await ExportSaved();
         import.Click += async (_, _) => await ImportConfiguration();
         test.Click += async (_, _) => await TestEnteredProxyAsync();
+        syncRegion.Click += async (_, _) => await SyncRegionFromEnteredProxyAsync();
         cancelTest.Click += (_, _) => testCancellation?.Cancel();
         Shown += (_, _) => FitDialogToContent();
         FormClosing += (_, e) =>
@@ -697,6 +718,8 @@ internal sealed class ProxySettingsForm : Form
             {
                 { IsFailClosed: true, ErrorMessage: { } err } =>
                     $"Standard application proxy \u2014 fail-closed (blocked: {err}) \u2022 Changes apply immediately in real time.",
+                { IsActiveProxy: true } when !string.IsNullOrWhiteSpace(lastUpstreamError) =>
+                    $"{activeStatus.ProxyModeText} \u2022 Upstream error: {lastUpstreamError} \u2022 Changes apply immediately.",
                 { IsActiveProxy: true } =>
                     $"{activeStatus.ProxyModeText} \u2022 Changes apply immediately in real time.",
                 _ =>
@@ -764,6 +787,7 @@ internal sealed class ProxySettingsForm : Form
 
         test.Enabled = proxied && !busy &&
             (transportTester is not null || (diagnostics is not null && currentSaved is not null && currentSaved.Settings.Protocol != ProxyProtocol.Direct));
+        syncRegion.Enabled = proxied && !busy && geoResolver is not null;
         cancelTest.Visible = testing;
         cancelTest.Enabled = testing;
 
@@ -909,6 +933,108 @@ internal sealed class ProxySettingsForm : Form
         }
     }
 
+    private (ProxyDraft Draft, ProxyCredentials? Credentials) BuildEnteredProbeDraftAndCredentials(ProxyProtocol selected)
+    {
+        var enteredHost = host.Text.Trim();
+        var enteredPort = decimal.ToInt32(port.Value);
+        var enteredLabel = label.Text.Trim();
+        var hasEnteredAnyAuth = username.Text.Length > 0 || password.Text.Length > 0;
+        ProxyCredentials? probeCredentials = null;
+        ProxyDraft probeDraft;
+
+        if (hasEnteredAnyAuth)
+        {
+            if (username.Text.Length == 0 || password.Text.Length == 0)
+                throw new ArgumentException("Enter both username and password to test proxy authentication.");
+            probeCredentials = new ProxyCredentials(username.Text, password.Text);
+            ProxyValidation.ValidateCredentialsForProtocol(selected, probeCredentials);
+            probeDraft = new ProxyDraft(selected, enteredHost, enteredPort, true, Guid.NewGuid(), enteredLabel, true);
+        }
+        else if (importedConfiguration && importedRequiresAuthentication)
+        {
+            throw new ArgumentException("Enter new credentials for the imported proxy configuration before testing.");
+        }
+        else if (HasActiveSavedCredential && currentSaved?.Settings.CredentialId is Guid savedId)
+        {
+            if (currentSaved.Settings.Protocol != selected || currentSaved.Settings.Port != enteredPort ||
+                !string.Equals(currentSaved.Settings.Host, enteredHost, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException("Enter credentials for the changed proxy endpoint, or click Clear saved credentials.");
+            }
+            if (credentialVault is null)
+                throw new IOException("Saved proxy credentials cannot be loaded in this context; enter username and password to test.");
+            probeCredentials = credentialVault.Read(profile.Id, savedId);
+            ProxyValidation.ValidateCredentialsForProtocol(selected, probeCredentials);
+            probeDraft = currentSaved.Settings;
+        }
+        else
+        {
+            probeDraft = new ProxyDraft(selected, enteredHost, enteredPort, false, null, enteredLabel, true);
+        }
+
+        ProxyValidation.Validate(probeDraft);
+        return (probeDraft, probeCredentials);
+    }
+
+    private async Task SyncRegionFromEnteredProxyAsync()
+    {
+        if (testing || saving || transferring || geoResolver is null) return;
+        try
+        {
+            var selected = (ProxyProtocol)protocol.SelectedIndex;
+            if (selected == ProxyProtocol.Direct)
+            {
+                testResult.Text = "Select HTTP, HTTPS, or SOCKS5h to sync region from a proxy.";
+                return;
+            }
+
+            var (probeDraft, probeCredentials) = BuildEnteredProbeDraftAndCredentials(selected);
+            var endpointText = diagnosticEndpoint.Text;
+            var customGeoEndpoint = string.IsNullOrWhiteSpace(endpointText) ? null : endpointText;
+            if (customGeoEndpoint is not null)
+                _ = ProxyTransportTester.ValidateEndpoint(customGeoEndpoint);
+
+            using var cancellation = new CancellationTokenSource();
+            testCancellation = cancellation;
+            testing = true;
+            SetBusy(true);
+            testResult.Text = $"Syncing region via {ProtocolDisplayName(selected)} {FormatEndpoint(probeDraft.Host, probeDraft.Port)}\u2026";
+
+            var geoResult = await Task.Run(() => geoResolver.ResolveGeoAsync(probeDraft, probeCredentials, customGeoEndpoint, cancellation.Token));
+            if (IsDisposed) return;
+
+            if (geoResult.Outcome == ProxyTransportOutcome.Connected && geoResult.RegionalSettings is { } synced)
+            {
+                onRegionalSettingsSynced?.Invoke(synced);
+                SyncedRegionalSettings = synced;
+                var ipNote = geoResult.ReportedIp is { Length: > 0 } ip ? $" (IP {ip})" : "";
+                testResult.Text = $"Synced region: {synced.QaTimezoneId} \u2022 {synced.QaLocale} \u2022 {synced.QaAcceptLanguage}{ipNote}";
+            }
+            else
+            {
+                testResult.Text = FormatFriendlyTestResult(new ProxyTransportResult(
+                    geoResult.Protocol,
+                    geoResult.Outcome,
+                    geoResult.TestedUtc,
+                    geoResult.Elapsed,
+                    geoResult.ReportedIp,
+                    geoResult.Detail));
+            }
+        }
+        catch (OperationCanceledException) { if (!IsDisposed) testResult.Text = "Region sync canceled."; }
+        catch (ArgumentException ex) { if (!IsDisposed) testResult.Text = ex.Message; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            if (!IsDisposed) testResult.Text = "Region sync failed (" + ex.Message.TrimEnd('.') + ")";
+        }
+        finally
+        {
+            testing = false;
+            testCancellation = null;
+            if (!IsDisposed) SetBusy(false);
+        }
+    }
+
     private async Task TestEnteredProxyAsync()
     {
         if (testing || saving || transferring) return;
@@ -937,44 +1063,9 @@ internal sealed class ProxySettingsForm : Form
                 return;
             }
 
-            var enteredHost = host.Text.Trim();
-            var enteredPort = decimal.ToInt32(port.Value);
-            var enteredLabel = label.Text.Trim();
-            var hasEnteredAnyAuth = username.Text.Length > 0 || password.Text.Length > 0;
-            ProxyCredentials? testCredentials = null;
-            ProxyDraft testDraft;
-
-            if (hasEnteredAnyAuth)
-            {
-                if (username.Text.Length == 0 || password.Text.Length == 0)
-                    throw new ArgumentException("Enter both username and password to test proxy authentication.");
-                testCredentials = new ProxyCredentials(username.Text, password.Text);
-                ProxyValidation.ValidateCredentialsForProtocol(selected, testCredentials);
-                testDraft = new ProxyDraft(selected, enteredHost, enteredPort, true, Guid.NewGuid(), enteredLabel, true);
-            }
-            else if (importedConfiguration && importedRequiresAuthentication)
-            {
-                throw new ArgumentException("Enter new credentials for the imported proxy configuration before testing.");
-            }
-            else if (HasActiveSavedCredential && currentSaved?.Settings.CredentialId is Guid savedId)
-            {
-                if (currentSaved.Settings.Protocol != selected || currentSaved.Settings.Port != enteredPort ||
-                    !string.Equals(currentSaved.Settings.Host, enteredHost, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new ArgumentException("Enter credentials for the changed proxy endpoint, or click Clear saved credentials.");
-                }
-                if (credentialVault is null)
-                    throw new IOException("Saved proxy credentials cannot be loaded in this context; enter username and password to test.");
-                testCredentials = credentialVault.Read(profile.Id, savedId);
-                ProxyValidation.ValidateCredentialsForProtocol(selected, testCredentials);
-                testDraft = currentSaved.Settings;
-            }
-            else
-            {
-                testDraft = new ProxyDraft(selected, enteredHost, enteredPort, false, null, enteredLabel, true);
-            }
-
-            ProxyValidation.Validate(testDraft);
+            var (testDraft, testCredentials) = BuildEnteredProbeDraftAndCredentials(selected);
+            var enteredHost = testDraft.Host;
+            var enteredPort = testDraft.Port;
             var hasDiagnosticUrl = !string.IsNullOrWhiteSpace(endpointText);
             if (hasDiagnosticUrl)
                 _ = ProxyTransportTester.ValidateEndpoint(endpointText);

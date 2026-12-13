@@ -21,14 +21,286 @@ public enum ProxyTransportOutcome
 public sealed record ProxyTransportResult(ProxyProtocol Protocol, ProxyTransportOutcome Outcome, DateTimeOffset TestedUtc,
     TimeSpan Elapsed, string? ReportedIp, string Detail);
 
+public sealed record ProxyGeoLocationResult(
+    ProxyProtocol Protocol,
+    ProxyTransportOutcome Outcome,
+    DateTimeOffset TestedUtc,
+    TimeSpan Elapsed,
+    string? ReportedIp,
+    string? CountryCode,
+    QaRegionalSettings? RegionalSettings,
+    string Detail);
+
 public interface IProxyTransportTester
 {
     Task<ProxyTransportResult> TestAsync(ProxyDraft draft, ProxyCredentials? credentials, string endpoint, CancellationToken cancellation);
 }
 
-/// <summary>Opt-in preflight testing HTTP, HTTPS and SOCKS5h proxy endpoints directly and reporting exact HTTP/SOCKS status.</summary>
-public sealed class ProxyTransportTester : IProxyTransportTester
+public interface IProxyGeoResolver
 {
+    Task<ProxyGeoLocationResult> ResolveGeoAsync(
+        ProxyDraft draft,
+        ProxyCredentials? credentials,
+        string? customEndpoint,
+        CancellationToken cancellation);
+}
+
+/// <summary>Maps IP geolocation JSON payloads to validated QaRegionalSettings without external SDK dependencies.</summary>
+public static class ProxyGeoMapper
+{
+    private static readonly Dictionary<string, string> PrimaryLocaleByCountry = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["US"] = "en-US", ["GB"] = "en-GB", ["CA"] = "en-CA", ["AU"] = "en-AU", ["NZ"] = "en-NZ", ["IE"] = "en-IE",
+        ["DE"] = "de-DE", ["AT"] = "de-AT", ["CH"] = "de-CH", ["FR"] = "fr-FR", ["BE"] = "nl-BE", ["NL"] = "nl-NL",
+        ["ES"] = "es-ES", ["MX"] = "es-MX", ["AR"] = "es-AR", ["CO"] = "es-CO", ["CL"] = "es-CL", ["PE"] = "es-PE",
+        ["PT"] = "pt-PT", ["BR"] = "pt-BR", ["IT"] = "it-IT", ["RS"] = "sr-Latn-RS", ["HR"] = "hr-HR", ["SI"] = "sl-SI",
+        ["BA"] = "bs-Latn-BA", ["BG"] = "bg-BG", ["RO"] = "ro-RO", ["HU"] = "hu-HU", ["PL"] = "pl-PL", ["CZ"] = "cs-CZ",
+        ["SK"] = "sk-SK", ["UA"] = "uk-UA", ["GR"] = "el-GR", ["TR"] = "tr-TR", ["SE"] = "sv-SE", ["NO"] = "nb-NO",
+        ["DK"] = "da-DK", ["FI"] = "fi-FI", ["IS"] = "is-IS", ["EE"] = "et-EE", ["LV"] = "lv-LV", ["LT"] = "lt-LT",
+        ["JP"] = "ja-JP", ["KR"] = "ko-KR", ["CN"] = "zh-CN", ["TW"] = "zh-TW", ["HK"] = "zh-HK", ["SG"] = "en-SG",
+        ["IN"] = "en-IN", ["PH"] = "en-PH", ["MY"] = "ms-MY", ["ID"] = "id-ID", ["TH"] = "th-TH", ["VN"] = "vi-VN",
+        ["IL"] = "he-IL", ["AE"] = "ar-AE", ["SA"] = "ar-SA", ["EG"] = "ar-EG", ["ZA"] = "en-ZA"
+    };
+
+    private static readonly Dictionary<string, string> FallbackCountryByTimezone = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Europe/Belgrade"] = "RS", ["America/New_York"] = "US", ["America/Chicago"] = "US",
+        ["America/Denver"] = "US", ["America/Los_Angeles"] = "US", ["Europe/London"] = "GB",
+        ["Europe/Berlin"] = "DE", ["Europe/Paris"] = "FR", ["Europe/Amsterdam"] = "NL",
+        ["Europe/Madrid"] = "ES", ["Europe/Rome"] = "IT", ["Europe/Warsaw"] = "PL",
+        ["Europe/Prague"] = "CZ", ["Europe/Bucharest"] = "RO", ["Europe/Zurich"] = "CH",
+        ["Europe/Vienna"] = "AT", ["Europe/Stockholm"] = "SE", ["Asia/Tokyo"] = "JP",
+        ["Asia/Seoul"] = "KR", ["Asia/Singapore"] = "SG", ["Asia/Kolkata"] = "IN",
+        ["Australia/Sydney"] = "AU", ["America/Toronto"] = "CA", ["America/Sao_Paulo"] = "BR"
+    };
+
+    public static bool TryParseGeoResponse(
+        ReadOnlySpan<byte> utf8Body,
+        out string? reportedIp,
+        out string? countryCode,
+        out QaRegionalSettings? regionalSettings,
+        out string error)
+    {
+        reportedIp = null;
+        countryCode = null;
+        regionalSettings = null;
+        error = "";
+
+        try
+        {
+            var text = Encoding.UTF8.GetString(utf8Body).Trim();
+            using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 8 });
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                error = "Geolocation endpoint did not return a JSON object.";
+                return false;
+            }
+
+            var root = doc.RootElement;
+            if (TryGetBool(root, "success", out var okFlag) && !okFlag)
+            {
+                error = TryGetString(root, "message") ?? "Geolocation lookup failed.";
+                return false;
+            }
+
+            var rawIp = TryGetString(root, "ip") ?? TryGetString(root, "query") ?? TryGetString(root, "ipAddress");
+            if (!string.IsNullOrWhiteSpace(rawIp) && IPAddress.TryParse(rawIp.Trim(), out var parsedIp))
+                reportedIp = parsedIp.ToString();
+
+            string? tz = null;
+            if (TryGetPropertyIgnoreCase(root, "timezone", out var tzProp))
+            {
+                if (tzProp.ValueKind == JsonValueKind.String)
+                    tz = tzProp.GetString();
+                else if (tzProp.ValueKind == JsonValueKind.Object)
+                    tz = TryGetString(tzProp, "id") ?? TryGetString(tzProp, "name");
+            }
+            tz ??= TryGetString(root, "time_zone") ?? TryGetString(root, "timeZone");
+
+            var cc = TryGetString(root, "country_code") ?? TryGetString(root, "countryCode");
+            if (string.IsNullOrWhiteSpace(cc))
+            {
+                var maybeCountry = TryGetString(root, "country");
+                if (maybeCountry is { Length: 2 } && maybeCountry.All(char.IsAsciiLetter))
+                    cc = maybeCountry;
+            }
+            if (!string.IsNullOrWhiteSpace(cc))
+                countryCode = cc.Trim().ToUpperInvariant();
+
+            var rawLangs = TryGetString(root, "locale") ?? TryGetString(root, "languages");
+            double? lat = TryGetDouble(root, "latitude") ?? TryGetDouble(root, "lat");
+            double? lon = TryGetDouble(root, "longitude") ?? TryGetDouble(root, "lon") ?? TryGetDouble(root, "lng");
+
+            regionalSettings = BuildRegionalSettings(tz, countryCode, rawLangs, lat, lon);
+            countryCode ??= ExtractCountryFromLocale(regionalSettings.QaLocale);
+            return true;
+        }
+        catch (ArgumentException ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+        catch (Exception ex) when (ex is JsonException or DecoderFallbackException)
+        {
+            error = "Geolocation endpoint did not return valid JSON metadata.";
+            return false;
+        }
+    }
+
+    public static QaRegionalSettings BuildRegionalSettings(
+        string? timezoneId,
+        string? countryCode,
+        string? rawLocaleOrLanguages = null,
+        double? latitude = null,
+        double? longitude = null)
+    {
+        var tz = timezoneId?.Trim();
+        if (string.IsNullOrWhiteSpace(tz) || tz.Length > 128 || !TimeZoneInfo.TryConvertIanaIdToWindowsId(tz, out _))
+            throw new ArgumentException("Geolocation response did not contain a valid IANA time zone.");
+
+        var cc = !string.IsNullOrWhiteSpace(countryCode) && countryCode.Trim().Length == 2 && countryCode.Trim().All(char.IsAsciiLetter)
+            ? countryCode.Trim().ToUpperInvariant()
+            : (FallbackCountryByTimezone.TryGetValue(tz, out var inferredCc) ? inferredCc : null);
+
+        var locale = ResolveLocale(cc, rawLocaleOrLanguages);
+        var primaryLang = locale.Split('-')[0].ToLowerInvariant();
+        var acceptLang = string.Equals(locale, primaryLang, StringComparison.OrdinalIgnoreCase)
+            ? locale
+            : $"{locale},{primaryLang};q=0.9";
+
+        double? validLat = null;
+        double? validLon = null;
+        if (latitude is double la && longitude is double lo &&
+            double.IsFinite(la) && double.IsFinite(lo) &&
+            la is >= -90 and <= 90 && lo is >= -180 and <= 180)
+        {
+            validLat = Math.Round(la, 4);
+            validLon = Math.Round(lo, 4);
+        }
+
+        var settings = new QaRegionalSettings
+        {
+            QaTimezoneId = tz,
+            QaLocale = locale,
+            QaAcceptLanguage = acceptLang,
+            QaLatitude = validLat,
+            QaLongitude = validLon
+        };
+        settings.Validate();
+        return settings;
+    }
+
+    private static string ResolveLocale(string? countryCode, string? rawLocaleOrLanguages)
+    {
+        if (!string.IsNullOrWhiteSpace(rawLocaleOrLanguages))
+        {
+            foreach (var token in rawLocaleOrLanguages.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var candidate = token.Split(';')[0].Trim().Replace('_', '-');
+                if (candidate.Contains('-', StringComparison.Ordinal) && TryValidateCulture(candidate, out var validExplicit))
+                    return validExplicit;
+            }
+        }
+
+        if (countryCode is not null)
+        {
+            if (string.Equals(countryCode, "RS", StringComparison.OrdinalIgnoreCase) && TryValidateCulture("sr-RS", out var srRs))
+                return srRs;
+
+            if (PrimaryLocaleByCountry.TryGetValue(countryCode, out var mapped) && TryValidateCulture(mapped, out var validMapped))
+                return validMapped;
+
+            var suffix = "-" + countryCode;
+            var match = CultureInfo.GetCultures(CultureTypes.SpecificCultures)
+                .Select(c => c.Name)
+                .FirstOrDefault(n => n.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && TryValidateCulture(n, out _));
+            if (match is not null && TryValidateCulture(match, out var validDynamic))
+                return validDynamic;
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawLocaleOrLanguages))
+        {
+            var first = rawLocaleOrLanguages.Split(',')[0].Split(';')[0].Trim().Replace('_', '-');
+            if (TryValidateCulture(first, out var fallbackExplicit))
+                return fallbackExplicit;
+        }
+
+        return "en-US";
+    }
+
+    private static bool TryValidateCulture(string candidate, out string normalized)
+    {
+        normalized = "";
+        if (string.IsNullOrWhiteSpace(candidate) || candidate.Length > 85)
+            return false;
+        try
+        {
+            var ci = CultureInfo.GetCultureInfo(candidate);
+            normalized = string.IsNullOrWhiteSpace(ci.Name) ? candidate : ci.Name;
+            var probe = new QaRegionalSettings { QaLocale = normalized };
+            probe.Validate();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? ExtractCountryFromLocale(string? locale)
+    {
+        if (string.IsNullOrWhiteSpace(locale)) return null;
+        var parts = locale.Split('-');
+        for (var i = parts.Length - 1; i >= 1; i--)
+        {
+            if (parts[i].Length == 2 && parts[i].All(char.IsAsciiLetter))
+                return parts[i].ToUpperInvariant();
+        }
+        return null;
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        foreach (var prop in obj.EnumerateObject())
+        {
+            if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+        value = default;
+        return false;
+    }
+
+    private static string? TryGetString(JsonElement obj, string name) =>
+        TryGetPropertyIgnoreCase(obj, name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static bool TryGetBool(JsonElement obj, string name, out bool result)
+    {
+        if (TryGetPropertyIgnoreCase(obj, name, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            result = v.GetBoolean();
+            return true;
+        }
+        result = false;
+        return false;
+    }
+
+    private static double? TryGetDouble(JsonElement obj, string name)
+    {
+        if (!TryGetPropertyIgnoreCase(obj, name, out var v)) return null;
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d)) return d;
+        if (v.ValueKind == JsonValueKind.String && double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
+            return parsed;
+        return null;
+    }
+}
+
+/// <summary>Opt-in preflight testing HTTP, HTTPS and SOCKS5h proxy endpoints directly and reporting exact HTTP/SOCKS status.</summary>
+public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResolver
+{
+    public const string DefaultGeoEndpoint = "https://ipwho.is/";
     private const int MaxResponseBytes = 4096;
     private const int MaxHeaderBytes = 16 * 1024;
     private const int MaxHeaderLines = 64;
@@ -126,7 +398,7 @@ public sealed class ProxyTransportTester : IProxyTransportTester
                 var connectHeader = await ReadHttpHeaderAsync(proxyStream, bounded.Token).ConfigureAwait(false);
                 var (connectStatus, connectStatusText, _, _) = ParseHttpResponseHeader(connectHeader);
                 if (connectStatus == 407)
-                    return Finish(ProxyTransportOutcome.AuthenticationFailed, $"HTTP {connectStatusText} (CONNECT).");
+                    return Finish(ProxyTransportOutcome.AuthenticationFailed, $"HTTP {connectStatusText} (CONNECT; invalid-credentials).");
                 if (connectStatus is < 200 or > 299)
                     return Finish(ProxyTransportOutcome.EndpointOrProxyFailed, $"HTTP {connectStatusText} (CONNECT).");
 
@@ -212,7 +484,7 @@ public sealed class ProxyTransportTester : IProxyTransportTester
             var header = await ReadHttpHeaderAsync(proxyStream, bounded.Token).ConfigureAwait(false);
             var (status, statusText, _, _) = ParseHttpResponseHeader(header);
             if (status == 407)
-                return Finish(ProxyTransportOutcome.AuthenticationFailed, $"HTTP {statusText}.");
+                return Finish(ProxyTransportOutcome.AuthenticationFailed, $"HTTP {statusText} (invalid-credentials).");
             if (status is >= 200 and <= 299)
                 return Finish(ProxyTransportOutcome.Connected, $"HTTP {statusText}.");
             if (status is 502 or 503 or 504)
@@ -231,6 +503,130 @@ public sealed class ProxyTransportTester : IProxyTransportTester
         { return Finish(ProxyTransportOutcome.ConnectionFailed, $"Connection to proxy failed ({ex.SocketErrorCode})."); }
         catch (IOException)
         { return Finish(ProxyTransportOutcome.Inconclusive, "The proxy closed the connection without a valid HTTP/SOCKS response."); }
+    }
+
+    public async Task<ProxyGeoLocationResult> ResolveGeoAsync(
+        ProxyDraft draft,
+        ProxyCredentials? credentials,
+        string? customEndpoint,
+        CancellationToken cancellation)
+    {
+        ProxyValidation.Validate(draft);
+        var effectiveEndpoint = string.IsNullOrWhiteSpace(customEndpoint) ? DefaultGeoEndpoint : customEndpoint.Trim();
+        var destination = ValidateEndpoint(effectiveEndpoint);
+        var timer = Stopwatch.StartNew();
+        ProxyGeoLocationResult FinishGeo(
+            ProxyTransportOutcome outcome,
+            string detail,
+            string? ip = null,
+            string? country = null,
+            QaRegionalSettings? regional = null) =>
+            new(draft.Protocol, outcome, DateTimeOffset.UtcNow, timer.Elapsed, ip, country, regional, detail);
+
+        if (draft.Protocol == ProxyProtocol.Direct)
+            return FinishGeo(ProxyTransportOutcome.Unsupported, "Select HTTP, HTTPS, or SOCKS5h to sync region from a proxy.");
+        if (draft.AuthenticationRequired && credentials is null)
+            return FinishGeo(ProxyTransportOutcome.MissingCredentials, "The proxy credentials are unavailable.");
+        if (!draft.AuthenticationRequired && credentials is not null)
+            throw new ArgumentException("Credentials were supplied for an unauthenticated proxy.");
+        if (credentials is not null)
+            ProxyValidation.ValidateCredentialsForProtocol(draft.Protocol, credentials);
+
+        var destinationHost = destination.IdnHost.Trim('[', ']');
+        if (string.Equals(draft.Host, destinationHost, StringComparison.OrdinalIgnoreCase) && draft.Port == destination.Port)
+            throw new ArgumentException("The geolocation endpoint must differ from the proxy endpoint.");
+
+        if (cancellation.IsCancellationRequested)
+            return FinishGeo(ProxyTransportOutcome.Canceled, "Region sync was canceled.");
+
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        bounded.CancelAfter(timeout);
+
+        try
+        {
+            var proxyAddress = await ResolveProxyAddressAsync(draft.Host, bounded.Token).ConfigureAwait(false);
+            using var tcp = new TcpClient(proxyAddress.AddressFamily);
+            await tcp.ConnectAsync(proxyAddress, draft.Port, bounded.Token).ConfigureAwait(false);
+            using var proxyTls = draft.Protocol == ProxyProtocol.Https ? new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false) : null;
+            if (proxyTls is not null)
+            {
+                await proxyTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = draft.Host
+                }, bounded.Token).ConfigureAwait(false);
+            }
+            Stream proxyStream = proxyTls is null ? tcp.GetStream() : proxyTls;
+
+            if (draft.Protocol == ProxyProtocol.Socks5)
+            {
+                var socksHandshake = await NegotiateSocks5ConnectAsync(proxyStream, destinationHost, destination.Port, credentials, bounded.Token).ConfigureAwait(false);
+                if (socksHandshake.Outcome != ProxyTransportOutcome.Connected)
+                    return FinishGeo(socksHandshake.Outcome, socksHandshake.Detail);
+
+                using var targetTls = destination.Scheme == Uri.UriSchemeHttps
+                    ? new SslStream(proxyStream, leaveInnerStreamOpen: false)
+                    : null;
+                if (targetTls is not null)
+                {
+                    await targetTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                    {
+                        TargetHost = destinationHost
+                    }, bounded.Token).ConfigureAwait(false);
+                }
+                Stream targetStream = targetTls is null ? proxyStream : targetTls;
+                var originRequest = Encoding.ASCII.GetBytes(
+                    $"GET {destination.PathAndQuery} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: AegisBrowser/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+                await targetStream.WriteAsync(originRequest, bounded.Token).ConfigureAwait(false);
+                return await ReadGeoHttpResponseAsync(targetStream, "SOCKS5h 0x00 Succeeded; ", allow407AsProxyAuth: false, FinishGeo, bounded.Token).ConfigureAwait(false);
+            }
+
+            if (destination.Scheme == Uri.UriSchemeHttp)
+            {
+                var baseRequest = $"GET {destination.AbsoluteUri} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: AegisBrowser/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+                var requestBytes = BuildHttpProxyRequest(baseRequest, credentials);
+                try { await proxyStream.WriteAsync(requestBytes, bounded.Token).ConfigureAwait(false); }
+                finally { CryptographicOperations.ZeroMemory(requestBytes); }
+                return await ReadGeoHttpResponseAsync(proxyStream, "", allow407AsProxyAuth: true, FinishGeo, bounded.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                var authority = AuthorityWithPort(destination);
+                var connectRequest = $"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n";
+                var connectBytes = BuildHttpProxyRequest(connectRequest, credentials);
+                try { await proxyStream.WriteAsync(connectBytes, bounded.Token).ConfigureAwait(false); }
+                finally { CryptographicOperations.ZeroMemory(connectBytes); }
+
+                var connectHeader = await ReadHttpHeaderAsync(proxyStream, bounded.Token).ConfigureAwait(false);
+                var (connectStatus, connectStatusText, _, _) = ParseHttpResponseHeader(connectHeader);
+                if (connectStatus == 407)
+                    return FinishGeo(ProxyTransportOutcome.AuthenticationFailed, $"HTTP {connectStatusText} (CONNECT; invalid-credentials).");
+                if (connectStatus is < 200 or > 299)
+                    return FinishGeo(ProxyTransportOutcome.EndpointOrProxyFailed, $"HTTP {connectStatusText} (CONNECT).");
+
+                using var targetTls = new SslStream(proxyStream, leaveInnerStreamOpen: false);
+                await targetTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = destinationHost
+                }, bounded.Token).ConfigureAwait(false);
+
+                var originRequest = Encoding.ASCII.GetBytes(
+                    $"GET {destination.PathAndQuery} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: AegisBrowser/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+                await targetTls.WriteAsync(originRequest, bounded.Token).ConfigureAwait(false);
+                return await ReadGeoHttpResponseAsync(targetTls, $"CONNECT {connectStatusText}; ", allow407AsProxyAuth: false, FinishGeo, bounded.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        { return FinishGeo(ProxyTransportOutcome.Canceled, "Region sync was canceled."); }
+        catch (OperationCanceledException)
+        { return FinishGeo(ProxyTransportOutcome.TimedOut, "Region sync timed out; the proxy or geolocation endpoint may be unavailable."); }
+        catch (ProxyDnsResolutionException)
+        { return FinishGeo(ProxyTransportOutcome.NameResolutionFailed, "Proxy DNS name resolution failed."); }
+        catch (AuthenticationException)
+        { return FinishGeo(ProxyTransportOutcome.TlsFailed, "A TLS handshake with the proxy or geolocation endpoint failed certificate validation."); }
+        catch (SocketException ex)
+        { return FinishGeo(ProxyTransportOutcome.ConnectionFailed, $"Connection to proxy or geolocation endpoint failed ({ex.SocketErrorCode})."); }
+        catch (IOException)
+        { return FinishGeo(ProxyTransportOutcome.Inconclusive, "The transport ended without a complete HTTP/SOCKS response."); }
     }
 
     public static Uri ValidateEndpoint(string endpoint)
@@ -338,7 +734,7 @@ public sealed class ProxyTransportTester : IProxyTransportTester
             if (authReply[0] != 0x01)
                 return (ProxyTransportOutcome.EndpointOrProxyFailed, $"Invalid SOCKS5h RFC 1929 auth version 0x{authReply[0]:X2}.");
             if (authReply[1] != 0x00)
-                return (ProxyTransportOutcome.AuthenticationFailed, $"SOCKS5h authentication failed (RFC 1929 status 0x{authReply[1]:X2} Rejected).");
+                return (ProxyTransportOutcome.AuthenticationFailed, $"SOCKS5h authentication failed (RFC 1929 status 0x{authReply[1]:X2} Rejected — invalid-credentials).");
             return (ProxyTransportOutcome.Connected, "SOCKS5h 0x00 OK (authentication accepted; enter a Diagnostic URL to test target forwarding).");
         }
 
@@ -435,7 +831,7 @@ public sealed class ProxyTransportTester : IProxyTransportTester
         }
 
         if (allow407AsProxyAuth && status == 407)
-            return finish(ProxyTransportOutcome.AuthenticationFailed, $"{prefix}HTTP {statusText}.", null);
+            return finish(ProxyTransportOutcome.AuthenticationFailed, $"{prefix}HTTP {statusText} (invalid-credentials).", null);
         if (status is < 200 or > 299)
             return finish(ProxyTransportOutcome.EndpointOrProxyFailed, $"{prefix}HTTP {statusText}.", null);
         if (contentLength > MaxResponseBytes)
@@ -447,6 +843,44 @@ public sealed class ProxyTransportTester : IProxyTransportTester
 
         var ip = ParseReportedIp(body);
         return finish(ProxyTransportOutcome.Connected, $"{prefix}HTTP {statusText}.", ip);
+    }
+
+    private static async Task<ProxyGeoLocationResult> ReadGeoHttpResponseAsync(
+        Stream stream,
+        string prefix,
+        bool allow407AsProxyAuth,
+        Func<ProxyTransportOutcome, string, string?, string?, QaRegionalSettings?, ProxyGeoLocationResult> finish,
+        CancellationToken token)
+    {
+        string header;
+        int status;
+        string statusText;
+        long? contentLength;
+        bool chunked;
+        for (var interim = 0; ; interim++)
+        {
+            if (interim > 8) return finish(ProxyTransportOutcome.Inconclusive, "Too many informational HTTP responses.", null, null, null);
+            header = await ReadHttpHeaderAsync(stream, token).ConfigureAwait(false);
+            (status, statusText, contentLength, chunked) = ParseHttpResponseHeader(header);
+            if (status is >= 100 and < 200 && status != 101) continue;
+            break;
+        }
+
+        if (allow407AsProxyAuth && status == 407)
+            return finish(ProxyTransportOutcome.AuthenticationFailed, $"{prefix}HTTP {statusText} (invalid-credentials).", null, null, null);
+        if (status is < 200 or > 299)
+            return finish(ProxyTransportOutcome.EndpointOrProxyFailed, $"{prefix}HTTP {statusText}.", null, null, null);
+        if (contentLength > MaxResponseBytes)
+            return finish(ProxyTransportOutcome.Inconclusive, $"HTTP {statusText}, but the geolocation response exceeded the size limit.", null, null, null);
+
+        var body = await ReadBoundedBodyAsync(stream, contentLength, chunked, token).ConfigureAwait(false);
+        if (body is null)
+            return finish(ProxyTransportOutcome.Inconclusive, $"HTTP {statusText}, but the geolocation response exceeded the size limit.", null, null, null);
+
+        if (!ProxyGeoMapper.TryParseGeoResponse(body, out var ip, out var cc, out var regional, out var parseError) || regional is null)
+            return finish(ProxyTransportOutcome.Inconclusive, parseError, ip, cc, null);
+
+        return finish(ProxyTransportOutcome.Connected, $"{prefix}HTTP {statusText}.", ip, cc, regional);
     }
 
     private static async Task<string> ReadHttpHeaderAsync(Stream stream, CancellationToken token)

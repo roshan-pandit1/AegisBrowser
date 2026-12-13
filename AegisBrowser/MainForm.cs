@@ -111,6 +111,7 @@ public sealed partial class MainForm : Form
         DesktopStyle.Apply(this);
         ClientSize = new(1150, 740);
         MinimumSize = new(570, 340);
+        WebView2WindowGeometry.ApplyScreenClamping(this, standardDeviceFingerprint);
 
         var shell = new TableLayoutPanel
         {

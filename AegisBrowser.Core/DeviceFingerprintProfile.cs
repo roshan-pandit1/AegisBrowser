@@ -5,6 +5,13 @@ using System.Text.Json;
 
 namespace AegisBrowser.Core;
 
+public enum FingerprintIsolationMode
+{
+    Off = 0,
+    CdpOnlyClean = 1,
+    FullDeterministic = 2
+}
+
 public sealed record DeviceClientHintBrand(string Brand, string Version);
 
 /// <summary>
@@ -16,8 +23,36 @@ public sealed record DeviceFingerprintProfile
     public const int CurrentFormatVersion = 1;
     public const int DefaultFallbackMajorVersion = 134;
 
+    public static Func<string?>? LiveRuntimeVersionProvider { get; set; }
+
+    private FingerprintIsolationMode mode = FingerprintIsolationMode.FullDeterministic;
+
     public int FormatVersion { get; init; } = CurrentFormatVersion;
-    public bool Enabled { get; init; } = true;
+
+    public bool Enabled
+    {
+        get => mode != FingerprintIsolationMode.Off;
+        init
+        {
+            if (!value)
+                mode = FingerprintIsolationMode.Off;
+            else if (mode == FingerprintIsolationMode.Off)
+                mode = FingerprintIsolationMode.FullDeterministic;
+        }
+    }
+
+    public FingerprintIsolationMode Mode
+    {
+        get => mode;
+        init => mode = value;
+    }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool UsesJsRealmHooks => mode == FingerprintIsolationMode.FullDeterministic;
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool UsesHardwareSpoofing => mode == FingerprintIsolationMode.FullDeterministic;
+
     public string ProfileSeed { get; init; } = "";
 
     // Screen & Display Metrics
@@ -64,6 +99,8 @@ public sealed record DeviceFingerprintProfile
     {
         if (FormatVersion != CurrentFormatVersion)
             throw new ArgumentException("Unsupported device fingerprint profile format version.");
+        if (!Enum.IsDefined(Mode))
+            throw new ArgumentException("Unsupported device fingerprint isolation mode.");
         if (string.IsNullOrEmpty(ProfileSeed) || ProfileSeed.Length != 64 ||
             !ProfileSeed.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f')))
             throw new ArgumentException("ProfileSeed must be a 64-character lowercase hexadecimal string.");
@@ -103,28 +140,67 @@ public sealed record DeviceFingerprintProfile
             throw new ArgumentException("Invalid optional Windows font subset.");
     }
 
-    public static int ResolveMajorVersion(string? runtimeVersionOrUserAgent)
+    public static bool TryParseMajorVersion(string? runtimeVersionOrUserAgent, out int majorVersion)
     {
-        if (!string.IsNullOrWhiteSpace(runtimeVersionOrUserAgent))
-        {
-            var trimmed = runtimeVersionOrUserAgent.Trim();
-            var dotIdx = trimmed.IndexOf('.');
-            if (dotIdx > 0 && int.TryParse(trimmed[..dotIdx], NumberStyles.None, CultureInfo.InvariantCulture, out var directMajor) &&
-                directMajor is >= 100 and <= 999)
-                return directMajor;
+        majorVersion = 0;
+        if (string.IsNullOrWhiteSpace(runtimeVersionOrUserAgent))
+            return false;
 
-            const string marker = "Chrome/";
-            var chromeIdx = trimmed.IndexOf(marker, StringComparison.Ordinal);
-            if (chromeIdx >= 0)
+        var trimmed = runtimeVersionOrUserAgent.Trim();
+        var dotIdx = trimmed.IndexOf('.');
+        if (dotIdx > 0 && int.TryParse(trimmed[..dotIdx], NumberStyles.None, CultureInfo.InvariantCulture, out var directMajor) &&
+            directMajor is >= 100 and <= 999)
+        {
+            majorVersion = directMajor;
+            return true;
+        }
+
+        foreach (var marker in new[] { "Edg/", "Chrome/" })
+        {
+            var idx = trimmed.IndexOf(marker, StringComparison.Ordinal);
+            if (idx >= 0)
             {
-                var after = trimmed[(chromeIdx + marker.Length)..];
+                var after = trimmed[(idx + marker.Length)..];
                 var end = after.IndexOf('.');
                 if (end > 0 && int.TryParse(after[..end], NumberStyles.None, CultureInfo.InvariantCulture, out var uaMajor) &&
                     uaMajor is >= 100 and <= 999)
-                    return uaMajor;
+                {
+                    majorVersion = uaMajor;
+                    return true;
+                }
             }
         }
+
+        return false;
+    }
+
+    public static int ResolveMajorVersion(string? runtimeVersionOrUserAgent)
+    {
+        if (TryParseMajorVersion(runtimeVersionOrUserAgent, out var explicitMajor))
+            return explicitMajor;
+
+        if (LiveRuntimeVersionProvider is { } provider)
+        {
+            try
+            {
+                if (TryParseMajorVersion(provider(), out var liveMajor))
+                    return liveMajor;
+            }
+            catch
+            {
+            }
+        }
+
         return DefaultFallbackMajorVersion;
+    }
+
+    public (int MaxWidth, int MaxHeight) ComputeClampedWindowMaximumSize(double hostDpiScale = 1.0)
+    {
+        var sanitizedHostScale = double.IsFinite(hostDpiScale) && hostDpiScale > 0 ? hostDpiScale : 1.0;
+        var effectiveScale = Math.Max(1.0, Math.Min(sanitizedHostScale, DeviceScaleFactor));
+        var maxWidth = Math.Max(480, (int)Math.Floor(ScreenWidth * effectiveScale));
+        var maxHeight = Math.Max(320, (int)Math.Floor(AvailHeight * effectiveScale));
+        return (maxWidth, maxHeight);
     }
 
     public string BuildFullVersion(int majorVersion) =>
@@ -185,15 +261,27 @@ public sealed record DeviceFingerprintProfile
         return hexChars >= hex.Length ? hex : hex[..hexChars];
     }
 
+    [System.Text.Json.Serialization.JsonIgnore]
     public string SummaryText
     {
         get
         {
             var scalePct = (int)Math.Round(DeviceScaleFactor * 100.0);
-            var prefix = Enabled ? "Enabled" : "Disabled";
-            return string.Create(
-                CultureInfo.InvariantCulture,
-                $"{prefix} \u00b7 {ScreenWidth}\u00d7{ScreenHeight} ({scalePct}%) \u00b7 {HardwareConcurrency} cores / {DeviceMemoryGb} GB \u00b7 {WindowsReleaseLabel} \u00b7 {WebGlShortName}");
+            return Mode switch
+            {
+                FingerprintIsolationMode.Off =>
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Disabled \u00b7 {ScreenWidth}\u00d7{ScreenHeight} ({scalePct}%) \u00b7 {HardwareConcurrency} cores / {DeviceMemoryGb} GB \u00b7 {WindowsReleaseLabel} \u00b7 {WebGlShortName}"),
+                FingerprintIsolationMode.CdpOnlyClean =>
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"CDP-only clean \u00b7 {ScreenWidth}\u00d7{ScreenHeight} ({scalePct}%) \u00b7 {HardwareConcurrency} cores \u00b7 {WindowsReleaseLabel} \u00b7 Native GPU"),
+                _ =>
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Enabled (Full deterministic) \u00b7 {ScreenWidth}\u00d7{ScreenHeight} ({scalePct}%) \u00b7 {HardwareConcurrency} cores / {DeviceMemoryGb} GB \u00b7 {WindowsReleaseLabel} \u00b7 {WebGlShortName}")
+            };
         }
     }
 }
@@ -296,7 +384,11 @@ public static class DeviceFingerprintGenerator
         return Convert.ToHexString(bytes).ToLowerInvariant();
     }
 
-    public static DeviceFingerprintProfile CreateFromSeed(string profileSeed, bool enabled = true, int? slotHint = null)
+    public static DeviceFingerprintProfile CreateFromSeed(
+        string profileSeed,
+        bool enabled = true,
+        int? slotHint = null,
+        FingerprintIsolationMode? mode = null)
     {
         if (string.IsNullOrEmpty(profileSeed) || profileSeed.Length != 64)
             throw new ArgumentException("A 64-character lowercase hex seed is required.", nameof(profileSeed));
@@ -345,9 +437,11 @@ public static class DeviceFingerprintGenerator
             }
         }
 
+        var effectiveMode = mode ?? (enabled ? FingerprintIsolationMode.FullDeterministic : FingerprintIsolationMode.Off);
         var profile = new DeviceFingerprintProfile
         {
-            Enabled = enabled,
+            Enabled = effectiveMode != FingerprintIsolationMode.Off,
+            Mode = effectiveMode,
             ProfileSeed = profileSeed,
             ScreenWidth = screen.Width,
             ScreenHeight = screen.Height,
@@ -391,7 +485,8 @@ public static class DeviceFingerprintGenerator
     public static DeviceFingerprintProfile CreateUnique(
         IReadOnlyCollection<DeviceFingerprintProfile> existingProfiles,
         bool enabled = true,
-        DeviceFingerprintProfile? avoidPrevious = null)
+        DeviceFingerprintProfile? avoidPrevious = null,
+        FingerprintIsolationMode? mode = null)
     {
         var usedSeeds = existingProfiles.Select(p => p.ProfileSeed).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (avoidPrevious is not null)
@@ -494,9 +589,11 @@ public static class DeviceFingerprintGenerator
                 break;
         }
 
+        var effectiveMode = mode ?? (enabled ? FingerprintIsolationMode.FullDeterministic : FingerprintIsolationMode.Off);
         var result = new DeviceFingerprintProfile
         {
-            Enabled = enabled,
+            Enabled = effectiveMode != FingerprintIsolationMode.Off,
+            Mode = effectiveMode,
             ProfileSeed = seed,
             ScreenWidth = screen.Width,
             ScreenHeight = screen.Height,

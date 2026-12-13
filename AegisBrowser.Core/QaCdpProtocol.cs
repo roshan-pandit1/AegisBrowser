@@ -26,6 +26,22 @@ public static class QaCdpProtocol
         return tags.Length == 0 ? null : string.Join(",", tags);
     }
 
+    public static IReadOnlyList<string> ExtractVoiceLocaleTags(QaRegionalSettings settings)
+    {
+        var list = new List<string>();
+        if (!string.IsNullOrWhiteSpace(settings.QaLocale))
+            list.Add(settings.QaLocale.Trim());
+        if (ExtractAcceptLanguageTags(settings) is { } clean)
+        {
+            foreach (var tag in clean.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!list.Contains(tag, StringComparer.OrdinalIgnoreCase))
+                    list.Add(tag);
+            }
+        }
+        return list;
+    }
+
     public static string? AppendBrowserLanguageArguments(string? baseArguments, QaRegionalSettings settings)
     {
         var parts = new List<string>();
@@ -121,10 +137,11 @@ public static class QaCdpProtocol
             calls.Add(("Network.setExtraHTTPHeaders", JsonSerializer.Serialize(new { headers = new Dictionary<string, string> { ["Accept-Language"] = language } })));
         }
 
-        if (activeFp is not null)
+        if (activeFp is { UsesJsRealmHooks: true })
         {
             var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(userAgent);
-            calls.Add(("Page.addScriptToExecuteOnDocumentCreated", DeviceFingerprintProtocol.BuildAddScriptParametersJson(activeFp, major)));
+            var voiceTags = ExtractVoiceLocaleTags(settings);
+            calls.Add(("Page.addScriptToExecuteOnDocumentCreated", DeviceFingerprintProtocol.BuildAddScriptParametersJson(activeFp, major, voiceTags)));
             calls.Add(("Fetch.enable", DeviceFingerprintProtocol.FetchEnableWorkerScripts));
         }
 
@@ -163,10 +180,11 @@ public static class QaCdpProtocol
             calls.Add(("Network.setExtraHTTPHeaders", JsonSerializer.Serialize(new { headers = new Dictionary<string, string> { ["Accept-Language"] = language } })));
         }
 
-        if (activeFp is not null)
+        if (activeFp is { UsesJsRealmHooks: true })
         {
             var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(userAgent);
-            var workerScript = DeviceFingerprintProtocol.BuildWorkerBootstrapScript(activeFp, major);
+            var voiceTags = ExtractVoiceLocaleTags(settings);
+            var workerScript = DeviceFingerprintProtocol.BuildWorkerBootstrapScript(activeFp, major, voiceTags);
             calls.Add(("Runtime.evaluate", DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(workerScript)));
         }
 
@@ -183,10 +201,11 @@ public static class QaCdpProtocol
         var calls = MainFrameOverrides(settings, userAgent, deviceFingerprint, majorVersion);
         foreach (var (method, parameters) in calls)
             await send(null, method, parameters);
-        if (deviceFingerprint is { Enabled: true })
+        if (deviceFingerprint is { UsesJsRealmHooks: true })
         {
             var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(userAgent);
-            var currentDocScript = DeviceFingerprintProtocol.BuildWindowBootstrapScript(deviceFingerprint, major);
+            var voiceTags = ExtractVoiceLocaleTags(settings);
+            var currentDocScript = DeviceFingerprintProtocol.BuildWindowBootstrapScript(deviceFingerprint, major, voiceTags);
             await send(null, "Runtime.evaluate", DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(currentDocScript));
         }
         if (calls.Count > 0)
@@ -214,7 +233,7 @@ public static class QaCdpProtocol
             // Browser-side ServiceWorkerDevToolsAgentHost attaches at pid=0 before the worker thread starts;
             // Fetch.enable is browser-process safe at pid=0 and allows injecting the deterministic worker bootstrap
             // into the serviceworker script response before line 1 executes.
-            if (deviceFingerprint is { Enabled: true })
+            if (deviceFingerprint is { UsesJsRealmHooks: true })
                 await send(sessionId, "Fetch.enable", DeviceFingerprintProtocol.FetchEnableWorkerScripts);
             await send(sessionId, "Target.setAutoAttach", AutoAttach);
             if (waitingForDebugger)
@@ -230,10 +249,11 @@ public static class QaCdpProtocol
         foreach (var (method, parameters) in overrides)
             await send(sessionId, method, parameters);
 
-        if (!isWorker && deviceFingerprint is { Enabled: true })
+        if (!isWorker && deviceFingerprint is { UsesJsRealmHooks: true })
         {
             var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(userAgent);
-            var frameScript = DeviceFingerprintProtocol.BuildWindowBootstrapScript(deviceFingerprint, major);
+            var voiceTags = ExtractVoiceLocaleTags(settings);
+            var frameScript = DeviceFingerprintProtocol.BuildWindowBootstrapScript(deviceFingerprint, major, voiceTags);
             await send(sessionId, "Runtime.evaluate", DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(frameScript));
         }
 

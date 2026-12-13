@@ -16,11 +16,18 @@ internal static class WebView2HardeningAndRegionalQaTests
         await RunOnStaAsync(async () =>
         {
             await RunProxyLeakHardeningAndHotSwapTestsAsync(check);
+            await RunPrivateNetworkContainmentTestsAsync(check);
+            await RunFingerprintAlignmentModesAndClampingTestsAsync(check);
+            await RunProxyAutoGeoSyncAndUpstreamErrorTestsAsync(check);
             await RunRegionalQaBelgradeConsistencyTestsAsync(check);
             await RunBlankRegionalQaHostDefaultsTestAsync(check);
             await RunPerProfileStorageAndCredentialIsolationTestsAsync(check);
         });
     }
+
+    private static int CountFlagOccurrences(string arguments, string flagPrefix) =>
+        arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Count(t => t.StartsWith(flagPrefix, StringComparison.OrdinalIgnoreCase));
 
     private static async Task RunProxyLeakHardeningAndHotSwapTestsAsync(Action<bool, string> check)
     {
@@ -38,6 +45,18 @@ internal static class WebView2HardeningAndRegionalQaTests
               browserArgs.Contains("--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"", StringComparison.Ordinal) &&
               browserArgs.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal),
             "proxied WebView2 browser arguments enforce QUIC/DNS-prefetch disable, host-resolver block, and WebRTC proxy-only UDP");
+        check(CountFlagOccurrences(browserArgs, "--disable-features=") == 1 &&
+              browserArgs.Contains("--disable-features=AsyncDns,DnsOverHttps,UseDnsHttpsSvcb", StringComparison.Ordinal),
+            "proxied WebView2 browser arguments emit a single consolidated --disable-features containing AsyncDns, DnsOverHttps, and UseDnsHttpsSvcb");
+
+        var sampleFp = DeviceFingerprintGenerator.CreateUnique([], enabled: true, mode: FingerprintIsolationMode.FullDeterministic);
+        var fullMergedArgs = DeviceFingerprintProtocol.AppendBrowserArguments(browserArgs, sampleFp, WebView2RegionalQa.TryGetAvailableBrowserVersion()) ?? "";
+        check(CountFlagOccurrences(fullMergedArgs, "--disable-features=") == 1 &&
+              fullMergedArgs.Contains("AsyncDns", StringComparison.Ordinal) &&
+              fullMergedArgs.Contains("DnsOverHttps", StringComparison.Ordinal) &&
+              fullMergedArgs.Contains("UseDnsHttpsSvcb", StringComparison.Ordinal) &&
+              fullMergedArgs.Contains("WebGPU", StringComparison.Ordinal),
+            "combining proxied DNS containment with FullDeterministic fingerprint isolation preserves a single consolidated --disable-features flag including WebGPU");
 
         var userData = CreateTempDir("aegis-wv2-hardening-");
         try
@@ -119,6 +138,474 @@ internal static class WebView2HardeningAndRegionalQaTests
         finally
         {
             await DeleteTempDirSafeAsync(userData);
+        }
+    }
+
+    private static async Task RunPrivateNetworkContainmentTestsAsync(Action<bool, string> check)
+    {
+        using var publicOriginServer = new ProbeHttpServer();
+        using var localTargetServer = new ProbeHttpServer();
+        using var socksServer = new MultiHostSocks5hServer(new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["public-survey.qa.invalid"] = publicOriginServer.Port
+        });
+        await using var gateway = LoopbackProxyGateway.StartStandardProfile();
+        gateway.SwitchToUpstream(ProxyProtocol.Socks5, socksServer.Endpoint);
+
+        var compat = new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility }.Effective();
+        var browserArgs = WebView2ParityPolicy.BuildBrowserArguments(compat, gateway.Endpoint.Port) ?? "";
+        var userData = CreateTempDir("aegis-wv2-pna-containment-");
+        try
+        {
+            var env = await CoreWebView2Environment.CreateAsync(null, userData, new CoreWebView2EnvironmentOptions
+            {
+                AdditionalBrowserArguments = browserArgs,
+                EnableTrackingPrevention = WebView2ParityPolicy.TrackingPreventionEnabled(compat)
+            });
+
+            using var host = CreateHiddenHostForm(out var wv);
+            await wv.EnsureCoreWebView2Async(env);
+            var core = wv.CoreWebView2;
+            WebView2RegionalQa.AttachPrivateNetworkContainment(core);
+
+            // 1. Navigate to a public origin routed through SOCKS5h and attempt fetch + XHR against 127.0.0.1:<port> and localhost:<port>.
+            await NavigateAndWaitAsync(core, $"http://public-survey.qa.invalid:{publicOriginServer.Port}/echo-page");
+            var hitsBeforePublicProbe = localTargetServer.RequestCount;
+            var publicProbe = await EvalAsyncScriptAsync(core, $$"""
+                (async () => {
+                    let fetchBlocked = false;
+                    try {
+                        const r = await fetch('http://127.0.0.1:{{localTargetServer.Port}}/echo');
+                        fetchBlocked = !r.ok;
+                    } catch {
+                        fetchBlocked = true;
+                    }
+
+                    const xhrBlocked = await new Promise(resolve => {
+                        try {
+                            const xhr = new XMLHttpRequest();
+                            xhr.open('GET', 'http://127.0.0.1:{{localTargetServer.Port}}/echo', true);
+                            xhr.onload = () => resolve(xhr.status < 200 || xhr.status >= 300);
+                            xhr.onerror = () => resolve(true);
+                            xhr.ontimeout = () => resolve(true);
+                            xhr.timeout = 3000;
+                            xhr.send();
+                        } catch {
+                            resolve(true);
+                        }
+                    });
+
+                    let localhostBlocked = false;
+                    try {
+                        const r2 = await fetch('http://localhost:{{localTargetServer.Port}}/echo');
+                        localhostBlocked = !r2.ok;
+                    } catch {
+                        localhostBlocked = true;
+                    }
+
+                    return { fetchBlocked, xhrBlocked, localhostBlocked };
+                })()
+                """);
+
+            check(publicProbe.GetProperty("fetchBlocked").GetBoolean() &&
+                  publicProbe.GetProperty("xhrBlocked").GetBoolean() &&
+                  publicProbe.GetProperty("localhostBlocked").GetBoolean() &&
+                  localTargetServer.RequestCount == hitsBeforePublicProbe,
+                "public-origin fetch and XHR attempts to http://127.0.0.1:<port> and localhost are cleanly blocked without reaching local listeners");
+
+            // 2. Switch to a loopback test origin and verify cross-port fetch + XHR to http://127.0.0.1:<port> still work cleanly.
+            gateway.SwitchToDirect();
+            await NavigateAndWaitAsync(core, $"http://127.0.0.1:{publicOriginServer.Port}/echo-page");
+            var loopbackProbe = await EvalAsyncScriptAsync(core, $$"""
+                (async () => {
+                    const fetchJson = await fetch('http://127.0.0.1:{{localTargetServer.Port}}/echo').then(r => r.json());
+                    const xhrOk = await new Promise(resolve => {
+                        const xhr = new XMLHttpRequest();
+                        xhr.open('GET', 'http://127.0.0.1:{{localTargetServer.Port}}/echo', true);
+                        xhr.onload = () => resolve(xhr.status === 200 && xhr.responseText.includes('"ok":true'));
+                        xhr.onerror = () => resolve(false);
+                        xhr.send();
+                    });
+                    return { fetchOk: fetchJson && fetchJson.ok === true, xhrOk };
+                })()
+                """);
+
+            check(loopbackProbe.GetProperty("fetchOk").GetBoolean() &&
+                  loopbackProbe.GetProperty("xhrOk").GetBoolean() &&
+                  localTargetServer.RequestCount >= hitsBeforePublicProbe + 2,
+                "loopback test origins remain exempt and can perform cross-port fetch and XHR to http://127.0.0.1:<port>");
+
+            host.Close();
+        }
+        finally
+        {
+            await DeleteTempDirSafeAsync(userData);
+        }
+    }
+
+    private static async Task RunFingerprintAlignmentModesAndClampingTestsAsync(Action<bool, string> check)
+    {
+        using var probeServer = new ProbeHttpServer();
+        var liveAvailableVersion = CoreWebView2Environment.GetAvailableBrowserVersionString();
+        var expectedLiveMajor = DeviceFingerprintProfile.ResolveMajorVersion(liveAvailableVersion);
+
+        var belgradeQa = new QaRegionalSettings
+        {
+            QaTimezoneId = "Europe/Belgrade",
+            QaLocale = "sr-RS",
+            QaAcceptLanguage = "sr-RS,sr;q=0.9"
+        };
+
+        var seed = DeviceFingerprintGenerator.GenerateCryptographicSeed();
+        var baseFp = DeviceFingerprintGenerator.CreateFromSeed(seed) with
+        {
+            ScreenWidth = 1366,
+            ScreenHeight = 768,
+            AvailWidth = 1366,
+            AvailHeight = 720,
+            DeviceScaleFactor = 1.0,
+            HardwareConcurrency = 8
+        };
+        var cleanFp = baseFp with { Mode = FingerprintIsolationMode.CdpOnlyClean };
+        var fullFp = baseFp with { Mode = FingerprintIsolationMode.FullDeterministic };
+
+        var compat = new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility }.Effective();
+
+        // Part A: CdpOnlyClean mode — live runtime major version alignment, window geometry clamping, Regional QA + CDP metrics, ZERO JS hooks on Canvas/WebGL/AudioContext.
+        var userDataClean = CreateTempDir("aegis-wv2-cdp-clean-");
+        string cleanCanvasDataUrl;
+        try
+        {
+            var cleanArgs = DeviceFingerprintProtocol.AppendBrowserArguments(
+                QaCdpProtocol.AppendBrowserLanguageArguments(WebView2ParityPolicy.BuildBrowserArguments(compat), belgradeQa),
+                cleanFp,
+                liveAvailableVersion);
+            var envClean = await CoreWebView2Environment.CreateAsync(null, userDataClean, new CoreWebView2EnvironmentOptions
+            {
+                Language = belgradeQa.QaLocale,
+                AdditionalBrowserArguments = cleanArgs,
+                EnableTrackingPrevention = WebView2ParityPolicy.TrackingPreventionEnabled(compat)
+            });
+
+            var runtimeMajor = DeviceFingerprintProfile.ResolveMajorVersion(envClean.BrowserVersionString);
+            check(runtimeMajor == expectedLiveMajor && runtimeMajor >= 100,
+                $"live WebView2 runtime version ({envClean.BrowserVersionString}) resolves major version {runtimeMajor}");
+
+            using var oversizedForm = new WinForms.Form
+            {
+                ShowInTaskbar = false,
+                StartPosition = WinForms.FormStartPosition.Manual,
+                Location = new System.Drawing.Point(-32000, -32000),
+                Size = new System.Drawing.Size(1850, 1020),
+                MinimumSize = new System.Drawing.Size(570, 340)
+            };
+            WebView2WindowGeometry.ApplyScreenClamping(oversizedForm, cleanFp);
+            var wvClean = new WV2.WebView2 { Dock = WinForms.DockStyle.Fill };
+            oversizedForm.Controls.Add(wvClean);
+            oversizedForm.Show();
+
+            await wvClean.EnsureCoreWebView2Async(envClean);
+            var coreClean = wvClean.CoreWebView2;
+
+            var qaFailed = false;
+            using var qaClean = await WebView2RegionalQa.ConfigureAsync(
+                coreClean,
+                belgradeQa,
+                () => qaFailed = true,
+                deviceFingerprint: cleanFp);
+
+            await NavigateAndWaitAsync(coreClean, $"http://127.0.0.1:{probeServer.Port}/echo-page");
+            var cleanObs = await EvalAsyncScriptAsync(coreClean, """
+                (async () => {
+                    const net = await fetch('/headers-echo').then(r => r.json());
+                    const he = navigator.userAgentData
+                        ? await navigator.userAgentData.getHighEntropyValues(['fullVersionList', 'uaFullVersion', 'platformVersion'])
+                        : null;
+
+                    // Verify Canvas 2D pixels are completely untouched (exact [100, 150, 200, 255] across all 32x32 pixels).
+                    const c = document.createElement('canvas');
+                    c.width = 32; c.height = 32;
+                    const ctx = c.getContext('2d');
+                    ctx.fillStyle = 'rgb(100, 150, 200)';
+                    ctx.fillRect(0, 0, 32, 32);
+                    const img = ctx.getImageData(0, 0, 32, 32).data;
+                    let canvasExactUntouched = true;
+                    for (let i = 0; i < img.length; i += 4) {
+                        if (img[i] !== 100 || img[i + 1] !== 150 || img[i + 2] !== 200 || img[i + 3] !== 255) {
+                            canvasExactUntouched = false;
+                            break;
+                        }
+                    }
+
+                    // Verify AudioBuffer channel samples are completely untouched (exact 0.25 with zero deterministic delta).
+                    const OfflineCtx = window.OfflineAudioContext;
+                    const offline = new OfflineCtx(1, 256, 44100);
+                    const buf = offline.createBuffer(1, 256, 44100);
+                    const ch = buf.getChannelData(0);
+                    for (let i = 0; i < ch.length; i++) ch[i] = 0.25;
+                    const readBack = buf.getChannelData(0);
+                    let audioExactUntouched = true;
+                    for (let i = 0; i < readBack.length; i++) {
+                        if (readBack[i] !== 0.25) { audioExactUntouched = false; break; }
+                    }
+
+                    // Verify Function.prototype.toString and WebGL/Canvas/Audio prototype descriptors are genuine native V8 functions (no custom JS wrapper).
+                    const fnToStr = Function.prototype.toString;
+                    let fnToStringThrowsNative = false;
+                    try { fnToStr.call({}); } catch (err) { fnToStringThrowsNative = err instanceof TypeError; }
+
+                    const glCanvas = document.createElement('canvas');
+                    const gl = glCanvas.getContext('webgl');
+                    let webglReadExactUntouched = true;
+                    if (gl) {
+                        gl.clearColor(0.0, 1.0, 0.0, 1.0);
+                        gl.clear(gl.COLOR_BUFFER_BIT);
+                        const px = new Uint8Array(16 * 16 * 4);
+                        gl.readPixels(0, 0, 16, 16, gl.RGBA, gl.UNSIGNED_BYTE, px);
+                        for (let i = 0; i < px.length; i += 4) {
+                            if (px[i] !== 0 || px[i + 1] !== 255 || px[i + 2] !== 0 || px[i + 3] !== 255) {
+                                webglReadExactUntouched = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    return {
+                        ua: navigator.userAgent,
+                        httpUa: net.ua,
+                        httpSecChUa: net.secChUa,
+                        brands: navigator.userAgentData ? navigator.userAgentData.brands : [],
+                        fullVersionList: he ? he.fullVersionList : [],
+                        sw: screen.width,
+                        sh: screen.height,
+                        aw: screen.availWidth,
+                        ah: screen.availHeight,
+                        ow: window.outerWidth,
+                        oh: window.outerHeight,
+                        hc: navigator.hardwareConcurrency,
+                        tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                        lang: navigator.language,
+                        canvasExactUntouched,
+                        audioExactUntouched,
+                        webglReadExactUntouched,
+                        fnToStringThrowsNative,
+                        dataUrl: c.toDataURL()
+                    };
+                })()
+                """);
+
+            cleanCanvasDataUrl = cleanObs.GetProperty("dataUrl").GetString() ?? "";
+            var expectedChromeToken = $"Chrome/{runtimeMajor}.0.0.0";
+            var runtimeMajorText = runtimeMajor.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+            var nonGreaseBrandsMatch = cleanObs.GetProperty("brands").EnumerateArray()
+                .Where(b => (b.GetProperty("brand").GetString() ?? "") is "Chromium" or "Microsoft Edge" or "Google Chrome")
+                .All(b => b.GetProperty("version").GetString() == runtimeMajorText);
+            var fullBrandsMatch = cleanObs.GetProperty("fullVersionList").EnumerateArray()
+                .Where(b => (b.GetProperty("brand").GetString() ?? "") is "Chromium" or "Microsoft Edge" or "Google Chrome")
+                .All(b => (b.GetProperty("version").GetString() ?? "").StartsWith(runtimeMajorText + ".", StringComparison.Ordinal));
+
+            check(!qaFailed &&
+                  cleanObs.GetProperty("ua").GetString()!.Contains(expectedChromeToken, StringComparison.Ordinal) &&
+                  cleanObs.GetProperty("httpUa").GetString()!.Contains(expectedChromeToken, StringComparison.Ordinal) &&
+                  cleanObs.GetProperty("httpSecChUa").GetString()!.Contains($"v=\"{runtimeMajorText}\"", StringComparison.Ordinal) &&
+                  nonGreaseBrandsMatch && fullBrandsMatch,
+                $"advertised HTTP/JS User-Agent and Sec-CH-UA / navigator.userAgentData major versions match live WebView2 runtime ({runtimeMajor})");
+
+            check(cleanObs.GetProperty("sw").GetInt32() == 1366 &&
+                  cleanObs.GetProperty("sh").GetInt32() == 768 &&
+                  cleanObs.GetProperty("hc").GetInt32() == 8 &&
+                  cleanObs.GetProperty("tz").GetString() == "Europe/Belgrade" &&
+                  string.Equals(cleanObs.GetProperty("lang").GetString(), "sr-RS", StringComparison.OrdinalIgnoreCase) &&
+                  cleanObs.GetProperty("canvasExactUntouched").GetBoolean() &&
+                  cleanObs.GetProperty("webglReadExactUntouched").GetBoolean() &&
+                  cleanObs.GetProperty("audioExactUntouched").GetBoolean() &&
+                  cleanObs.GetProperty("fnToStringThrowsNative").GetBoolean(),
+                "CdpOnlyClean mode leaves Canvas, WebGL, and AudioContext completely untouched while applying CDP screen, UA, hardwareConcurrency, and Regional QA overrides");
+
+            var cleanOuterW = cleanObs.GetProperty("ow").GetInt32();
+            var cleanOuterH = cleanObs.GetProperty("oh").GetInt32();
+            var cleanScreenW = cleanObs.GetProperty("sw").GetInt32();
+            var cleanAvailH = cleanObs.GetProperty("ah").GetInt32();
+            check(cleanOuterW <= cleanScreenW && cleanOuterH <= cleanAvailH,
+                $"clamped host window enforces window.outerWidth ({cleanOuterW}) <= screen.width ({cleanScreenW}) and window.outerHeight ({cleanOuterH}) <= screen.availHeight ({cleanAvailH})");
+
+            oversizedForm.Close();
+        }
+        finally
+        {
+            await DeleteTempDirSafeAsync(userDataClean);
+        }
+
+        // Part B: FullDeterministic mode — deterministic seed-keyed Canvas/WebGL/Audio isolation + WebGPU disabled + speechSynthesis locale filtering + native toString.
+        var userDataFull = CreateTempDir("aegis-wv2-full-det-");
+        try
+        {
+            var fullArgs = DeviceFingerprintProtocol.AppendBrowserArguments(
+                QaCdpProtocol.AppendBrowserLanguageArguments(WebView2ParityPolicy.BuildBrowserArguments(compat), belgradeQa),
+                fullFp,
+                liveAvailableVersion);
+            var envFull = await CoreWebView2Environment.CreateAsync(null, userDataFull, new CoreWebView2EnvironmentOptions
+            {
+                Language = belgradeQa.QaLocale,
+                AdditionalBrowserArguments = fullArgs,
+                EnableTrackingPrevention = WebView2ParityPolicy.TrackingPreventionEnabled(compat)
+            });
+
+            using var fullForm = new WinForms.Form
+            {
+                ShowInTaskbar = false,
+                StartPosition = WinForms.FormStartPosition.Manual,
+                Location = new System.Drawing.Point(-32000, -32000),
+                Size = new System.Drawing.Size(1900, 1050),
+                MinimumSize = new System.Drawing.Size(570, 340)
+            };
+            WebView2WindowGeometry.ApplyScreenClamping(fullForm, fullFp);
+            var wvFull = new WV2.WebView2 { Dock = WinForms.DockStyle.Fill };
+            fullForm.Controls.Add(wvFull);
+            fullForm.Show();
+
+            await wvFull.EnsureCoreWebView2Async(envFull);
+            var coreFull = wvFull.CoreWebView2;
+
+            var fullQaFailed = false;
+            Exception? fullQaDiagError = null;
+            using var qaFull = await WebView2RegionalQa.ConfigureAsync(
+                coreFull,
+                belgradeQa,
+                () => fullQaFailed = true,
+                diagnostic: (_, ex) => fullQaDiagError = ex,
+                deviceFingerprint: fullFp);
+
+            await NavigateAndWaitAsync(coreFull, $"http://127.0.0.1:{probeServer.Port}/echo-page");
+            var fullObs = await EvalAsyncScriptAsync(coreFull, """
+                (async () => {
+                    const c = document.createElement('canvas');
+                    c.width = 32; c.height = 32;
+                    const ctx = c.getContext('2d');
+                    ctx.fillStyle = 'rgb(100, 150, 200)';
+                    ctx.fillRect(0, 0, 32, 32);
+
+                    let webGpuDisabled = !('gpu' in navigator);
+                    if (!webGpuDisabled && navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {
+                        try {
+                            const adapter = await navigator.gpu.requestAdapter();
+                            webGpuDisabled = adapter === null;
+                        } catch {
+                            webGpuDisabled = true;
+                        }
+                    }
+
+                    const voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
+                    const leakedForeignVoices = voices
+                        .map(v => String(v.lang || ''))
+                        .filter(l => !l.toLowerCase().startsWith('sr'));
+                    const getVoicesToString = window.speechSynthesis
+                        ? Function.prototype.toString.call(window.speechSynthesis.getVoices)
+                        : '';
+
+                    return {
+                        ua: navigator.userAgent,
+                        webGpuDisabled,
+                        leakedForeignCount: leakedForeignVoices.length,
+                        getVoicesToString,
+                        ow: window.outerWidth,
+                        oh: window.outerHeight,
+                        sw: screen.width,
+                        ah: screen.availHeight,
+                        dataUrl: c.toDataURL()
+                    };
+                })()
+                """);
+
+            var fullMajor = DeviceFingerprintProfile.ResolveMajorVersion(envFull.BrowserVersionString);
+            check(!fullQaFailed &&
+                  fullQaDiagError is null &&
+                  fullObs.GetProperty("ua").GetString()!.Contains($"Chrome/{fullMajor}.0.0.0", StringComparison.Ordinal) &&
+                  fullObs.GetProperty("webGpuDisabled").GetBoolean() &&
+                  fullObs.GetProperty("leakedForeignCount").GetInt32() == 0 &&
+                  fullObs.GetProperty("getVoicesToString").GetString() == "function getVoices() { [native code] }" &&
+                  fullObs.GetProperty("dataUrl").GetString() != cleanCanvasDataUrl &&
+                  fullObs.GetProperty("ow").GetInt32() <= fullObs.GetProperty("sw").GetInt32() &&
+                  fullObs.GetProperty("oh").GetInt32() <= fullObs.GetProperty("ah").GetInt32(),
+                "FullDeterministic mode aligns UA to live WebView2 major version, disables WebGPU, filters speechSynthesis.getVoices() to Regional QA locale with native toString, and clamps outer dimensions");
+
+            fullForm.Close();
+        }
+        finally
+        {
+            await DeleteTempDirSafeAsync(userDataFull);
+        }
+    }
+
+    private static async Task RunProxyAutoGeoSyncAndUpstreamErrorTestsAsync(Action<bool, string> check)
+    {
+        using var geoOrigin = new ProbeHttpServer();
+        using var httpProxy = new HostnameCapturingHttpProxyServer(geoOrigin.Port, allowLoopbackTarget: true);
+        var tempRoot = CreateTempDir("aegis-wv2-autogeosync-");
+        try
+        {
+            var profiles = new ProfileRepository(tempRoot);
+            var profile = profiles.Create("geo-sync-profile");
+            var profileDir = BrowserPolicy.ProfilePath(tempRoot, profile.Slug);
+            var proxyRepo = new ProxyRepository(tempRoot);
+            var vault = new ProxyCredentialVault(tempRoot);
+            var editor = new ProxyConfigurationEditor(tempRoot, proxyRepo, vault);
+            var tester = new ProxyTransportTester(TimeSpan.FromSeconds(5));
+
+            using var dialog = new ProxySettingsForm(
+                editor: editor,
+                profile: profile,
+                original: null,
+                confirm: _ => true,
+                transportTester: tester,
+                credentialVault: vault,
+                geoResolver: tester,
+                onRegionalSettingsSynced: synced =>
+                {
+                    using var lease = new ProfileLease(profileDir);
+                    new QaRegionalSettingsStore(profileDir).Save(synced);
+                });
+
+            dialog.ShowInTaskbar = false;
+            dialog.StartPosition = WinForms.FormStartPosition.Manual;
+            dialog.Location = new System.Drawing.Point(-32000, -32000);
+            dialog.Show();
+            WinForms.Application.DoEvents();
+
+            T Find<T>(string name) where T : WinForms.Control =>
+                dialog.Controls.Find(name, true).OfType<T>().Single();
+
+            Find<WinForms.TextBox>("ProxyQuickPaste").Text = $"127.0.0.1:{httpProxy.Endpoint.Port}";
+            Find<WinForms.TextBox>("ProxyDiagnosticEndpoint").Text = $"http://127.0.0.1:{geoOrigin.Port}/geo-json";
+
+            var syncBtn = Find<WinForms.Button>("SyncRegionFromProxy");
+            var resultLbl = Find<WinForms.Label>("ProxyTestResult");
+            check(syncBtn.Enabled && syncBtn.Text == "Sync Region from Proxy",
+                "ProxySettingsForm exposes enabled Sync Region from Proxy action when a proxy is entered");
+
+            syncBtn.PerformClick();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while ((!syncBtn.Enabled || !resultLbl.Text.StartsWith("Synced region:", StringComparison.Ordinal)) &&
+                   sw.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                await Task.Delay(25);
+            }
+
+            var persistedQa = new QaRegionalSettingsStore(profileDir).Load();
+            check(resultLbl.Text.Contains("Europe/Belgrade", StringComparison.Ordinal) &&
+                  persistedQa.QaTimezoneId == "Europe/Belgrade" &&
+                  !string.IsNullOrWhiteSpace(persistedQa.QaLocale) &&
+                  persistedQa.QaLocale.StartsWith("sr", StringComparison.OrdinalIgnoreCase) &&
+                  !string.IsNullOrWhiteSpace(persistedQa.QaAcceptLanguage) &&
+                  persistedQa.QaAcceptLanguage.StartsWith(persistedQa.QaLocale, StringComparison.OrdinalIgnoreCase),
+                $"Sync Region from Proxy queries geolocation through the configured proxy and populates Regional QA timezone, locale, and Accept-Language ({persistedQa.QaTimezoneId}, {persistedQa.QaLocale}, {persistedQa.QaAcceptLanguage})");
+
+            dialog.Close();
+        }
+        finally
+        {
+            await DeleteTempDirSafeAsync(tempRoot);
         }
     }
 
@@ -680,12 +1167,14 @@ internal static class WebView2HardeningAndRegionalQaTests
         private readonly TcpListener listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource cts = new();
         private readonly int destinationPort;
+        private readonly bool allowLoopbackTarget;
         public IPEndPoint Endpoint { get; }
         public ConcurrentBag<string> ObservedTargetHosts { get; } = [];
 
-        public HostnameCapturingHttpProxyServer(int destinationPort)
+        public HostnameCapturingHttpProxyServer(int destinationPort, bool allowLoopbackTarget = false)
         {
             this.destinationPort = destinationPort;
+            this.allowLoopbackTarget = allowLoopbackTarget;
             listener.Start();
             Endpoint = (IPEndPoint)listener.LocalEndpoint;
             _ = AcceptLoopAsync();
@@ -738,7 +1227,9 @@ internal static class WebView2HardeningAndRegionalQaTests
                         if (Uri.TryCreate(parts[1], UriKind.Absolute, out var targetUri))
                         {
                             ObservedTargetHosts.Add(targetUri.Host);
-                            if (!targetUri.Host.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase))
+                            var allowedHost = targetUri.Host.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase) ||
+                                              (allowLoopbackTarget && targetUri.Host == "127.0.0.1");
+                            if (!allowedHost)
                             {
                                 await s.WriteAsync("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), cts.Token);
                                 return;
@@ -769,8 +1260,10 @@ internal static class WebView2HardeningAndRegionalQaTests
     {
         private readonly TcpListener listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource cts = new();
+        private int requestCount;
         public int Port { get; }
         public int CrossOriginPort { get; set; }
+        public int RequestCount => Volatile.Read(ref requestCount);
 
         public ProbeHttpServer()
         {
@@ -802,17 +1295,34 @@ internal static class WebView2HardeningAndRegionalQaTests
                     var headerBytes = await ReadHttpHeaderBytesAsync(stream, cts.Token);
                     if (headerBytes.Length == 0) return;
                     var req = Encoding.ASCII.GetString(headerBytes);
+                    Interlocked.Increment(ref requestCount);
                     var lines = req.Split("\r\n");
                     var path = lines[0].Split(' ')[1];
                     var acceptLang = lines.Skip(1)
                         .FirstOrDefault(l => l.StartsWith("Accept-Language:", StringComparison.OrdinalIgnoreCase))
                         ?["Accept-Language:".Length..].Trim() ?? "";
+                    var uaHeader = lines.Skip(1)
+                        .FirstOrDefault(l => l.StartsWith("User-Agent:", StringComparison.OrdinalIgnoreCase))
+                        ?["User-Agent:".Length..].Trim() ?? "";
+                    var secChUaHeader = lines.Skip(1)
+                        .FirstOrDefault(l => l.StartsWith("Sec-CH-UA:", StringComparison.OrdinalIgnoreCase))
+                        ?["Sec-CH-UA:".Length..].Trim() ?? "";
 
                     var contentType = "text/html; charset=utf-8";
                     string body;
                     if (path.StartsWith("/echo-page", StringComparison.Ordinal))
                     {
                         body = "<!doctype html><body>{\"ok\":true}</body>";
+                    }
+                    else if (path.StartsWith("/headers-echo", StringComparison.Ordinal))
+                    {
+                        contentType = "application/json; charset=utf-8";
+                        body = JsonSerializer.Serialize(new { ok = true, ua = uaHeader, secChUa = secChUaHeader, acceptLanguage = acceptLang });
+                    }
+                    else if (path.StartsWith("/geo-json", StringComparison.Ordinal))
+                    {
+                        contentType = "application/json; charset=utf-8";
+                        body = "{\"ip\":\"198.51.100.88\",\"success\":true,\"country_code\":\"RS\",\"latitude\":44.7866,\"longitude\":20.4489,\"timezone\":{\"id\":\"Europe/Belgrade\"}}";
                     }
                     else if (path.StartsWith("/echo", StringComparison.Ordinal))
                     {

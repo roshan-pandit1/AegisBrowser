@@ -180,6 +180,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     private int available = 1;
     private int listenerFault;
     private int lastFailure;
+    private string? lastUpstreamError;
 
     private sealed class GatewayRoute
     {
@@ -285,9 +286,15 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
         }
         if (developerMode)
         {
-            currentRoute = standardProfileDynamic
-                ? GatewayRoute.CreateFailClosed(stopping.Token)
-                : GatewayRoute.CreateUpstream(stopping.Token, protocol, upstream, credentials, developerTlsHost);
+            if (standardProfileDynamic)
+            {
+                currentRoute = GatewayRoute.CreateFailClosed(stopping.Token);
+                lastUpstreamError = "502 Bad Gateway (proxy fail-closed)";
+            }
+            else
+            {
+                currentRoute = GatewayRoute.CreateUpstream(stopping.Token, protocol, upstream, credentials, developerTlsHost);
+            }
         }
         acceptLoop = AcceptAsync();
     }
@@ -298,6 +305,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     // Diagnostic only: concurrent requests can update this observation. It
     // does not authorize browsing or identify a particular request.
     public Failure LastFailure => (Failure)Volatile.Read(ref lastFailure);
+    public string? LastUpstreamError => Volatile.Read(ref lastUpstreamError);
 
     public GatewayRoutingMode CurrentMode
     {
@@ -492,6 +500,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
             }
             previous = currentRoute;
             currentRoute = nextRoute;
+            Volatile.Write(ref lastUpstreamError, nextRoute.Mode == GatewayRoutingMode.FailClosed ? "502 Bad Gateway (proxy fail-closed)" : null);
         }
         previous?.RetireAndRelease();
     }
@@ -780,6 +789,8 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                     long? contentLength = null;
                     var chunked = false;
                     var upgrade = false;
+                    string? requestOrigin = null;
+                    string? requestReferer = null;
                     foreach (var line in lines.Skip(1).Take(lines.Length - 3))
                     {
                         var colon = line.IndexOf(':');
@@ -801,9 +812,18 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                             chunked = true;
                         }
                         if (name.Equals("Upgrade", StringComparison.OrdinalIgnoreCase)) upgrade = true;
+                        if (name.Equals("Origin", StringComparison.OrdinalIgnoreCase)) requestOrigin ??= field;
+                        else if (name.Equals("Referer", StringComparison.OrdinalIgnoreCase)) requestReferer ??= field;
                     }
                     if ((chunked && contentLength is not null) || (connect && (chunked || contentLength.GetValueOrDefault() != 0)))
                         throw new InvalidDataException("Invalid request framing.");
+                    if (WebView2ParityPolicy.IsPrivateOrLoopbackHost(targetHost) &&
+                        (WebView2ParityPolicy.IsPublicWebOrigin(requestOrigin) || WebView2ParityPolicy.IsPublicWebOrigin(requestReferer)))
+                    {
+                        responseStarted = true;
+                        await stream.WriteAsync("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), deadline.Token).ConfigureAwait(false);
+                        return;
+                    }
                     // Authentication supplied by the local client belongs to this hop,
                     // not to the destination or to the configured upstream. Likewise,
                     // Proxy-Connection has no meaning on an origin connection.
@@ -873,6 +893,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                                 if (connect)
                                 {
                                     responseStarted = true;
+                                    Volatile.Write(ref lastUpstreamError, null);
                                     await stream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), deadline.Token).ConfigureAwait(false);
                                 }
                                 else
@@ -911,9 +932,22 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                                 // Authentication challenges belong to the upstream hop. Do
                                 // not forward them to the browser (or expose their contents).
                                 if (route.Mode == GatewayRoutingMode.Upstream && routeProtocol != ProxyProtocol.Socks5 && status == 407)
+                                {
+                                    Volatile.Write(ref lastUpstreamError, "HTTP 407 Proxy Authentication Required (invalid-credentials)");
                                     throw new Http407ObservedException();
+                                }
                                 var interim = status is >= 100 and < 200 && status != 101;
-                                if (!interim) responseStarted = true;
+                                if (!interim)
+                                {
+                                    responseStarted = true;
+                                    if (route.Mode == GatewayRoutingMode.Upstream)
+                                    {
+                                        if ((connect && status >= 400) || (!connect && status is 502 or 503 or 504))
+                                            Volatile.Write(ref lastUpstreamError, FormatUpstreamHttpStatus(status, responseParts));
+                                        else if (status is >= 200 and < 400)
+                                            Volatile.Write(ref lastUpstreamError, null);
+                                    }
+                                }
                                 await stream.WriteAsync(Encoding.Latin1.GetBytes(response), deadline.Token).ConfigureAwait(false);
                                 if (interim) continue;
                                 tunnel = (connect && status is >= 200 and < 300) || (!connect && upgrade && status == 101);
@@ -946,6 +980,28 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                         ex is OperationCanceledException && !stopping.IsCancellationRequested && !route.IsRetired ? Failure.Timeout :
                         ex is InvalidDataException ? Failure.InvalidMessage : Failure.TransportError;
                     Volatile.Write(ref lastFailure, (int)failure);
+                    if (!stopping.IsCancellationRequested && !route.IsRetired)
+                    {
+                        if (ex is Http407ObservedException)
+                            Volatile.Write(ref lastUpstreamError, "HTTP 407 Proxy Authentication Required (invalid-credentials)");
+                        else if (ex is ProxyAuthenticationRejectedException authEx)
+                            Volatile.Write(ref lastUpstreamError, authEx.Detail);
+                        else if (ex is UpstreamProxyStatusException upstreamEx)
+                            Volatile.Write(ref lastUpstreamError, upstreamEx.Detail);
+                        else if (route.Mode == GatewayRoutingMode.FailClosed)
+                            Volatile.Write(ref lastUpstreamError, "502 Bad Gateway (proxy fail-closed)");
+                        else if (route.Mode == GatewayRoutingMode.Upstream)
+                        {
+                            var detail = ex switch
+                            {
+                                AuthenticationException => "HTTPS proxy TLS handshake failed — 502 Bad Gateway",
+                                OperationCanceledException => "Upstream proxy timed out — 504 Gateway Timeout",
+                                SocketException sockEx => $"Upstream proxy unreachable ({sockEx.SocketErrorCode}) — 502 Bad Gateway",
+                                _ => "502 Bad Gateway (upstream proxy error)"
+                            };
+                            Volatile.Write(ref lastUpstreamError, detail);
+                        }
+                    }
                     if (!responseStarted && !stopping.IsCancellationRequested)
                     {
                         try { await stream.WriteAsync("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), stopping.Token).ConfigureAwait(false); }
@@ -1065,8 +1121,52 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
         throw new InvalidDataException("HTTP header too large.");
     }
 
-    private sealed class ProxyAuthenticationRejectedException : IOException;
+    private sealed class ProxyAuthenticationRejectedException(string detail = "SOCKS5h authentication rejected (invalid-credentials)") : IOException
+    {
+        public string Detail { get; } = detail;
+    }
+
+    private sealed class UpstreamProxyStatusException(string detail) : IOException
+    {
+        public string Detail { get; } = detail;
+    }
+
     private sealed class Http407ObservedException : IOException;
+
+    private static string FormatUpstreamHttpStatus(int status, string[] responseParts)
+    {
+        if (responseParts.Length >= 3 && !string.IsNullOrWhiteSpace(responseParts[2]))
+        {
+            var sanitized = new string(responseParts[2].Trim()
+                .Where(c => c is >= ' ' and <= '~')
+                .Take(48)
+                .ToArray())
+                .Trim();
+            if (sanitized.Length > 0)
+                return $"HTTP {status} {sanitized}";
+        }
+        return status switch
+        {
+            502 => "HTTP 502 Bad Gateway",
+            503 => "HTTP 503 Service Unavailable",
+            504 => "HTTP 504 Gateway Timeout",
+            403 => "HTTP 403 Forbidden",
+            _ => $"HTTP {status}"
+        };
+    }
+
+    private static string SocksFailureReason(byte replyCode) => replyCode switch
+    {
+        0x01 => "General SOCKS server failure",
+        0x02 => "Connection not allowed by ruleset",
+        0x03 => "Network unreachable",
+        0x04 => "Host unreachable",
+        0x05 => "Connection refused",
+        0x06 => "TTL expired",
+        0x07 => "Command not supported",
+        0x08 => "Address type not supported",
+        _ => "Connection rejected"
+    };
 
     private byte[] BuildUpstreamRequest(string request) =>
         BuildUpstreamRequest(request, username is not null && password is not null ? (username, password) : null);
@@ -1237,6 +1337,8 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
         if (methodResponse[0] != 5) throw new InvalidDataException("Invalid SOCKS5 method response version.");
         if (methodResponse[1] != requiredMethod)
         {
+            if (methodResponse[1] == 0xFF)
+                throw new ProxyAuthenticationRejectedException("SOCKS5h 0xFF authentication rejected (invalid-credentials)");
             throw new IOException("SOCKS5 authentication method not selected.");
         }
         if (credentials is { } c)
@@ -1253,7 +1355,8 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                 var response = new byte[2];
                 await stream.ReadExactlyAsync(response, token).ConfigureAwait(false);
                 if (response[0] != 1) throw new InvalidDataException("Invalid SOCKS5 authentication response version.");
-                if (response[1] != 0) throw new ProxyAuthenticationRejectedException();
+                if (response[1] != 0)
+                    throw new ProxyAuthenticationRejectedException($"SOCKS5h 0x{response[1]:X2} authentication rejected (invalid-credentials)");
             }
             finally { CryptographicOperations.ZeroMemory(authentication); }
         }
@@ -1269,7 +1372,9 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
         await stream.WriteAsync(request, token).ConfigureAwait(false);
         var reply = new byte[4];
         await stream.ReadExactlyAsync(reply, token).ConfigureAwait(false);
-        if (reply[0] != 5 || reply[1] != 0 || reply[2] != 0) throw new IOException("SOCKS5 connection rejected.");
+        if (reply[0] != 5 || reply[2] != 0) throw new IOException("SOCKS5 connection rejected.");
+        if (reply[1] != 0)
+            throw new UpstreamProxyStatusException($"SOCKS5h 0x{reply[1]:X2} ({SocksFailureReason(reply[1])}) — 502 Bad Gateway");
         var length = reply[3] switch
         {
             1 => 4,

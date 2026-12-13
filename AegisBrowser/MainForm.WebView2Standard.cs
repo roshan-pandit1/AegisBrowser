@@ -33,13 +33,16 @@ public sealed partial class MainForm
 
     private async Task<CoreWebView2Environment> CreateStandardEnvironmentCoreAsync()
     {
+        var liveRuntimeVersion = DeviceFingerprintProfile.TryParseMajorVersion(standardWebViewVersion, out _)
+            ? standardWebViewVersion
+            : WebView2RuntimeProbe.CheckInstalledEvergreenRuntime().Version;
         var languageArgs = QaCdpProtocol.AppendBrowserLanguageArguments(
             WebView2ParityPolicy.BuildBrowserArguments(standardStartupConfiguration, standardDeveloperGateway?.Endpoint.Port),
             standardQaSettings);
         var arguments = DeviceFingerprintProtocol.AppendBrowserArguments(
             languageArgs,
             standardDeviceFingerprint,
-            standardWebViewVersion);
+            liveRuntimeVersion);
         var options = new CoreWebView2EnvironmentOptions
         {
             AdditionalBrowserArguments = arguments,
@@ -121,7 +124,9 @@ public sealed partial class MainForm
             {
                 if (tabs.SelectedTab == page) UpdateNavigation();
             }),
-            dispatchShortcut: DispatchStandardWebView2Shortcut);
+            dispatchShortcut: DispatchStandardWebView2Shortcut,
+            getUpstreamProxyError: () => standardDeveloperGateway?.LastUpstreamError,
+            onNavigationCompletedProxyRefresh: () => Post(UpdateStandardProxyStatusBar));
 
         standardWebViewTabs[page] = tab;
         page.Disposed += (_, _) =>
@@ -179,12 +184,22 @@ public sealed partial class MainForm
     private void UpdateStandardProxyStatusBar()
     {
         var current = Volatile.Read(ref standardProxyStatus);
-        proxyStatusLabel.Text = current.IsFailClosed && current.ErrorMessage is { } error
-            ? $"Standard application proxy — fail-closed ({error}) |"
-            : current.StatusBarLabel;
-        proxyStatusLabel.ToolTipText = current.IsFailClosed && current.ErrorMessage is { } detail
-            ? $"{current.ProxyModeText}: {detail}"
-            : current.ProxyModeText;
+        var upstreamErr = standardDeveloperGateway?.LastUpstreamError;
+        if (current.IsFailClosed && current.ErrorMessage is { } error)
+        {
+            proxyStatusLabel.Text = $"Standard application proxy — fail-closed ({error}) |";
+            proxyStatusLabel.ToolTipText = $"{current.ProxyModeText}: {error}";
+        }
+        else if (current.IsActiveProxy && !string.IsNullOrWhiteSpace(upstreamErr))
+        {
+            proxyStatusLabel.Text = $"Standard application proxy — upstream error ({upstreamErr}) |";
+            proxyStatusLabel.ToolTipText = $"{current.ProxyModeText}: {upstreamErr}";
+        }
+        else
+        {
+            proxyStatusLabel.Text = current.StatusBarLabel;
+            proxyStatusLabel.ToolTipText = current.ProxyModeText;
+        }
     }
 
     private void RefreshStandardWebView2ProxyDiagnostics()
@@ -247,20 +262,42 @@ public sealed partial class MainForm
             var editor = new HeldLeaseProxyConfigurationEditor(proxyRepository, proxyVault, standardProfileLease);
             var transfer = new ProxyConfigurationTransfer(standardProfilesRoot, proxyRepository);
             var saved = editor.Load(definition);
+            var tester = new ProxyTransportTester();
+            var profilePath = BrowserPolicy.ProfilePath(standardProfilesRoot, standardProfileName);
             using var dialog = new ProxySettingsForm(
                 editor: editor,
                 profile: definition,
                 original: saved,
                 transfer: transfer,
-                transportTester: new ProxyTransportTester(),
+                transportTester: tester,
                 credentialVault: proxyVault,
                 isLiveProfile: true,
                 hasCliProxyOverride: standardDeveloperCliOverride,
                 activeStatus: Volatile.Read(ref standardProxyStatus),
-                onSavedLiveAsync: updated => ApplyStandardProfileProxyLiveAsync(definition.Id, proxyVault, updated));
+                onSavedLiveAsync: updated => ApplyStandardProfileProxyLiveAsync(definition.Id, proxyVault, updated),
+                geoResolver: tester,
+                onRegionalSettingsSynced: synced =>
+                {
+                    var store = new QaRegionalSettingsStore(profilePath);
+                    var existingQa = store.Load();
+                    var mergedQa = synced.QaLatitude.HasValue
+                        ? synced
+                        : synced with { QaLatitude = existingQa.QaLatitude, QaLongitude = existingQa.QaLongitude };
+                    mergedQa.Validate();
+                    store.Save(mergedQa);
+                },
+                lastUpstreamError: standardDeveloperGateway?.LastUpstreamError);
             proxyWindow = dialog;
             if (dialog.ShowDialog(this) == DialogResult.OK && !IsDisposed && !closing && dialog.SavedMessage is { } message)
-                status.Text = message;
+            {
+                status.Text = dialog.SyncedRegionalSettings is { } syncedQa
+                    ? $"{message} Synced Regional QA ({syncedQa.QaTimezoneId}, {syncedQa.QaLocale})."
+                    : message;
+            }
+            else if (!IsDisposed && !closing && dialog.SyncedRegionalSettings is { } syncedOnly)
+            {
+                status.Text = $"Synced Regional QA from proxy ({syncedOnly.QaTimezoneId}, {syncedOnly.QaLocale}; takes full effect on restart).";
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
         {

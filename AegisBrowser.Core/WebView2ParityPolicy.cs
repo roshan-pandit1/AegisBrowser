@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Sockets;
+
 namespace AegisBrowser.Core;
 
 public enum WebView2ResourceAction { Allow, ServeDiagnostics, Block }
@@ -18,17 +21,218 @@ public static class WebView2ParityPolicy
 {
     public static bool TrackingPreventionEnabled(PrivacyConfiguration configuration) => configuration.Mode != PrivacyMode.WebCompatibility;
 
-    public static string? BuildBrowserArguments(PrivacyConfiguration configuration, int? developerProxyPort = null)
+    public static readonly string[] ProxiedDnsContainmentDisabledFeatures =
+    [
+        "AsyncDns",
+        "DnsOverHttps",
+        "UseDnsHttpsSvcb"
+    ];
+
+    public static string? BuildBrowserArguments(
+        PrivacyConfiguration configuration,
+        int? developerProxyPort = null,
+        IEnumerable<string>? additionalDisabledFeatures = null)
     {
         var arguments = BuildPrivacySurfaceSummary(configuration).AdditionalBrowserArguments ?? "";
+        var disabledFeatures = new List<string>();
         if (developerProxyPort is int port)
         {
             if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(developerProxyPort));
             arguments += $" --proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --disable-quic --dns-prefetch-disable --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"";
             if (!arguments.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal))
                 arguments += " --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+            disabledFeatures.AddRange(ProxiedDnsContainmentDisabledFeatures);
         }
-        return string.IsNullOrWhiteSpace(arguments) ? null : arguments.Trim();
+        if (additionalDisabledFeatures is not null)
+            disabledFeatures.AddRange(additionalDisabledFeatures);
+
+        return ConsolidateDisableFeatures(arguments, disabledFeatures);
+    }
+
+    public static string? ConsolidateDisableFeatures(string? arguments, params IEnumerable<string> additionalFeatures) =>
+        ConsolidateFeatureSwitch(arguments, "--disable-features=", additionalFeatures);
+
+    public static string? ConsolidateDisableBlinkFeatures(string? arguments, params IEnumerable<string> additionalFeatures) =>
+        ConsolidateFeatureSwitch(arguments, "--disable-blink-features=", additionalFeatures);
+
+    private static string? ConsolidateFeatureSwitch(string? arguments, string switchPrefix, IEnumerable<string>? additionalFeatures)
+    {
+        var tokens = SplitCommandLineTokens(arguments);
+        var keptTokens = new List<string>(tokens.Count + 1);
+        var features = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var token in tokens)
+        {
+            if (token.StartsWith(switchPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                var rawCsv = token[switchPrefix.Length..].Trim().Trim('"');
+                foreach (var item in rawCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (seen.Add(item))
+                        features.Add(item);
+                }
+            }
+            else
+            {
+                keptTokens.Add(token);
+            }
+        }
+
+        if (additionalFeatures is not null)
+        {
+            foreach (var rawFeature in additionalFeatures)
+            {
+                if (string.IsNullOrWhiteSpace(rawFeature)) continue;
+                foreach (var item in rawFeature.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (seen.Add(item))
+                        features.Add(item);
+                }
+            }
+        }
+
+        if (features.Count > 0)
+            keptTokens.Add(switchPrefix + string.Join(",", features));
+
+        return keptTokens.Count == 0 ? null : string.Join(" ", keptTokens);
+    }
+
+    private static List<string> SplitCommandLineTokens(string? arguments)
+    {
+        var result = new List<string>();
+        if (string.IsNullOrWhiteSpace(arguments))
+            return result;
+
+        var start = -1;
+        var inQuotes = false;
+        for (var i = 0; i < arguments.Length; i++)
+        {
+            var c = arguments[i];
+            if (c == '"')
+            {
+                if (start < 0) start = i;
+                inQuotes = !inQuotes;
+            }
+            else if (!inQuotes && char.IsWhiteSpace(c))
+            {
+                if (start >= 0)
+                {
+                    result.Add(arguments[start..i]);
+                    start = -1;
+                }
+            }
+            else if (start < 0)
+            {
+                start = i;
+            }
+        }
+        if (start >= 0)
+            result.Add(arguments[start..]);
+
+        return result;
+    }
+
+    public static bool IsPrivateOrLoopbackHost(string? rawHost)
+    {
+        if (string.IsNullOrWhiteSpace(rawHost))
+            return false;
+
+        var host = rawHost.Trim().Trim('[', ']').TrimEnd('.');
+        if (host.Length == 0)
+            return false;
+
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var zoneIdx = host.IndexOf('%');
+        if (zoneIdx > 0)
+            host = host[..zoneIdx];
+
+        if (IPAddress.TryParse(host, out var ip))
+            return IsPrivateOrLoopbackAddress(ip);
+
+        if (Uri.TryCreate("http://" + host + "/", UriKind.Absolute, out var canonicalUri) &&
+            !string.IsNullOrEmpty(canonicalUri.DnsSafeHost) &&
+            !string.Equals(canonicalUri.DnsSafeHost, host, StringComparison.OrdinalIgnoreCase) &&
+            IPAddress.TryParse(canonicalUri.DnsSafeHost, out var canonicalIp))
+        {
+            return IsPrivateOrLoopbackAddress(canonicalIp);
+        }
+
+        return false;
+    }
+
+    public static bool IsPrivateOrLoopbackAddress(IPAddress address)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        var ip = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var b = ip.GetAddressBytes();
+            return b[0] == 127 ||                                  // 127.0.0.0/8 loopback
+                   b[0] == 10 ||                                   // 10.0.0.0/8 private
+                   (b[0] == 172 && b[1] is >= 16 and <= 31) ||     // 172.16.0.0/12 private
+                   (b[0] == 192 && b[1] == 168) ||                 // 192.168.0.0/16 private
+                   (b[0] == 169 && b[1] == 254) ||                 // 169.254.0.0/16 link-local
+                   b[0] == 0;                                      // 0.0.0.0/8 local "this host"
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.IPv6Any))
+                return true;
+            var b = ip.GetAddressBytes();
+            return (b[0] & 0xFE) == 0xFC ||                        // fc00::/7 Unique Local
+                   (b[0] == 0xFE && (b[1] & 0xC0) == 0x80);        // fe80::/10 Link-Local
+        }
+
+        return false;
+    }
+
+    public static bool IsPublicWebOrigin(string? uriString)
+    {
+        if (string.IsNullOrWhiteSpace(uriString) ||
+            IsDiagnosticsUrl(uriString) ||
+            uriString.Equals("about:blank", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (!Uri.TryCreate(uriString, UriKind.Absolute, out var uri))
+            return false;
+
+        if (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+            !uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (string.IsNullOrEmpty(uri.DnsSafeHost))
+            return false;
+
+        return !IsPrivateOrLoopbackHost(uri.DnsSafeHost);
+    }
+
+    public static bool IsCrossOriginPrivateNetworkRequest(
+        string? requestUri,
+        string? topLevelUri,
+        string? initiatorUri = null)
+    {
+        if (string.IsNullOrWhiteSpace(requestUri) || IsDiagnosticsUrl(requestUri))
+            return false;
+
+        if (!Uri.TryCreate(requestUri, UriKind.Absolute, out var targetUri) ||
+            string.IsNullOrEmpty(targetUri.DnsSafeHost))
+            return false;
+
+        if (!targetUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+            !targetUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
+            !targetUri.Scheme.Equals("ws", StringComparison.OrdinalIgnoreCase) &&
+            !targetUri.Scheme.Equals("wss", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (!IsPrivateOrLoopbackHost(targetUri.DnsSafeHost))
+            return false;
+
+        return IsPublicWebOrigin(initiatorUri) || IsPublicWebOrigin(topLevelUri);
     }
     private static readonly HashSet<string> SupportedPermissionKinds = new(StringComparer.Ordinal)
     {
@@ -70,7 +274,8 @@ public static class WebView2ParityPolicy
         string? resourceContextName,
         bool isMainFrame,
         bool disableRemoteFonts,
-        Func<NetworkRequest, FilterDecision> evaluateFilter)
+        Func<NetworkRequest, FilterDecision> evaluateFilter,
+        string? initiatorUri = null)
     {
         ArgumentNullException.ThrowIfNull(evaluateFilter);
         if (IsDiagnosticsUrl(requestUri))
@@ -83,6 +288,9 @@ public static class WebView2ParityPolicy
             return new(WebView2ResourceAction.Allow, new(false, false, "Internal / non-network resource"));
         if (string.IsNullOrEmpty(requestUri) || !BrowserPolicy.IsWebUrl(requestUri))
             return new(WebView2ResourceAction.Block, new(true, null, "Blocked non-web scheme or embedded credentials"));
+
+        if (IsCrossOriginPrivateNetworkRequest(requestUri, isMainFrame ? null : topLevelUri, initiatorUri))
+            return new(WebView2ResourceAction.Block, new(true, true, "Blocked cross-origin private or loopback network access from public page"));
 
         if (disableRemoteFonts && !isMainFrame && string.Equals(resourceContextName, "Font", StringComparison.OrdinalIgnoreCase))
         {

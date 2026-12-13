@@ -19,6 +19,7 @@ public sealed class WebView2RegionalQa : IDisposable
     private readonly Action<string, Exception>? diagnostic;
     private readonly CoreWebView2DevToolsProtocolEventReceiver receiver;
     private readonly CoreWebView2DevToolsProtocolEventReceiver? fetchReceiver;
+    private readonly List<string> registeredDocumentScriptIds = [];
     private bool disposed;
 
     private WebView2RegionalQa(
@@ -29,23 +30,95 @@ public sealed class WebView2RegionalQa : IDisposable
         Action failed,
         Action<string, Exception>? diagnostic)
     {
+        DeviceFingerprintProfile.LiveRuntimeVersionProvider ??= TryGetAvailableBrowserVersion;
         this.webView = webView;
         this.settings = settings;
         this.deviceFingerprint = deviceFingerprint is { Enabled: true } ? deviceFingerprint : null;
         userAgent = webView.Settings.UserAgent;
-        majorVersion = DeviceFingerprintProfile.ResolveMajorVersion(runtimeVersion ?? userAgent);
+        var liveBrowserVersion = TryGetLiveEnvironmentVersion(webView);
+        majorVersion = DeviceFingerprintProfile.ResolveMajorVersion(
+            DeviceFingerprintProfile.TryParseMajorVersion(liveBrowserVersion, out _)
+                ? liveBrowserVersion
+                : (runtimeVersion ?? userAgent));
         this.failed = failed;
         this.diagnostic = diagnostic;
 
         receiver = webView.GetDevToolsProtocolEventReceiver("Target.attachedToTarget");
         receiver.DevToolsProtocolEventReceived += Attached;
 
-        if (this.deviceFingerprint is not null)
+        if (this.deviceFingerprint is { UsesJsRealmHooks: true })
         {
-            workerBootstrapPrelude = DeviceFingerprintProtocol.BuildWorkerBootstrapScript(this.deviceFingerprint, majorVersion);
+            var voiceTags = QaCdpProtocol.ExtractVoiceLocaleTags(settings);
+            workerBootstrapPrelude = DeviceFingerprintProtocol.BuildWorkerBootstrapScript(this.deviceFingerprint, majorVersion, voiceTags);
             fetchReceiver = webView.GetDevToolsProtocolEventReceiver("Fetch.requestPaused");
             fetchReceiver.DevToolsProtocolEventReceived += FetchPaused;
         }
+    }
+
+    public static string? TryGetAvailableBrowserVersion()
+    {
+        try { return CoreWebView2Environment.GetAvailableBrowserVersionString(); }
+        catch { return null; }
+    }
+
+    private static string? TryGetLiveEnvironmentVersion(CoreWebView2 webView)
+    {
+        try { return webView.Environment?.BrowserVersionString; }
+        catch { return null; }
+    }
+
+    public static void AttachPrivateNetworkContainment(CoreWebView2 webView)
+    {
+        ArgumentNullException.ThrowIfNull(webView);
+        try
+        {
+            webView.AddWebResourceRequestedFilter(
+                "*",
+                CoreWebView2WebResourceContext.All,
+                CoreWebView2WebResourceRequestSourceKinds.All);
+        }
+        catch
+        {
+            webView.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+        }
+
+        string? pendingMainFrame = null;
+        webView.NavigationStarting += (_, nav) => pendingMainFrame = nav.Uri;
+        webView.NavigationCompleted += (_, _) => pendingMainFrame = null;
+        webView.WebResourceRequested += (_, e) =>
+        {
+            if (e.Response is not null) return;
+            var isMainFrame = e.ResourceContext == CoreWebView2WebResourceContext.Document &&
+                              !string.IsNullOrEmpty(pendingMainFrame) &&
+                              string.Equals(e.Request.Uri, pendingMainFrame, StringComparison.Ordinal);
+            var topUrl = isMainFrame ? null : (!string.IsNullOrEmpty(webView.Source) ? webView.Source : pendingMainFrame);
+            string? initiator = null;
+            try
+            {
+                if (e.Request.Headers.Contains("Origin"))
+                {
+                    var origin = e.Request.Headers.GetHeader("Origin");
+                    if (!string.IsNullOrWhiteSpace(origin) && !origin.Equals("null", StringComparison.OrdinalIgnoreCase))
+                        initiator = origin;
+                }
+                if (initiator is null && e.Request.Headers.Contains("Referer"))
+                {
+                    var referer = e.Request.Headers.GetHeader("Referer");
+                    if (!string.IsNullOrWhiteSpace(referer))
+                        initiator = referer;
+                }
+            }
+            catch { }
+
+            if (WebView2ParityPolicy.IsCrossOriginPrivateNetworkRequest(e.Request.Uri, topUrl, initiator))
+            {
+                e.Response = webView.Environment.CreateWebResourceResponse(
+                    Stream.Null,
+                    403,
+                    "Forbidden",
+                    "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n");
+            }
+        };
     }
 
     public static async Task<WebView2RegionalQa> ConfigureAsync(
@@ -95,6 +168,25 @@ public sealed class WebView2RegionalQa : IDisposable
     {
         try
         {
+            if (method == "Page.addScriptToExecuteOnDocumentCreated")
+            {
+                if (session is null)
+                {
+                    using var doc = JsonDocument.Parse(parameters);
+                    var source = doc.RootElement.GetProperty("source").GetString()
+                        ?? throw new InvalidDataException("Missing document bootstrap script source.");
+                    var scriptId = await webView.AddScriptToExecuteOnDocumentCreatedAsync(source);
+                    if (!string.IsNullOrEmpty(scriptId))
+                        registeredDocumentScriptIds.Add(scriptId);
+                    return JsonSerializer.Serialize(new { identifier = scriptId });
+                }
+
+                // CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync already injects into all child frames
+                // and cross-origin OOPIFs before page scripts execute, while WebView2 blocks raw CDP
+                // Page.addScriptToExecuteOnDocumentCreated with E_INVALIDARG.
+                return "{\"identifier\":\"webview2-child-frame\"}";
+            }
+
             return session is null
                 ? await webView.CallDevToolsProtocolMethodAsync(method, parameters)
                 : await webView.CallDevToolsProtocolMethodForSessionAsync(session, method, parameters);
@@ -226,5 +318,49 @@ public sealed class WebView2RegionalQa : IDisposable
         receiver.DevToolsProtocolEventReceived -= Attached;
         if (fetchReceiver is not null)
             fetchReceiver.DevToolsProtocolEventReceived -= FetchPaused;
+        foreach (var scriptId in registeredDocumentScriptIds)
+        {
+            try { webView.RemoveScriptToExecuteOnDocumentCreated(scriptId); }
+            catch { }
+        }
+        registeredDocumentScriptIds.Clear();
+    }
+}
+
+public static class WebView2WindowGeometry
+{
+    public static void ApplyScreenClamping(System.Windows.Forms.Form form, DeviceFingerprintProfile? fingerprint)
+    {
+        ArgumentNullException.ThrowIfNull(form);
+        if (fingerprint is not { Enabled: true })
+            return;
+
+        ClampCore(form, fingerprint);
+        form.DpiChanged += (_, _) =>
+        {
+            if (!form.IsDisposed)
+                ClampCore(form, fingerprint);
+        };
+    }
+
+    private static void ClampCore(System.Windows.Forms.Form form, DeviceFingerprintProfile fingerprint)
+    {
+        var dpiScale = form.DeviceDpi > 0 ? form.DeviceDpi / 96.0 : 1.0;
+        var (maxWidth, maxHeight) = fingerprint.ComputeClampedWindowMaximumSize(dpiScale);
+        if (form.MinimumSize.Width > maxWidth || form.MinimumSize.Height > maxHeight)
+        {
+            form.MinimumSize = new System.Drawing.Size(
+                Math.Min(form.MinimumSize.Width, maxWidth),
+                Math.Min(form.MinimumSize.Height, maxHeight));
+        }
+
+        if (form.WindowState == System.Windows.Forms.FormWindowState.Maximized)
+            form.WindowState = System.Windows.Forms.FormWindowState.Normal;
+
+        form.MaximumSize = new System.Drawing.Size(maxWidth, maxHeight);
+        var clampedWidth = Math.Min(form.Width, maxWidth);
+        var clampedHeight = Math.Min(form.Height, maxHeight);
+        if (form.Width != clampedWidth || form.Height != clampedHeight)
+            form.Size = new System.Drawing.Size(clampedWidth, clampedHeight);
     }
 }

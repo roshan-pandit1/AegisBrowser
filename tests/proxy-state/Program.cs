@@ -1,4 +1,8 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using AegisBrowser.Core;
+using Microsoft.Data.Sqlite;
 
 var count = 0;
 void Check(bool value)
@@ -326,6 +330,225 @@ try
 finally
 {
     try { if (Directory.Exists(bulkCreateRoot)) Directory.Delete(bulkCreateRoot, true); } catch { }
+}
+
+// DNS containment, consolidated --disable-features, private-network blocking, FingerprintIsolationMode SQLite migration, window clamping, and auto-geo sync checks.
+static int CountSwitch(string? args, string prefix) =>
+    string.IsNullOrWhiteSpace(args)
+        ? 0
+        : args.Split(' ', StringSplitOptions.RemoveEmptyEntries).Count(t => t.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+
+var compatCfg = new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility }.Effective();
+var proxiedBaseArgs = WebView2ParityPolicy.BuildBrowserArguments(compatCfg, 23456) ?? "";
+Check(CountSwitch(proxiedBaseArgs, "--disable-features=") == 1);
+Check(proxiedBaseArgs.Contains("--disable-features=AsyncDns,DnsOverHttps,UseDnsHttpsSvcb", StringComparison.Ordinal));
+Check(proxiedBaseArgs.Contains("--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"", StringComparison.Ordinal) &&
+      proxiedBaseArgs.Contains("--dns-prefetch-disable", StringComparison.Ordinal) &&
+      proxiedBaseArgs.Contains("--disable-quic", StringComparison.Ordinal) &&
+      proxiedBaseArgs.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal));
+
+var seedSample = DeviceFingerprintGenerator.GenerateCryptographicSeed();
+var fpClean = DeviceFingerprintGenerator.CreateFromSeed(seedSample, mode: FingerprintIsolationMode.CdpOnlyClean);
+var fpFull = DeviceFingerprintGenerator.CreateFromSeed(seedSample, mode: FingerprintIsolationMode.FullDeterministic);
+var fpOff = DeviceFingerprintGenerator.CreateFromSeed(seedSample, mode: FingerprintIsolationMode.Off);
+Check(fpClean is { Enabled: true, Mode: FingerprintIsolationMode.CdpOnlyClean, UsesJsRealmHooks: false, UsesHardwareSpoofing: false });
+Check(fpFull is { Enabled: true, Mode: FingerprintIsolationMode.FullDeterministic, UsesJsRealmHooks: true, UsesHardwareSpoofing: true });
+Check(fpOff is { Enabled: false, Mode: FingerprintIsolationMode.Off, UsesJsRealmHooks: false, UsesHardwareSpoofing: false });
+
+var combinedFullArgs = DeviceFingerprintProtocol.AppendBrowserArguments(
+    QaCdpProtocol.AppendBrowserLanguageArguments(proxiedBaseArgs, new QaRegionalSettings { QaLocale = "sr-RS", QaAcceptLanguage = "sr-RS,sr;q=0.9" }),
+    fpFull,
+    "146.0.3856.62") ?? "";
+Check(CountSwitch(combinedFullArgs, "--disable-features=") == 1 &&
+      combinedFullArgs.Contains("--disable-features=AsyncDns,DnsOverHttps,UseDnsHttpsSvcb,WebGPU", StringComparison.Ordinal) &&
+      combinedFullArgs.Contains("Chrome/146.0.0.0", StringComparison.Ordinal));
+
+var combinedCleanArgs = DeviceFingerprintProtocol.AppendBrowserArguments(proxiedBaseArgs, fpClean, "146.0.3856.62") ?? "";
+Check(CountSwitch(combinedCleanArgs, "--disable-features=") == 1 &&
+      combinedCleanArgs.Contains("--disable-features=AsyncDns,DnsOverHttps,UseDnsHttpsSvcb", StringComparison.Ordinal) &&
+      !combinedCleanArgs.Contains("WebGPU", StringComparison.Ordinal) &&
+      combinedCleanArgs.Contains("Chrome/146.0.0.0", StringComparison.Ordinal));
+
+var dedupedManual = WebView2ParityPolicy.ConsolidateDisableFeatures(
+    "--disable-quic --disable-features=AsyncDns,Foo --disable-features=DnsOverHttps,Foo",
+    "UseDnsHttpsSvcb", "WebGPU") ?? "";
+Check(CountSwitch(dedupedManual, "--disable-features=") == 1 &&
+      dedupedManual.Contains("--disable-features=AsyncDns,Foo,DnsOverHttps,UseDnsHttpsSvcb,WebGPU", StringComparison.Ordinal));
+
+// Private/loopback cross-origin containment checks.
+var filterSession = new PrivacySession(compatCfg);
+foreach (var blockedTarget in new[]
+{
+    "http://localhost:8080/probe",
+    "http://api.localhost:3000/status",
+    "http://127.0.0.1:9222/json",
+    "http://127.255.255.254:1080/",
+    "http://[::1]:8080/local",
+    "http://[::ffff:127.0.0.1]:8080/mapped",
+    "http://10.0.0.1/admin",
+    "http://172.16.0.1:8080/",
+    "http://172.31.255.254/",
+    "http://192.168.1.1/router",
+    "http://169.254.169.254/latest/meta-data/"
+})
+{
+    var decisionFromHttps = WebView2ParityPolicy.EvaluateResourceRequest(
+        blockedTarget, "GET", "https://survey-vendor.example/study", "Fetch", isMainFrame: false, disableRemoteFonts: false, filterSession.Evaluate);
+    var decisionFromHttp = WebView2ParityPolicy.EvaluateResourceRequest(
+        blockedTarget, "GET", "http://public-page.qa.invalid:5000/index.html", "XmlHttpRequest", isMainFrame: false, disableRemoteFonts: false, filterSession.Evaluate);
+    Check(decisionFromHttps.Action == WebView2ResourceAction.Block && decisionFromHttp.Action == WebView2ResourceAction.Block);
+}
+
+// Public non-RFC1918 addresses (e.g. 172.15.x.x, 172.32.x.x, 93.184.216.34) and loopback test origins remain allowed.
+foreach (var allowedPublicTarget in new[]
+{
+    "https://172.15.255.254/api",
+    "https://172.32.0.1/api",
+    "https://93.184.216.34/resource.js"
+})
+{
+    var pubDecision = WebView2ParityPolicy.EvaluateResourceRequest(
+        allowedPublicTarget, "GET", "https://survey-vendor.example/study", "Fetch", isMainFrame: false, disableRemoteFonts: false, filterSession.Evaluate);
+    Check(pubDecision.Action == WebView2ResourceAction.Allow);
+}
+
+foreach (var exemptOrigin in new[]
+{
+    "http://127.0.0.1:50001/main.html",
+    "http://localhost:50001/test.html",
+    "http://[::1]:50001/test.html",
+    BrowserPolicy.DiagnosticsUrl
+})
+{
+    var loopbackDecision = WebView2ParityPolicy.EvaluateResourceRequest(
+        "http://127.0.0.1:50002/echo", "GET", exemptOrigin, "Fetch", isMainFrame: false, disableRemoteFonts: false, filterSession.Evaluate);
+    Check(loopbackDecision.Action == WebView2ResourceAction.Allow);
+}
+
+// CDP-only clean mode emits native CDP overrides without JS prototype bootstrap scripts, while FullDeterministic emits JS bootstrap.
+var cleanQa = new QaRegionalSettings { QaTimezoneId = "Europe/Belgrade", QaLocale = "sr-RS", QaAcceptLanguage = "sr-RS,sr;q=0.9" };
+var cleanMainCalls = QaCdpProtocol.MainFrameOverrides(cleanQa, "Mozilla/5.0 Chrome/146.0.0.0", fpClean, 146);
+var cleanWorkerCalls = QaCdpProtocol.WorkerOverrides(cleanQa, "Mozilla/5.0 Chrome/146.0.0.0", fpClean, 146);
+Check(cleanMainCalls.Any(c => c.Method == "Emulation.setDeviceMetricsOverride") &&
+      cleanMainCalls.Any(c => c.Method == "Emulation.setUserAgentOverride" && c.Parameters.Contains("146", StringComparison.Ordinal)) &&
+      cleanMainCalls.Any(c => c.Method == "Emulation.setTimezoneOverride") &&
+      !cleanMainCalls.Any(c => c.Method == "Page.addScriptToExecuteOnDocumentCreated") &&
+      !cleanMainCalls.Any(c => c.Method == "Fetch.enable") &&
+      !cleanWorkerCalls.Any(c => c.Method == "Runtime.evaluate"));
+
+var fullMainCalls = QaCdpProtocol.MainFrameOverrides(cleanQa, "Mozilla/5.0 Chrome/146.0.0.0", fpFull, 146);
+Check(fullMainCalls.Any(c => c.Method == "Page.addScriptToExecuteOnDocumentCreated" && c.Parameters.Contains("patchSpeechSynthesis", StringComparison.Ordinal)) &&
+      fullMainCalls.Any(c => c.Method == "Fetch.enable"));
+
+// Window clamping calculation guarantees outer bounds never exceed ScreenWidth or AvailHeight.
+var smallFp = fpClean with { ScreenWidth = 1366, ScreenHeight = 768, AvailWidth = 1366, AvailHeight = 720, DeviceScaleFactor = 1.0 };
+var (clampW100, clampH100) = smallFp.ComputeClampedWindowMaximumSize(1.0);
+var (clampW125, clampH125) = smallFp.ComputeClampedWindowMaximumSize(1.25);
+Check(clampW100 <= smallFp.ScreenWidth && clampH100 <= smallFp.AvailHeight);
+Check(clampW125 <= smallFp.ScreenWidth && clampH125 <= smallFp.AvailHeight);
+
+// SQLite schema v2 -> v3 migration + FingerprintIsolationMode persistence checks.
+var fpModeRoot = Path.Combine(Path.GetTempPath(), "aegis-fp-mode-sqlite-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(fpModeRoot);
+try
+{
+    var v2DbPath = Path.Combine(fpModeRoot, ProfileRepository.DatabaseFileName);
+    var idEnabled = Guid.NewGuid();
+    var idDisabled = Guid.NewGuid();
+    var v2FpA = DeviceFingerprintGenerator.CreateUnique([], enabled: true);
+    var v2FpB = DeviceFingerprintGenerator.CreateUnique([v2FpA], enabled: false);
+    Directory.CreateDirectory(BrowserPolicy.ProfilePath(fpModeRoot, "v2-full"));
+    Directory.CreateDirectory(BrowserPolicy.ProfilePath(fpModeRoot, "v2-off"));
+    using (var rawDb = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = v2DbPath, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false }.ToString()))
+    {
+        rawDb.Open();
+        using var cmd = rawDb.CreateCommand();
+        cmd.CommandText = $"""
+            CREATE TABLE profiles (
+                id TEXT PRIMARY KEY NOT NULL, slug TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                display_name TEXT NOT NULL, notes TEXT NOT NULL,
+                metadata_version INTEGER NOT NULL, revision INTEGER NOT NULL,
+                created_utc TEXT NOT NULL, updated_utc TEXT NOT NULL
+            );
+            CREATE TABLE tags (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL COLLATE NOCASE UNIQUE);
+            CREATE TABLE folders (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL COLLATE NOCASE UNIQUE);
+            CREATE TABLE profile_tags (profile_id TEXT NOT NULL REFERENCES profiles(id), tag_id TEXT NOT NULL REFERENCES tags(id), PRIMARY KEY(profile_id, tag_id));
+            CREATE TABLE profile_folders (profile_id TEXT NOT NULL REFERENCES profiles(id), folder_id TEXT NOT NULL REFERENCES folders(id), PRIMARY KEY(profile_id, folder_id));
+            CREATE TABLE profile_device_fingerprints (
+                profile_id TEXT PRIMARY KEY NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                enabled INTEGER NOT NULL,
+                profile_seed TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_utc TEXT NOT NULL
+            );
+            INSERT INTO profiles VALUES ('{idEnabled:D}', 'v2-full', 'V2 Full', '', 1, 1, '2026-01-01T00:00:00.0000000+00:00', '2026-01-01T00:00:00.0000000+00:00');
+            INSERT INTO profiles VALUES ('{idDisabled:D}', 'v2-off', 'V2 Off', '', 1, 1, '2026-01-01T00:00:00.0000000+00:00', '2026-01-01T00:00:00.0000000+00:00');
+            INSERT INTO profile_device_fingerprints VALUES ('{idEnabled:D}', 1, '{v2FpA.ProfileSeed}', $jsonA, '2026-01-01T00:00:00.0000000+00:00');
+            INSERT INTO profile_device_fingerprints VALUES ('{idDisabled:D}', 0, '{v2FpB.ProfileSeed}', $jsonB, '2026-01-01T00:00:00.0000000+00:00');
+            PRAGMA user_version=2;
+            """;
+        cmd.Parameters.AddWithValue("$jsonA", DeviceFingerprintGenerator.Serialize(v2FpA));
+        cmd.Parameters.AddWithValue("$jsonB", DeviceFingerprintGenerator.Serialize(v2FpB));
+        cmd.ExecuteNonQuery();
+    }
+
+    var migratedRepo = new ProfileRepository(fpModeRoot);
+    var migratedFull = migratedRepo.GetDeviceFingerprint(idEnabled)!;
+    var migratedOff = migratedRepo.GetDeviceFingerprint(idDisabled)!;
+    Check(migratedFull is { Mode: FingerprintIsolationMode.FullDeterministic, Enabled: true } &&
+          migratedOff is { Mode: FingerprintIsolationMode.Off, Enabled: false });
+
+    var defFull = migratedRepo.GetBySlug("v2-full")!;
+    var switchedClean = migratedRepo.SetDeviceFingerprintMode(defFull, FingerprintIsolationMode.CdpOnlyClean);
+    Check(switchedClean is { Mode: FingerprintIsolationMode.CdpOnlyClean, Enabled: true });
+    Check(new ProfileRepository(fpModeRoot).GetDeviceFingerprint(idEnabled) is { Mode: FingerprintIsolationMode.CdpOnlyClean, Enabled: true });
+}
+finally
+{
+    try { if (Directory.Exists(fpModeRoot)) Directory.Delete(fpModeRoot, true); } catch { }
+}
+
+// Auto-geo JSON mapping + proxy geo resolver + exact upstream error reporting checks.
+var ipwhoSample = "{\"ip\":\"198.51.100.24\",\"success\":true,\"country_code\":\"RS\",\"latitude\":44.7866,\"longitude\":20.4489,\"timezone\":{\"id\":\"Europe/Belgrade\"}}"u8;
+Check(ProxyGeoMapper.TryParseGeoResponse(ipwhoSample, out var geoIp, out var geoCountry, out var geoQa, out _) &&
+      geoIp == "198.51.100.24" &&
+      geoCountry == "RS" &&
+      geoQa is { QaTimezoneId: "Europe/Belgrade", QaLocale: "sr-RS" or "sr-Latn-RS" } &&
+      geoQa.QaAcceptLanguage!.StartsWith(geoQa.QaLocale!, StringComparison.OrdinalIgnoreCase));
+
+var ipapiSample = "{\"ip\":\"203.0.113.9\",\"country_code\":\"DE\",\"timezone\":\"Europe/Berlin\",\"languages\":\"de-DE,de\"}"u8;
+Check(ProxyGeoMapper.TryParseGeoResponse(ipapiSample, out var deIp, out var deCountry, out var deQa, out _) &&
+      deIp == "203.0.113.9" && deCountry == "DE" &&
+      deQa is { QaTimezoneId: "Europe/Berlin", QaLocale: "de-DE", QaAcceptLanguage: "de-DE,de;q=0.9" });
+
+// Exact upstream HTTP 407 invalid-credentials & 502 Bad Gateway reporting on LoopbackProxyGateway.
+using (var fake407Proxy = new TcpListener(IPAddress.Loopback, 0))
+{
+    fake407Proxy.Start();
+    var p407 = ((IPEndPoint)fake407Proxy.LocalEndpoint).Port;
+    var serve407 = Task.Run(async () =>
+    {
+        using var c = await fake407Proxy.AcceptTcpClientAsync();
+        var s = c.GetStream();
+        var buf = new byte[512];
+        _ = await s.ReadAsync(buf);
+        await s.WriteAsync("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"up\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray());
+    });
+    await using var gw = LoopbackProxyGateway.StartStandardProfile();
+    using var badCreds = new Socks5FixtureCredentials("user1"u8.ToArray(), "wrongpass"u8.ToArray());
+    gw.SwitchToUpstream(ProxyProtocol.Http, new IPEndPoint(IPAddress.Loopback, p407), badCreds);
+    using (var browserClient = new TcpClient())
+    {
+        await browserClient.ConnectAsync(IPAddress.Loopback, gw.Endpoint.Port);
+        await browserClient.GetStream().WriteAsync("CONNECT target.example:443 HTTP/1.1\r\nHost: target.example:443\r\n\r\n"u8.ToArray());
+        var respBuf = new byte[256];
+        _ = await browserClient.GetStream().ReadAsync(respBuf);
+    }
+    await serve407;
+    Check(gw.LastUpstreamError is not null &&
+          gw.LastUpstreamError.Contains("HTTP 407", StringComparison.Ordinal) &&
+          gw.LastUpstreamError.Contains("invalid-credentials", StringComparison.Ordinal) &&
+          !gw.LastUpstreamError.Contains("wrongpass", StringComparison.Ordinal));
 }
 
 Console.WriteLine($"PROXY_STATE_CHECKS={count}");
