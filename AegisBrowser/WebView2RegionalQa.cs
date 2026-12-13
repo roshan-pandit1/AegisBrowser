@@ -159,6 +159,43 @@ public sealed class WebView2RegionalQa : IDisposable
         }
     }
 
+    public async Task ReapplyMainFrameEmulationAsync()
+    {
+        if (disposed) return;
+        var calls = QaCdpProtocol.MainFrameOverrides(settings, userAgent, deviceFingerprint, majorVersion);
+        foreach (var (method, parameters) in calls)
+        {
+            if (method is "Page.addScriptToExecuteOnDocumentCreated" or "Fetch.enable")
+                continue;
+            if (disposed) return;
+            try
+            {
+                await webView.CallDevToolsProtocolMethodAsync(method, parameters);
+            }
+            catch
+            {
+                // Emulation.setTimezoneOverride throws if already active in a shared renderer process;
+                // continue so browser-process device metrics and UA/hardware overrides still apply.
+            }
+        }
+        if (!disposed && deviceFingerprint is { UsesJsRealmHooks: true })
+        {
+            try
+            {
+                var voiceTags = QaCdpProtocol.ExtractVoiceLocaleTags(settings);
+                var currentDocScript = DeviceFingerprintProtocol.BuildWindowBootstrapScript(deviceFingerprint, majorVersion, voiceTags);
+                await webView.CallDevToolsProtocolMethodAsync(
+                    "Runtime.evaluate",
+                    DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(currentDocScript));
+            }
+            catch (Exception ex)
+            {
+                if (!disposed)
+                    diagnostic?.Invoke("ReapplyMainFrameEmulation", ex);
+            }
+        }
+    }
+
     private async Task SendAsync(string? session, string method, string parameters)
     {
         _ = await SendWithResultAsync(session, method, parameters);

@@ -15,6 +15,9 @@
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
     <ProjectReference Include="../../AegisBrowser.Core/AegisBrowser.Core.csproj" />
+    <Reference Include="AegisBrowser">
+      <HintPath>../../AegisBrowser/bin/$(Configuration)/net10.0-windows/win-x64/AegisBrowser.dll</HintPath>
+    </Reference>
     <Reference Include="Microsoft.Web.WebView2.Core">
       <HintPath>$(NuGetPackageRoot)microsoft.web.webview2\1.0.4370.26\lib_manual\netcoreapp3.0\Microsoft.Web.WebView2.Core.dll</HintPath>
     </Reference>
@@ -22,13 +25,9 @@
       <HintPath>$(NuGetPackageRoot)microsoft.web.webview2\1.0.4370.26\lib_manual\netcoreapp3.0\Microsoft.Web.WebView2.WinForms.dll</HintPath>
     </Reference>
     <Content Include="$(NuGetPackageRoot)microsoft.web.webview2\1.0.4370.26\runtimes\win-x64\native\WebView2Loader.dll" Link="WebView2Loader.dll" CopyToOutputDirectory="PreserveNewest" />
-    <Compile Include="../../AegisBrowser/WebView2RegionalQa.cs" Link="WebView2RegionalQa.cs" />
-    <Compile Include="../../AegisBrowser/ProxySettingsForm.cs" Link="ProxySettingsForm.cs" />
-    <Compile Include="../../AegisBrowser/ProxyBulkDraftForm.cs" Link="ProxyBulkDraftForm.cs" />
-    <Compile Include="../../AegisBrowser/ProxyPresetsForm.cs" Link="ProxyPresetsForm.cs" />
-    <Compile Include="../../AegisBrowser/ProfileBulkCreateForm.cs" Link="ProfileBulkCreateForm.cs" />
-    <Compile Include="../../AegisBrowser/DiagnosticsDocument.cs" Link="DiagnosticsDocument.cs" />
     <Compile Include="../../AegisBrowser.BrowserTests/ProxySettingsUiTests.cs" Link="ProxySettingsUiTests.cs" />
-    <EmbeddedResource Include="../../AegisBrowser/diagnostics.html" LogicalName="AegisBrowser.diagnostics.html" />
   </ItemGroup>
+  <Target Name="BuildAegisBrowserAssembly" BeforeTargets="ResolveReferences">
+    <MSBuild Projects="../../AegisBrowser/AegisBrowser.csproj" Targets="Build" Properties="Configuration=$(Configuration);RuntimeIdentifier=win-x64" />
+  </Target>
 </Project>

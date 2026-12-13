@@ -27,15 +27,19 @@ internal sealed class WebView2StandardTab : IDisposable
     private readonly Action<string> onTitleUpdated;
     private readonly Action onNavigationStateChanged;
     private readonly Func<Keys, bool> dispatchShortcut;
+    private readonly Func<CoreWebView2Environment, string?, Task<WebView2StandardTab?>>? openNewWindowAsTabAsync;
+    private readonly Action? requestCloseTab;
     private readonly WebView2 control = new();
     private readonly Guid historyTabId = Guid.NewGuid();
     private readonly List<WebView2PopupWindow> popups = [];
 
     private CoreWebView2? core;
     private WebView2RegionalQa? regionalQa;
+    private Action? detachCoreEvents;
     private string pendingInitialUrl;
     private string? pendingMainFrameUrl;
     private bool pendingDiagnosticsMainFrame;
+    private bool adoptedMainDocumentPending;
     private bool nextNavigationIsReload;
     private ulong? activeNavigationId;
     private long activeHistoryGeneration;
@@ -67,7 +71,10 @@ internal sealed class WebView2StandardTab : IDisposable
         Action onNavigationStateChanged,
         Func<Keys, bool> dispatchShortcut,
         Func<string?>? getUpstreamProxyError = null,
-        Action? onNavigationCompletedProxyRefresh = null)
+        Action? onNavigationCompletedProxyRefresh = null,
+        Func<CoreWebView2Environment, string?, Task<WebView2StandardTab?>>? openNewWindowAsTabAsync = null,
+        Action? requestCloseTab = null,
+        string? adoptedTargetUri = null)
     {
         this.ownerForm = ownerForm;
         this.page = page;
@@ -91,6 +98,24 @@ internal sealed class WebView2StandardTab : IDisposable
         this.onTitleUpdated = onTitleUpdated;
         this.onNavigationStateChanged = onNavigationStateChanged;
         this.dispatchShortcut = dispatchShortcut;
+        this.openNewWindowAsTabAsync = openNewWindowAsTabAsync;
+        this.requestCloseTab = requestCloseTab;
+
+        if (adoptedTargetUri is not null)
+        {
+            adoptedMainDocumentPending = true;
+            if (!string.IsNullOrWhiteSpace(adoptedTargetUri) &&
+                !string.Equals(adoptedTargetUri, "about:blank", StringComparison.OrdinalIgnoreCase))
+            {
+                pendingMainFrameUrl = adoptedTargetUri;
+                displayedAddress = adoptedTargetUri;
+                isLoading = true;
+            }
+        }
+        else if (!string.IsNullOrEmpty(initialUrl))
+        {
+            displayedAddress = initialUrl;
+        }
 
         control.Dock = letterboxing ? DockStyle.None : DockStyle.Fill;
         if (letterboxing)
@@ -110,10 +135,19 @@ internal sealed class WebView2StandardTab : IDisposable
     }
 
     internal Control View => control;
+    internal CoreWebView2? CoreWebView2 => closing || disposed ? null : core;
     internal string Address => displayedAddress;
     internal bool IsLoading => isLoading;
     internal bool CanGoBack => !closing && !disposed && core?.CanGoBack == true;
     internal bool CanGoForward => !closing && !disposed && core?.CanGoForward == true;
+    internal void RequestCloseTab() => requestCloseTab?.Invoke();
+
+    internal async Task ReapplyAfterWindowAdoptionAsync()
+    {
+        await Task.Yield();
+        if (!closing && !disposed && regionalQa is not null)
+            await regionalQa.ReapplyMainFrameEmulationAsync();
+    }
 
     internal async Task InitializeAsync(CoreWebView2Environment environment)
     {
@@ -248,6 +282,9 @@ internal sealed class WebView2StandardTab : IDisposable
         if (disposed) return;
         disposed = true;
         closing = true;
+        try { detachCoreEvents?.Invoke(); }
+        catch (Exception) { }
+        detachCoreEvents = null;
         CloseOwnedPopups();
         sessionHistory.CloseTab(historyTabId);
         regionalQa?.Dispose();
@@ -284,8 +321,8 @@ internal sealed class WebView2StandardTab : IDisposable
         ApplyTrackingPrevention(webView, privacy.Configuration);
         RegisterResourceFilter(webView);
 
-        webView.WebResourceRequested += (_, e) => HandleResourceRequest(webView, e);
-        webView.NavigationStarting += (_, e) =>
+        EventHandler<CoreWebView2WebResourceRequestedEventArgs> onWebResourceRequested = (_, e) => HandleResourceRequest(webView, e);
+        EventHandler<CoreWebView2NavigationStartingEventArgs> onNavigationStarting = (_, e) =>
         {
             var reload = nextNavigationIsReload;
             nextNavigationIsReload = false;
@@ -293,6 +330,7 @@ internal sealed class WebView2StandardTab : IDisposable
             {
                 e.Cancel = true;
                 pendingDiagnosticsMainFrame = false;
+                adoptedMainDocumentPending = false;
                 reportStatus("Navigation blocked: unsupported scheme or embedded credentials.");
                 return;
             }
@@ -306,11 +344,20 @@ internal sealed class WebView2StandardTab : IDisposable
             isLoading = true;
             onCommittedUrl(e.Uri);
             if (packageSmoke?.Matches(e.Uri) == true) packageSmoke.Record("navigation_start");
+            if (regionalQa is not null)
+                _ = regionalQa.ReapplyMainFrameEmulationAsync();
             reportStatus("Loading…");
             onNavigationStateChanged();
         };
 
-        webView.SourceChanged += (_, _) =>
+        EventHandler<CoreWebView2ContentLoadingEventArgs> onContentLoading = (_, _) =>
+        {
+            if (closing || disposed) return;
+            if (regionalQa is not null)
+                _ = regionalQa.ReapplyMainFrameEmulationAsync();
+        };
+
+        EventHandler<CoreWebView2SourceChangedEventArgs> onSourceChanged = (_, _) =>
         {
             if (closing || disposed) return;
             var source = webView.Source;
@@ -322,11 +369,12 @@ internal sealed class WebView2StandardTab : IDisposable
             onNavigationStateChanged();
         };
 
-        webView.NavigationCompleted += (_, e) =>
+        EventHandler<CoreWebView2NavigationCompletedEventArgs> onNavigationCompleted = (_, e) =>
         {
             if (closing || disposed) return;
             isLoading = false;
             pendingDiagnosticsMainFrame = false;
+            adoptedMainDocumentPending = false;
             var currentUrl = webView.Source;
             if (!string.IsNullOrEmpty(currentUrl))
             {
@@ -390,10 +438,12 @@ internal sealed class WebView2StandardTab : IDisposable
             onNavigationCompletedProxyRefresh?.Invoke();
 
             if (letterboxing) ResizeLetterbox();
+            if (regionalQa is not null)
+                _ = regionalQa.ReapplyMainFrameEmulationAsync();
             onNavigationStateChanged();
         };
 
-        webView.DocumentTitleChanged += (_, _) =>
+        EventHandler<object> onDocumentTitleChanged = (_, _) =>
         {
             if (closing || disposed) return;
             var title = webView.DocumentTitle;
@@ -402,13 +452,13 @@ internal sealed class WebView2StandardTab : IDisposable
                 sessionHistory.UpdateTitle(historyTabId, activeHistoryGeneration, title);
         };
 
-        webView.FrameNavigationStarting += (_, e) =>
+        EventHandler<CoreWebView2NavigationStartingEventArgs> onFrameNavigationStarting = (_, e) =>
         {
             if (WebView2ParityPolicy.IsDiagnosticsUrl(e.Uri) || !WebView2ParityPolicy.IsAllowedNavigation(e.Uri))
                 e.Cancel = true;
         };
 
-        webView.PermissionRequested += (_, e) =>
+        EventHandler<CoreWebView2PermissionRequestedEventArgs> onPermissionRequested = (_, e) =>
         {
             var result = WebView2ParityPolicy.EvaluatePermission(e.PermissionKind.ToString(), e.Uri, webView.Source);
             e.SavesInProfile = result.SavesInProfile;
@@ -424,7 +474,7 @@ internal sealed class WebView2StandardTab : IDisposable
             reportStatus(result.StatusMessage);
         };
 
-        webView.FrameCreated += (_, frameArgs) =>
+        EventHandler<CoreWebView2FrameCreatedEventArgs> onFrameCreated = (_, frameArgs) =>
         {
             var frame = frameArgs.Frame;
             string? frameUri = null;
@@ -452,7 +502,7 @@ internal sealed class WebView2StandardTab : IDisposable
             };
         };
 
-        webView.DownloadStarting += (_, e) =>
+        EventHandler<CoreWebView2DownloadStartingEventArgs> onDownloadStarting = (_, e) =>
         {
             var decision = WebView2ParityPolicy.EvaluateDownload();
             e.Cancel = decision.Cancel;
@@ -460,14 +510,66 @@ internal sealed class WebView2StandardTab : IDisposable
             reportStatus(decision.StatusMessage);
         };
 
-        webView.LaunchingExternalUriScheme += (_, e) =>
+        EventHandler<CoreWebView2LaunchingExternalUriSchemeEventArgs> onLaunchingExternalUriScheme = (_, e) =>
         {
             e.Cancel = true;
             reportStatus("External application launch blocked.");
         };
 
-        webView.NewWindowRequested += async (_, e) =>
+        EventHandler<object> onWindowCloseRequested = (_, _) =>
         {
+            if (closing || disposed) return;
+            requestCloseTab?.Invoke();
+        };
+
+        EventHandler<CoreWebView2NewWindowRequestedEventArgs> onNewWindowRequested = async (_, e) =>
+        {
+            if (openNewWindowAsTabAsync is not null)
+            {
+                var allowedTarget = !(closing || disposed) &&
+                    !WebView2ParityPolicy.IsDiagnosticsUrl(e.Uri ?? "") &&
+                    (string.IsNullOrEmpty(e.Uri) ||
+                     string.Equals(e.Uri, "about:blank", StringComparison.OrdinalIgnoreCase) ||
+                     BrowserPolicy.IsWebUrl(e.Uri));
+                if (!allowedTarget)
+                {
+                    e.Handled = true;
+                    reportStatus(WebView2ParityPolicy.EvaluatePopup(e.Uri, e.IsUserInitiated, closing || disposed).StatusMessage);
+                    return;
+                }
+
+                var deferral = e.GetDeferral();
+                WebView2StandardTab? childTab = null;
+                var adopted = false;
+                try
+                {
+                    childTab = await openNewWindowAsTabAsync(webView.Environment, e.Uri);
+                    if (closing || disposed || childTab is null || childTab.closing || childTab.disposed || childTab.CoreWebView2 is null)
+                    {
+                        e.Handled = true;
+                        childTab?.RequestCloseTab();
+                        return;
+                    }
+
+                    e.NewWindow = childTab.CoreWebView2;
+                    e.Handled = true;
+                    adopted = true;
+                }
+                catch (Exception ex)
+                {
+                    e.Handled = true;
+                    childTab?.RequestCloseTab();
+                    reportStatus("New tab could not be opened: " + ex.GetType().Name);
+                }
+                finally
+                {
+                    deferral.Complete();
+                }
+                if (adopted && childTab is not null)
+                    _ = childTab.ReapplyAfterWindowAdoptionAsync();
+                return;
+            }
+
             var decision = WebView2ParityPolicy.EvaluatePopup(e.Uri, e.IsUserInitiated, closing || disposed);
             if (!decision.Allowed)
             {
@@ -475,11 +577,11 @@ internal sealed class WebView2StandardTab : IDisposable
                 reportStatus(decision.StatusMessage);
                 return;
             }
-            CoreWebView2Deferral? deferral = null;
+            CoreWebView2Deferral? fallbackDeferral = null;
             WebView2PopupWindow? popup = null;
             try
             {
-                deferral = e.GetDeferral();
+                fallbackDeferral = e.GetDeferral();
                 popup = new WebView2PopupWindow(
                     ownerForm,
                     webView.Environment,
@@ -513,15 +615,48 @@ internal sealed class WebView2StandardTab : IDisposable
             }
             finally
             {
-                deferral?.Complete();
+                fallbackDeferral?.Complete();
             }
         };
 
-        webView.ProcessFailed += (_, e) =>
+        EventHandler<CoreWebView2ProcessFailedEventArgs> onProcessFailed = (_, e) =>
         {
             isLoading = false;
             reportStatus($"Renderer stopped: {e.ProcessFailedKind}. Reload to recover; unsaved edits may be lost.");
             onNavigationStateChanged();
+        };
+
+        webView.WebResourceRequested += onWebResourceRequested;
+        webView.NavigationStarting += onNavigationStarting;
+        webView.ContentLoading += onContentLoading;
+        webView.SourceChanged += onSourceChanged;
+        webView.NavigationCompleted += onNavigationCompleted;
+        webView.DocumentTitleChanged += onDocumentTitleChanged;
+        webView.FrameNavigationStarting += onFrameNavigationStarting;
+        webView.PermissionRequested += onPermissionRequested;
+        webView.FrameCreated += onFrameCreated;
+        webView.DownloadStarting += onDownloadStarting;
+        webView.LaunchingExternalUriScheme += onLaunchingExternalUriScheme;
+        webView.WindowCloseRequested += onWindowCloseRequested;
+        webView.NewWindowRequested += onNewWindowRequested;
+        webView.ProcessFailed += onProcessFailed;
+
+        detachCoreEvents = () =>
+        {
+            webView.WebResourceRequested -= onWebResourceRequested;
+            webView.NavigationStarting -= onNavigationStarting;
+            webView.ContentLoading -= onContentLoading;
+            webView.SourceChanged -= onSourceChanged;
+            webView.NavigationCompleted -= onNavigationCompleted;
+            webView.DocumentTitleChanged -= onDocumentTitleChanged;
+            webView.FrameNavigationStarting -= onFrameNavigationStarting;
+            webView.PermissionRequested -= onPermissionRequested;
+            webView.FrameCreated -= onFrameCreated;
+            webView.DownloadStarting -= onDownloadStarting;
+            webView.LaunchingExternalUriScheme -= onLaunchingExternalUriScheme;
+            webView.WindowCloseRequested -= onWindowCloseRequested;
+            webView.NewWindowRequested -= onNewWindowRequested;
+            webView.ProcessFailed -= onProcessFailed;
         };
     }
 
@@ -529,7 +664,9 @@ internal sealed class WebView2StandardTab : IDisposable
     {
         bool isMainFrame = e.ResourceContext == CoreWebView2WebResourceContext.Document &&
             ((pendingDiagnosticsMainFrame && WebView2ParityPolicy.IsDiagnosticsUrl(e.Request.Uri)) ||
-             (!string.IsNullOrEmpty(pendingMainFrameUrl) && string.Equals(e.Request.Uri, pendingMainFrameUrl, StringComparison.Ordinal)));
+             (!WebView2ParityPolicy.IsDiagnosticsUrl(e.Request.Uri) &&
+              (adoptedMainDocumentPending ||
+               (!string.IsNullOrEmpty(pendingMainFrameUrl) && string.Equals(e.Request.Uri, pendingMainFrameUrl, StringComparison.Ordinal)))));
 
         var topUrl = isMainFrame ? e.Request.Uri : (string.IsNullOrEmpty(webView.Source) ? pendingMainFrameUrl : webView.Source);
         var initiator = ExtractInitiatorHeader(e.Request.Headers);

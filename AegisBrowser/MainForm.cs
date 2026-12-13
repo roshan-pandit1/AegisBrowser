@@ -125,7 +125,7 @@ public sealed partial class MainForm : Form
             Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new(8, 4, 8, 4),
             WrapContents = false, AutoSize = true, BackColor = DesktopStyle.Header
         };
-        var newTab = MakeButton("New tab", "New tab (Ctrl+T)", () => NewTab(BrowserPolicy.DiagnosticsUrl));
+        var newTab = MakeButton("New tab", "New tab (Ctrl+T)", () => NewTab(BrowserPolicy.DiagnosticsUrl, focusAddressBar: true));
         var closeTab = MakeButton("Close tab", "Close current tab (Ctrl+W)", CloseTab);
         DesktopStyle.Button(newTab, primary: true);
         closeTab.BackColor = SystemColors.Control;
@@ -254,6 +254,7 @@ public sealed partial class MainForm : Form
         };
         tabs.SelectedIndexChanged += (_, _) =>
         {
+            address.Text = StandardWebViewCurrent?.Address ?? "";
             UpdateNavigation();
             UpdateBookmarkStar();
         };
@@ -294,7 +295,7 @@ public sealed partial class MainForm : Form
         catch (InvalidOperationException) { }
     }
 
-    private void NewTab(string url) => NewStandardWebView2Tab(url);
+    private void NewTab(string url, bool focusAddressBar = false) => NewStandardWebView2Tab(url, focusAddressBar);
 
     private void UpdateNavigation()
     {
@@ -386,7 +387,7 @@ public sealed partial class MainForm : Form
                 address.Select(); address.SelectAll();
                 ControlLHandledForTests?.Invoke(address.Focused);
                 break;
-            case Keys.Control | Keys.T: NewTab(BrowserPolicy.DiagnosticsUrl); break;
+            case Keys.Control | Keys.T: NewTab(BrowserPolicy.DiagnosticsUrl, focusAddressBar: true); break;
             case Keys.Control | Keys.W: CloseTab(); break;
             case Keys.F12: StandardWebViewCurrent?.ShowDevTools(); break;
             case Keys.F5: StandardWebViewCurrent?.Reload(); break;
@@ -396,8 +397,15 @@ public sealed partial class MainForm : Form
             case Keys.Control | Keys.Tab:
                 if (tabs.TabCount > 0) tabs.SelectedIndex = (tabs.SelectedIndex + 1) % tabs.TabCount;
                 break;
+            case Keys.Control | Keys.Shift | Keys.Tab:
+                if (tabs.TabCount > 0) tabs.SelectedIndex = (tabs.SelectedIndex - 1 + tabs.TabCount) % tabs.TabCount;
+                break;
             default: return false;
         }
         return true;
     }
+
+    internal string AddressBarTextForTests => address.Text;
+    internal bool IsAddressBarFocusedForTests => address.Focused || ActiveControl == address;
+    internal bool TriggerShortcutForTests(Keys keys) => HandleShortcut(keys);
 }

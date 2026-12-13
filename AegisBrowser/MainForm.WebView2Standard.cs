@@ -9,6 +9,7 @@ public sealed partial class MainForm
     private readonly string? standardWebViewFolder;
     private readonly string? standardWebViewVersion;
     private readonly Dictionary<TabPage, WebView2StandardTab> standardWebViewTabs = new();
+    private readonly Dictionary<TabPage, TabPage> standardTabOpeners = new();
     private Task<CoreWebView2Environment>? standardEnvironmentTask;
     private TaskCompletionSource? standardBrowserExited;
     private readonly PrivacyConfiguration standardStartupConfiguration = new();
@@ -72,13 +73,17 @@ public sealed partial class MainForm
         return environment;
     }
 
-    private void NewStandardWebView2Tab(string url)
+    private (TabPage Page, WebView2StandardTab Tab)? CreateAndAttachStandardWebView2Tab(
+        string initialUrl,
+        string? adoptedTargetUri,
+        TabPage? openerPage,
+        bool focusAddressBar)
     {
-        if (closing) return;
+        if (closing || IsDisposed) return null;
         if (privacyLoadBlocksTabs)
         {
             status.Text = "Privacy settings unavailable; repair or rename privacy.json and restart this profile.";
-            return;
+            return null;
         }
 
         var page = new TabPage("New tab") { Tag = "Loading…" };
@@ -92,7 +97,7 @@ public sealed partial class MainForm
         var tab = new WebView2StandardTab(
             ownerForm: this,
             page: page,
-            initialUrl: url,
+            initialUrl: initialUrl,
             profileName: standardProfileName ?? "default",
             runtimeVersion: standardWebViewVersion ?? "Evergreen",
             privacy: privacy,
@@ -126,13 +131,22 @@ public sealed partial class MainForm
             }),
             dispatchShortcut: DispatchStandardWebView2Shortcut,
             getUpstreamProxyError: () => standardDeveloperGateway?.LastUpstreamError,
-            onNavigationCompletedProxyRefresh: () => Post(UpdateStandardProxyStatusBar));
+            onNavigationCompletedProxyRefresh: () => Post(UpdateStandardProxyStatusBar),
+            openNewWindowAsTabAsync: (environment, targetUri) => OpenNewWindowAsStandardTabAsync(page, environment, targetUri),
+            requestCloseTab: () => Post(() => CloseStandardWebView2Tab(page)),
+            adoptedTargetUri: adoptedTargetUri);
 
         standardWebViewTabs[page] = tab;
+        if (openerPage is not null && !openerPage.IsDisposed)
+            standardTabOpeners[page] = openerPage;
+
         page.Disposed += (_, _) =>
         {
             committedUrls.Remove(page);
             pageTitles.Remove(page);
+            standardTabOpeners.Remove(page);
+            foreach (var child in standardTabOpeners.Where(kvp => kvp.Value == page).Select(kvp => kvp.Key).ToArray())
+                standardTabOpeners.Remove(child);
             if (standardWebViewTabs.Remove(page, out var removed))
                 removed.Dispose();
         };
@@ -140,7 +154,46 @@ public sealed partial class MainForm
         page.Controls.Add(tab.View);
         tabs.TabPages.Add(page);
         tabs.SelectedTab = page;
-        _ = InitializeStandardWebView2TabAsync(page, tab);
+        address.Text = tab.Address;
+        UpdateNavigation();
+        UpdateBookmarkStar();
+        if (focusAddressBar)
+        {
+            address.Select();
+            address.SelectAll();
+        }
+        return (page, tab);
+    }
+
+    private void NewStandardWebView2Tab(string url, bool focusAddressBar = false)
+    {
+        if (CreateAndAttachStandardWebView2Tab(url, adoptedTargetUri: null, openerPage: null, focusAddressBar: focusAddressBar) is { } created)
+            _ = InitializeStandardWebView2TabAsync(created.Page, created.Tab);
+    }
+
+    private async Task<WebView2StandardTab?> OpenNewWindowAsStandardTabAsync(
+        TabPage openerPage,
+        CoreWebView2Environment environment,
+        string? targetUri)
+    {
+        if (CreateAndAttachStandardWebView2Tab(initialUrl: "", adoptedTargetUri: targetUri ?? "", openerPage: openerPage, focusAddressBar: false) is not { } created)
+            return null;
+
+        if (!created.Page.IsHandleCreated)
+            _ = created.Page.Handle;
+        if (!created.Tab.View.IsHandleCreated)
+            _ = created.Tab.View.Handle;
+
+        await created.Tab.InitializeAsync(environment);
+        if (closing || IsDisposed || created.Page.IsDisposed || created.Tab.CoreWebView2 is null)
+        {
+            CloseStandardWebView2Tab(created.Page);
+            return null;
+        }
+
+        UpdateNavigation();
+        UpdateBookmarkStar();
+        return created.Tab;
     }
 
     private async Task InitializeStandardWebView2TabAsync(TabPage page, WebView2StandardTab tab)
@@ -165,13 +218,56 @@ public sealed partial class MainForm
     private void CloseStandardWebView2Tab()
     {
         if (closing || tabs.SelectedTab is not { } page) return;
+        CloseStandardWebView2Tab(page);
+    }
+
+    private void CloseStandardWebView2Tab(TabPage page)
+    {
+        if (closing || IsDisposed || page.IsDisposed || !tabs.TabPages.Contains(page)) return;
+        var wasSelected = tabs.SelectedTab == page;
+        var closedIndex = tabs.TabPages.IndexOf(page);
+        standardTabOpeners.TryGetValue(page, out var openerPage);
+
+        committedUrls.Remove(page);
+        pageTitles.Remove(page);
+        standardTabOpeners.Remove(page);
+        foreach (var child in standardTabOpeners.Where(kvp => kvp.Value == page).Select(kvp => kvp.Key).ToArray())
+            standardTabOpeners.Remove(child);
+
         if (standardWebViewTabs.Remove(page, out var tab))
             tab.Dispose();
         tabs.TabPages.Remove(page);
         page.Dispose();
+
         if (tabs.TabCount == 0 && !closing)
+        {
             NewTab(BrowserPolicy.DiagnosticsUrl);
+            return;
+        }
+
+        if (tabs.TabCount > 0)
+        {
+            if (wasSelected)
+            {
+                if (openerPage is { IsDisposed: false } && tabs.TabPages.Contains(openerPage))
+                    tabs.SelectedTab = openerPage;
+                else
+                    tabs.SelectedIndex = Math.Clamp(closedIndex - 1, 0, tabs.TabCount - 1);
+            }
+            address.Text = StandardWebViewCurrent?.Address ?? "";
+            UpdateNavigation();
+            UpdateBookmarkStar();
+        }
     }
+
+    internal int StandardTabCountForTests => tabs.TabCount;
+    internal int SelectedStandardTabIndexForTests => tabs.SelectedIndex;
+    internal CoreWebView2? GetStandardTabCoreForTests(int index) =>
+        index >= 0 && index < tabs.TabCount && standardWebViewTabs.TryGetValue(tabs.TabPages[index], out var tab)
+            ? tab.CoreWebView2
+            : null;
+    internal string GetStandardTabTitleForTests(int index) =>
+        index >= 0 && index < tabs.TabCount ? tabs.TabPages[index].Text : "";
 
     private void RefreshStandardWebView2Privacy()
     {
@@ -324,6 +420,7 @@ public sealed partial class MainForm
             Keys.Control | Keys.T,
             Keys.Control | Keys.W,
             Keys.Control | Keys.Tab,
+            Keys.Control | Keys.Shift | Keys.Tab,
             Keys.F12,
             Keys.F5,
             Keys.Escape,

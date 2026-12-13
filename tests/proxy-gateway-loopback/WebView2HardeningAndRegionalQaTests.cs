@@ -22,6 +22,7 @@ internal static class WebView2HardeningAndRegionalQaTests
             await RunRegionalQaBelgradeConsistencyTestsAsync(check);
             await RunBlankRegionalQaHostDefaultsTestAsync(check);
             await RunPerProfileStorageAndCredentialIsolationTestsAsync(check);
+            await RunInWindowTabbedPopupAndShortcutTestsAsync(check);
         });
     }
 
@@ -898,6 +899,356 @@ internal static class WebView2HardeningAndRegionalQaTests
         }
     }
 
+    private static async Task RunInWindowTabbedPopupAndShortcutTestsAsync(Action<bool, string> check)
+    {
+        using var origin = new ProbeHttpServer();
+        using var localSecret = new ProbeHttpServer();
+        using var socksServer = new MultiHostSocks5hServer(new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["public-tabs.qa.invalid"] = origin.Port
+        });
+        await using var gateway = LoopbackProxyGateway.StartStandardProfile();
+        gateway.SwitchToUpstream(ProxyProtocol.Socks5, socksServer.Endpoint);
+
+        var belgradeQa = new QaRegionalSettings
+        {
+            QaTimezoneId = "Europe/Belgrade",
+            QaLocale = "sr-RS",
+            QaAcceptLanguage = "sr-RS,sr;q=0.9",
+            QaLatitude = 44.7866,
+            QaLongitude = 20.4489
+        };
+        belgradeQa.Validate();
+
+        var cleanFp = DeviceFingerprintGenerator.CreateUnique([], enabled: true, mode: FingerprintIsolationMode.CdpOnlyClean);
+        var liveVer = WebView2RegionalQa.TryGetAvailableBrowserVersion() ?? "Evergreen";
+        var expectedMajor = DeviceFingerprintProfile.ResolveMajorVersion(liveVer);
+
+        var profilesRoot = CreateTempDir("aegis-wv2-inwindow-tabs-");
+        try
+        {
+            var repo = new ProfileRepository(profilesRoot);
+            var profile = repo.Create("inwindow-tabs-qa");
+            var profilePath = BrowserPolicy.ProfilePath(profilesRoot, profile.Slug);
+            using (var lease = new ProfileLease(profilePath))
+            {
+                var wv2Folder = WebView2StandardProfile.PrepareUserDataFolder(profilesRoot, profile.Slug, lease);
+                var proxyStatus = ProfileProxyStatus.ActiveUpstream(
+                    ProxyProtocol.Socks5,
+                    socksServer.Endpoint.Address.ToString(),
+                    socksServer.Endpoint.Port);
+
+                var mainForm = new MainForm(
+                    profile: profile.Slug,
+                    profilePath: profilePath,
+                    webView2UserDataFolder: wv2Folder,
+                    lease: lease,
+                    webView2RuntimeVersion: liveVer,
+                    compatibilityPreset: true,
+                    developerGateway: gateway,
+                    qaSettings: belgradeQa,
+                    profilesRoot: profilesRoot,
+                    initialProxyStatus: proxyStatus,
+                    deviceFingerprint: cleanFp)
+                {
+                    ShowInTaskbar = false,
+                    StartPosition = WinForms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-32000, -32000)
+                };
+
+                try
+                {
+                    mainForm.Show();
+
+                    await WaitForConditionAsync(
+                        () => mainForm.StandardTabCountForTests == 1 &&
+                              mainForm.GetStandardTabCoreForTests(0) is not null &&
+                              mainForm.GetStandardTabTitleForTests(0).Contains("Local diagnostics", StringComparison.OrdinalIgnoreCase),
+                        TimeSpan.FromSeconds(15),
+                        "initial MainForm diagnostics tab initialization");
+
+                    var parentUrl = $"http://public-tabs.qa.invalid:{origin.Port}/tabs-parent";
+                    check(mainForm.SubmitAddress(parentUrl), "MainForm accepts parent tab URL submission");
+
+                    await WaitForConditionAsync(
+                        () => mainForm.GetStandardTabTitleForTests(0) == "Parent Survey Portal",
+                        TimeSpan.FromSeconds(12),
+                        "parent tab navigation to /tabs-parent");
+
+                    var tab0Core = mainForm.GetStandardTabCoreForTests(0)!;
+
+                    // 1. Clicking <a target="_blank"> opens Tab 1 inside the same MainForm without spawning external popup windows.
+                    await EvalUserGestureAsync(tab0Core, "document.getElementById('target-blank-link').click(); true;");
+                    await WaitForConditionAsync(
+                        () => mainForm.StandardTabCountForTests == 2 &&
+                              mainForm.SelectedStandardTabIndexForTests == 1 &&
+                              mainForm.GetStandardTabCoreForTests(1) is not null &&
+                              mainForm.GetStandardTabTitleForTests(1) == "Blank Target Child",
+                        TimeSpan.FromSeconds(12),
+                        "<a target=\"_blank\"> new tab creation");
+
+                    check(mainForm.StandardTabCountForTests == 2 &&
+                          mainForm.SelectedStandardTabIndexForTests == 1 &&
+                          mainForm.OwnedForms.Length == 0 &&
+                          mainForm.AddressBarTextForTests.EndsWith("/tabs-blank-child", StringComparison.Ordinal),
+                        "clicking <a target=\"_blank\"> opens and activates a new tab inside the same MainForm (zero external popup windows) and updates tab title and address bar");
+
+                    // 2. Cycle back to Tab 0 via Ctrl+Shift+Tab and call window.open(...) to verify window.opener + postMessage handoff.
+                    check(mainForm.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.Shift | WinForms.Keys.Tab) &&
+                          mainForm.SelectedStandardTabIndexForTests == 0,
+                        "Ctrl+Shift+Tab cycles backward to the previous tab in MainForm");
+
+                    await EvalUserGestureAsync(tab0Core, "window.__childWin = window.open('/tabs-opener-child', '_blank'); !!window.__childWin;");
+                    await WaitForConditionAsync(
+                        () => mainForm.StandardTabCountForTests == 3 &&
+                              mainForm.SelectedStandardTabIndexForTests == 2 &&
+                              mainForm.GetStandardTabCoreForTests(2) is not null &&
+                              mainForm.GetStandardTabTitleForTests(2) == "Opener Child Tab",
+                        TimeSpan.FromSeconds(12),
+                        "window.open new tab creation");
+
+                    var tab2Core = mainForm.GetStandardTabCoreForTests(2)!;
+                    await WaitForConditionAsync(async () =>
+                    {
+                        var parentRecv = await EvalAsyncScriptAsync(tab0Core, "window.__receivedFromChild || ''");
+                        var childRecv = await EvalAsyncScriptAsync(tab2Core, "window.__receivedFromOpener || ''");
+                        return parentRecv.GetString() == "handoff-ok" && childRecv.GetString() == "ack-ok";
+                    }, TimeSpan.FromSeconds(10), "window.opener bidirectional postMessage handoff");
+
+                    var hasOpener = (await EvalAsyncScriptAsync(tab2Core, "!!window.__hasOpener")).GetBoolean();
+                    check(mainForm.StandardTabCountForTests == 3 &&
+                          mainForm.SelectedStandardTabIndexForTests == 2 &&
+                          mainForm.OwnedForms.Length == 0 &&
+                          hasOpener,
+                        "window.open(...) opens a new tab in the same MainForm while preserving bidirectional window.opener and postMessage handoffs");
+
+                    // 3. Verify newly opened tab inherits Regional QA, live WebView2 UA/CH version alignment, FingerprintIsolationMode, and private-network blocking.
+                    await WaitForConditionAsync(async () =>
+                    {
+                        var swNow = await EvalAsyncScriptAsync(tab2Core, "screen.width");
+                        return swNow.GetInt32() == cleanFp.ScreenWidth;
+                    }, TimeSpan.FromSeconds(5), "child tab CDP device metrics emulation");
+
+                    var childProtectionObs = await EvalAsyncScriptAsync(tab2Core, $$"""
+                        (async () => {
+                            const net = await fetch('/headers-echo').then(r => r.json());
+
+                            let privateBlocked = false;
+                            try {
+                                const res = await fetch('http://127.0.0.1:{{localSecret.Port}}/echo');
+                                privateBlocked = !res.ok;
+                            } catch {
+                                privateBlocked = true;
+                            }
+
+                            let nativeToStringThrows = false;
+                            try {
+                                Function.prototype.toString.call({});
+                            } catch (err) {
+                                nativeToStringThrows = err instanceof TypeError && !String(err.stack || '').includes('makeMethod');
+                            }
+
+                            return {
+                                tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                                loc: Intl.DateTimeFormat().resolvedOptions().locale,
+                                lang: navigator.language,
+                                ua: navigator.userAgent,
+                                httpUa: net.ua,
+                                acceptLang: net.acceptLanguage,
+                                sw: screen.width,
+                                hc: navigator.hardwareConcurrency,
+                                canvasNative: Function.prototype.toString.call(HTMLCanvasElement.prototype.toDataURL) === 'function toDataURL() { [native code] }',
+                                nativeToStringThrows,
+                                privateBlocked
+                            };
+                        })()
+                        """);
+
+                    // 4. Recursive NewWindowRequested (child tab opens grandchild tab inside same MainForm) + window.close() lifecycle.
+                    await EvalUserGestureAsync(tab2Core, "window.open('/tabs-grandchild', '_blank'); true;");
+                    await WaitForConditionAsync(
+                        () => mainForm.StandardTabCountForTests == 4 &&
+                              mainForm.SelectedStandardTabIndexForTests == 3 &&
+                              mainForm.GetStandardTabCoreForTests(3) is not null &&
+                              mainForm.GetStandardTabTitleForTests(3) == "Grandchild Tab",
+                        TimeSpan.FromSeconds(12),
+                        "recursive grandchild tab creation");
+
+                    check(mainForm.StandardTabCountForTests == 4 && mainForm.OwnedForms.Length == 0,
+                        "recursive NewWindowRequested from a child tab also opens inside the same MainForm window");
+
+                    var tab3Core = mainForm.GetStandardTabCoreForTests(3)!;
+                    await EvalUserGestureAsync(tab3Core, "window.close(); true;");
+                    await WaitForConditionAsync(
+                        () => mainForm.StandardTabCountForTests == 3 && mainForm.SelectedStandardTabIndexForTests == 2,
+                        TimeSpan.FromSeconds(10),
+                        "grandchild window.close() tab removal");
+
+                    await EvalUserGestureAsync(tab2Core, "window.close(); true;");
+                    await WaitForConditionAsync(
+                        () => mainForm.StandardTabCountForTests == 2 && mainForm.SelectedStandardTabIndexForTests == 0,
+                        TimeSpan.FromSeconds(10),
+                        "child window.close() tab removal");
+
+                    check(!mainForm.IsDisposed &&
+                          mainForm.StandardTabCountForTests == 2 &&
+                          mainForm.SelectedStandardTabIndexForTests == 0,
+                        "calling window.close() inside script-opened child tabs closes only those tabs and restores the opener tab active without closing MainForm");
+
+                    // Verify Sec-CH-UA and navigator.userAgentData major-version alignment on a newly opened tab in a [SecureContext] (http://127.0.0.1).
+                    gateway.SwitchToDirect();
+                    var loopbackNavDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    void OnLoopbackNav(object? s, CoreWebView2NavigationCompletedEventArgs e)
+                    {
+                        tab0Core.NavigationCompleted -= OnLoopbackNav;
+                        loopbackNavDone.TrySetResult(e.IsSuccess);
+                    }
+                    tab0Core.NavigationCompleted += OnLoopbackNav;
+                    check(mainForm.SubmitAddress($"http://127.0.0.1:{origin.Port}/tabs-parent") &&
+                          await loopbackNavDone.Task.WaitAsync(TimeSpan.FromSeconds(12)),
+                        "switching gateway to Direct allows top-level user navigation to loopback [SecureContext] test origin");
+                    await EvalUserGestureAsync(tab0Core, "window.open('/tabs-grandchild', '_blank'); true;");
+                    await WaitForConditionAsync(
+                        () => mainForm.StandardTabCountForTests == 3 &&
+                              mainForm.SelectedStandardTabIndexForTests == 2 &&
+                              mainForm.GetStandardTabCoreForTests(2) is not null &&
+                              mainForm.GetStandardTabTitleForTests(2) == "Grandchild Tab",
+                        TimeSpan.FromSeconds(12),
+                        "secure-context child tab creation");
+
+                    var secureChildCore = mainForm.GetStandardTabCoreForTests(2)!;
+                    await WaitForConditionAsync(async () =>
+                    {
+                        var swNow = await EvalAsyncScriptAsync(secureChildCore, "screen.width");
+                        return swNow.GetInt32() == cleanFp.ScreenWidth;
+                    }, TimeSpan.FromSeconds(5), "secure-context child tab CDP emulation");
+                    var secureChObs = await EvalAsyncScriptAsync(secureChildCore, """
+                        (async () => {
+                            const net = await fetch('/headers-echo').then(r => r.json());
+                            const ch = navigator.userAgentData
+                                ? await navigator.userAgentData.getHighEntropyValues(['fullVersionList'])
+                                : { fullVersionList: [] };
+                            return {
+                                secChUa: net.secChUa,
+                                fullBrands: (ch.fullVersionList || []).map(b => b.brand + ':' + b.version).join('|')
+                            };
+                        })()
+                        """);
+
+                    check(childProtectionObs.GetProperty("tz").GetString() == "Europe/Belgrade" &&
+                          string.Equals(childProtectionObs.GetProperty("loc").GetString(), "sr-RS", StringComparison.OrdinalIgnoreCase) &&
+                          string.Equals(childProtectionObs.GetProperty("lang").GetString(), "sr-RS", StringComparison.OrdinalIgnoreCase) &&
+                          childProtectionObs.GetProperty("acceptLang").GetString()!.StartsWith("sr-RS,sr;q=0.9", StringComparison.OrdinalIgnoreCase) &&
+                          childProtectionObs.GetProperty("ua").GetString()!.Contains($"Chrome/{expectedMajor}.0.0.0", StringComparison.Ordinal) &&
+                          childProtectionObs.GetProperty("httpUa").GetString()!.Contains($"Chrome/{expectedMajor}.0.0.0", StringComparison.Ordinal) &&
+                          secureChObs.GetProperty("secChUa").GetString()!.Contains($"v=\"{expectedMajor}\"", StringComparison.Ordinal) &&
+                          secureChObs.GetProperty("fullBrands").GetString()!.Contains($"{expectedMajor}.", StringComparison.Ordinal) &&
+                          childProtectionObs.GetProperty("sw").GetInt32() == cleanFp.ScreenWidth &&
+                          childProtectionObs.GetProperty("hc").GetInt32() == cleanFp.HardwareConcurrency &&
+                          childProtectionObs.GetProperty("canvasNative").GetBoolean() &&
+                          childProtectionObs.GetProperty("nativeToStringThrows").GetBoolean() &&
+                          childProtectionObs.GetProperty("privateBlocked").GetBoolean() &&
+                          localSecret.RequestCount == 0,
+                        "newly opened tab inherits Regional QA (Europe/Belgrade, sr-RS), live WebView2 UA/CH version parity, CdpOnlyClean fingerprint settings, and private-network containment");
+
+                    await EvalUserGestureAsync(secureChildCore, "window.close(); true;");
+                    await WaitForConditionAsync(
+                        () => mainForm.StandardTabCountForTests == 2 && mainForm.SelectedStandardTabIndexForTests == 0,
+                        TimeSpan.FromSeconds(10),
+                        "secure-context child window.close() tab removal");
+
+                    // 5. Toolbar New tab button + Ctrl+T, Ctrl+Tab, Ctrl+Shift+Tab, and Ctrl+W shortcuts.
+                    var newTabButton = FindButtonByText(mainForm, "New tab");
+                    newTabButton.PerformClick();
+                    check(mainForm.StandardTabCountForTests == 3 &&
+                          mainForm.SelectedStandardTabIndexForTests == 2 &&
+                          mainForm.IsAddressBarFocusedForTests,
+                        "New tab toolbar button opens a new tab in the same MainForm and focuses the address bar");
+
+                    check(mainForm.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.W) &&
+                          mainForm.StandardTabCountForTests == 2,
+                        "Ctrl+W closes the active tab cleanly");
+
+                    check(mainForm.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.T) &&
+                          mainForm.StandardTabCountForTests == 3 &&
+                          mainForm.SelectedStandardTabIndexForTests == 2 &&
+                          mainForm.IsAddressBarFocusedForTests,
+                        "Ctrl+T opens a new tab in the same MainForm and focuses the address bar");
+
+                    check(mainForm.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.Tab) &&
+                          mainForm.SelectedStandardTabIndexForTests == 0 &&
+                          mainForm.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.Shift | WinForms.Keys.Tab) &&
+                          mainForm.SelectedStandardTabIndexForTests == 2,
+                        "Ctrl+Tab and Ctrl+Shift+Tab cycle forward and backward across tabs in the same MainForm");
+                }
+                finally
+                {
+                    if (!mainForm.IsDisposed)
+                    {
+                        mainForm.Close();
+                        var closeSw = System.Diagnostics.Stopwatch.StartNew();
+                        while (!mainForm.IsDisposed && closeSw.Elapsed < TimeSpan.FromSeconds(10))
+                            await Task.Delay(25);
+                        if (!mainForm.IsDisposed)
+                            mainForm.Dispose();
+                    }
+                }
+            }
+        }
+        finally
+        {
+            await DeleteTempDirSafeAsync(profilesRoot);
+        }
+    }
+
+    private static WinForms.Button FindButtonByText(WinForms.Control root, string text)
+    {
+        foreach (WinForms.Control child in root.Controls)
+        {
+            if (child is WinForms.Button btn && string.Equals(btn.Text, text, StringComparison.Ordinal))
+                return btn;
+            if (child.HasChildren)
+            {
+                try { return FindButtonByText(child, text); }
+                catch (InvalidOperationException) { }
+            }
+        }
+        throw new InvalidOperationException($"Button '{text}' not found.");
+    }
+
+    private static async Task EvalUserGestureAsync(CoreWebView2 core, string expression)
+    {
+        var cdpParams = JsonSerializer.Serialize(new { expression, userGesture = true, awaitPromise = true, returnByValue = true });
+        var raw = await core.CallDevToolsProtocolMethodAsync("Runtime.evaluate", cdpParams);
+        using var doc = JsonDocument.Parse(raw);
+        if (doc.RootElement.TryGetProperty("exceptionDetails", out var err))
+            throw new InvalidOperationException("User-gesture script error: " + err.GetRawText());
+    }
+
+    private static async Task WaitForConditionAsync(Func<bool> predicate, TimeSpan timeout, string description)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.Elapsed < timeout)
+        {
+            if (predicate()) return;
+            await Task.Delay(25);
+        }
+        if (!predicate())
+            throw new TimeoutException($"Timed out waiting for {description}.");
+    }
+
+    private static async Task WaitForConditionAsync(Func<Task<bool>> predicateAsync, TimeSpan timeout, string description)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.Elapsed < timeout)
+        {
+            if (await predicateAsync()) return;
+            await Task.Delay(25);
+        }
+        if (!await predicateAsync())
+            throw new TimeoutException($"Timed out waiting for {description}.");
+    }
+
     private static WinForms.Form CreateHiddenHostForm(out WV2.WebView2 webView)
     {
         var form = new WinForms.Form
@@ -1313,6 +1664,50 @@ internal static class WebView2HardeningAndRegionalQaTests
                     if (path.StartsWith("/echo-page", StringComparison.Ordinal))
                     {
                         body = "<!doctype html><body>{\"ok\":true}</body>";
+                    }
+                    else if (path.StartsWith("/tabs-parent", StringComparison.Ordinal))
+                    {
+                        body = """
+                            <!doctype html><head><title>Parent Survey Portal</title></head><body>
+                            <a id="target-blank-link" href="/tabs-blank-child" target="_blank">Open Blank Target</a>
+                            <script>
+                            window.__receivedFromChild = null;
+                            window.addEventListener('message', e => {
+                                if (e.data && e.data.type === 'child-ready') {
+                                    window.__receivedFromChild = e.data.token;
+                                    if (e.source) {
+                                        e.source.postMessage({ type: 'parent-ack', token: 'ack-ok' }, '*');
+                                    }
+                                }
+                            });
+                            </script></body>
+                            """;
+                    }
+                    else if (path.StartsWith("/tabs-blank-child", StringComparison.Ordinal))
+                    {
+                        body = "<!doctype html><head><title>Blank Target Child</title></head><body><div id=\"marker\">blank-child-ok</div></body>";
+                    }
+                    else if (path.StartsWith("/tabs-opener-child", StringComparison.Ordinal))
+                    {
+                        body = """
+                            <!doctype html><head><title>Opener Child Tab</title></head><body>
+                            <script>
+                            window.__hasOpener = !!window.opener;
+                            window.__receivedFromOpener = null;
+                            window.addEventListener('message', e => {
+                                if (e.data && e.data.type === 'parent-ack') {
+                                    window.__receivedFromOpener = e.data.token;
+                                }
+                            });
+                            if (window.opener) {
+                                window.opener.postMessage({ type: 'child-ready', token: 'handoff-ok' }, '*');
+                            }
+                            </script></body>
+                            """;
+                    }
+                    else if (path.StartsWith("/tabs-grandchild", StringComparison.Ordinal))
+                    {
+                        body = "<!doctype html><head><title>Grandchild Tab</title></head><body><script>window.__grandchildOpener = !!window.opener;</script></body>";
                     }
                     else if (path.StartsWith("/headers-echo", StringComparison.Ordinal))
                     {

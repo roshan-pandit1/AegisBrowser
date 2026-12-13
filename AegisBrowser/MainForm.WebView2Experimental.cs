@@ -896,6 +896,9 @@ public sealed partial class MainForm
             case Keys.Control | Keys.Tab:
                 if (tabs.TabCount > 0) tabs.SelectedIndex = (tabs.SelectedIndex + 1) % tabs.TabCount;
                 break;
+            case Keys.Control | Keys.Shift | Keys.Tab:
+                if (tabs.TabCount > 0) tabs.SelectedIndex = (tabs.SelectedIndex - 1 + tabs.TabCount) % tabs.TabCount;
+                break;
             default: return false;
         }
         return true;
@@ -909,7 +912,8 @@ public sealed partial class MainForm
         if (!experimentalWebView || closing || closeComplete || IsDisposed || Disposing || !IsHandleCreated)
             return false;
         if (keys is not (Keys.Control | Keys.L) and not (Keys.Control | Keys.T) and not (Keys.Control | Keys.W)
-            and not (Keys.Control | Keys.Tab) and not (Keys.Control | Keys.F) and not Keys.F3 and not (Keys.Shift | Keys.F3)
+            and not (Keys.Control | Keys.Tab) and not (Keys.Control | Keys.Shift | Keys.Tab)
+            and not (Keys.Control | Keys.F) and not Keys.F3 and not (Keys.Shift | Keys.F3)
             and not (Keys.Control | Keys.Oemplus) and not (Keys.Control | Keys.Shift | Keys.Oemplus) and not (Keys.Control | Keys.Add)
             and not (Keys.Control | Keys.OemMinus) and not (Keys.Control | Keys.Subtract)
             and not (Keys.Control | Keys.D0) and not (Keys.Control | Keys.NumPad0)
