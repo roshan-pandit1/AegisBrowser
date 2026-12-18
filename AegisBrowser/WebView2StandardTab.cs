@@ -1,3 +1,4 @@
+using System.Reflection;
 using AegisBrowser.Core;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -33,9 +34,17 @@ internal sealed class WebView2StandardTab : IDisposable
     private readonly Guid historyTabId = Guid.NewGuid();
     private readonly List<WebView2PopupWindow> popups = [];
 
+    private static readonly FieldInfo? ControllerField =
+        typeof(WebView2).GetField("_coreWebView2Controller", BindingFlags.Instance | BindingFlags.NonPublic);
+
     private CoreWebView2? core;
+    private CoreWebView2Controller? controller;
     private WebView2RegionalQa? regionalQa;
     private Action? detachCoreEvents;
+    private bool trackedCtrlDown;
+    private bool trackedShiftDown;
+    private bool trackedAltDown;
+    private uint suppressAltSystemKeyUpVk;
     private string pendingInitialUrl;
     private string? pendingMainFrameUrl;
     private bool pendingDiagnosticsMainFrame;
@@ -124,8 +133,12 @@ internal sealed class WebView2StandardTab : IDisposable
             page.BackColor = Color.FromArgb(32, 37, 46);
             page.ClientSizeChanged += (_, _) => ResizeLetterbox();
             page.VisibleChanged += (_, _) => { if (page.Visible) ResizeLetterbox(); };
-            control.ZoomFactorChanged += (_, _) => ResizeLetterbox();
         }
+        control.ZoomFactorChanged += (_, _) =>
+        {
+            if (letterboxing) ResizeLetterbox();
+            onNavigationStateChanged();
+        };
         control.KeyDown += (_, e) =>
         {
             if (!dispatchShortcut(e.KeyData)) return;
@@ -136,11 +149,95 @@ internal sealed class WebView2StandardTab : IDisposable
 
     internal Control View => control;
     internal CoreWebView2? CoreWebView2 => closing || disposed ? null : core;
+    internal bool HasAcceleratorControllerHook => controller is not null;
+    internal int AcceleratorEventsObservedCount { get; private set; }
+    internal bool ProcessAcceleratorKey(
+        CoreWebView2KeyEventKind keyEventKind,
+        uint vk,
+        bool isMenuKeyDown,
+        bool alreadyHandled)
+    {
+        if (closing || disposed) return false;
+        AcceleratorEventsObservedCount++;
+        var isDown = keyEventKind is CoreWebView2KeyEventKind.KeyDown or CoreWebView2KeyEventKind.SystemKeyDown;
+        if (vk is 0x11 or 0xA2 or 0xA3)
+        {
+            trackedCtrlDown = isDown;
+            return false;
+        }
+        if (vk is 0x10 or 0xA0 or 0xA1)
+        {
+            trackedShiftDown = isDown;
+            return false;
+        }
+        if (vk is 0x12 or 0xA4 or 0xA5)
+        {
+            trackedAltDown = isDown;
+            return false;
+        }
+
+        if (keyEventKind == CoreWebView2KeyEventKind.SystemKeyUp && suppressAltSystemKeyUpVk == vk)
+        {
+            suppressAltSystemKeyUpVk = 0;
+            return true;
+        }
+
+        if (alreadyHandled || !isDown)
+            return false;
+
+        var modifiers = Control.ModifierKeys;
+        if (trackedCtrlDown) modifiers |= Keys.Control;
+        if (trackedShiftDown) modifiers |= Keys.Shift;
+        if (trackedAltDown || isMenuKeyDown)
+            modifiers |= Keys.Alt;
+
+        var keyData = ((Keys)vk) | modifiers;
+        if (!dispatchShortcut(keyData))
+            return false;
+
+        if ((modifiers & Keys.Alt) != 0)
+            suppressAltSystemKeyUpVk = vk;
+        return true;
+    }
     internal string Address => displayedAddress;
     internal bool IsLoading => isLoading;
     internal bool CanGoBack => !closing && !disposed && core?.CanGoBack == true;
     internal bool CanGoForward => !closing && !disposed && core?.CanGoForward == true;
     internal void RequestCloseTab() => requestCloseTab?.Invoke();
+
+    internal double ZoomFactor
+    {
+        get
+        {
+            if (closing || disposed || control.IsDisposed) return 1.0;
+            try
+            {
+                var factor = control.ZoomFactor;
+                return double.IsFinite(factor) && factor > 0 ? factor : 1.0;
+            }
+            catch (Exception)
+            {
+                return 1.0;
+            }
+        }
+    }
+
+    internal bool SetZoomFactor(double factor)
+    {
+        if (closing || disposed || control.IsDisposed) return false;
+        var clamped = Math.Clamp(factor, 0.25, 5.0);
+        try
+        {
+            control.ZoomFactor = clamped;
+            if (letterboxing) ResizeLetterbox();
+            onNavigationStateChanged();
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
 
     internal async Task ReapplyAfterWindowAdoptionAsync()
     {
@@ -161,6 +258,7 @@ internal sealed class WebView2StandardTab : IDisposable
         }
 
         var webView = control.CoreWebView2;
+        controller = ControllerField?.GetValue(control) as CoreWebView2Controller;
         ConfigureSettingsAndPolicies(webView);
         if (QaCdpProtocol.MainFrameOverrides(qaSettings, deviceFingerprint: deviceFingerprint).Count != 0)
             regionalQa = await WebView2RegionalQa.ConfigureAsync(
@@ -247,6 +345,34 @@ internal sealed class WebView2StandardTab : IDisposable
         core.Reload();
     }
 
+    internal void HardReload()
+    {
+        if (closing || disposed || core is null) return;
+        nextNavigationIsReload = true;
+        if (WebView2ParityPolicy.IsDiagnosticsUrl(displayedAddress))
+        {
+            pendingDiagnosticsMainFrame = true;
+            pendingMainFrameUrl = displayedAddress;
+            core.Reload();
+            return;
+        }
+        pendingMainFrameUrl = displayedAddress;
+        _ = HardReloadCoreAsync(core);
+    }
+
+    private static async Task HardReloadCoreAsync(CoreWebView2 target)
+    {
+        try
+        {
+            await target.CallDevToolsProtocolMethodAsync("Page.reload", "{\"ignoreCache\":true}");
+        }
+        catch (Exception)
+        {
+            try { target.Reload(); }
+            catch (Exception) { }
+        }
+    }
+
     internal void Stop()
     {
         if (!closing && !disposed) core?.Stop();
@@ -254,7 +380,10 @@ internal sealed class WebView2StandardTab : IDisposable
 
     internal void FocusView()
     {
-        if (!closing && !disposed && !control.IsDisposed) control.Focus();
+        if (closing || disposed || control.IsDisposed) return;
+        control.Focus();
+        try { controller?.MoveFocus(CoreWebView2MoveFocusReason.Programmatic); }
+        catch (Exception) { }
     }
 
     internal void ShowDevTools()
@@ -289,6 +418,7 @@ internal sealed class WebView2StandardTab : IDisposable
         sessionHistory.CloseTab(historyTabId);
         regionalQa?.Dispose();
         regionalQa = null;
+        controller = null;
         core = null;
         if (!control.IsDisposed) control.Dispose();
     }
@@ -626,6 +756,33 @@ internal sealed class WebView2StandardTab : IDisposable
             onNavigationStateChanged();
         };
 
+        EventHandler<CoreWebView2AcceleratorKeyPressedEventArgs>? onAcceleratorKeyPressed = null;
+        EventHandler<object>? onControllerLostFocus = null;
+        var attachedController = controller;
+        if (attachedController is not null)
+        {
+            onControllerLostFocus = (_, _) =>
+            {
+                trackedCtrlDown = false;
+                trackedShiftDown = false;
+                trackedAltDown = false;
+                suppressAltSystemKeyUpVk = 0;
+            };
+            onAcceleratorKeyPressed = (_, e) =>
+            {
+                if (ProcessAcceleratorKey(
+                        e.KeyEventKind,
+                        e.VirtualKey,
+                        e.PhysicalKeyStatus.IsMenuKeyDown != 0,
+                        e.Handled))
+                {
+                    e.Handled = true;
+                }
+            };
+            attachedController.AcceleratorKeyPressed += onAcceleratorKeyPressed;
+            attachedController.LostFocus += onControllerLostFocus;
+        }
+
         webView.WebResourceRequested += onWebResourceRequested;
         webView.NavigationStarting += onNavigationStarting;
         webView.ContentLoading += onContentLoading;
@@ -643,6 +800,13 @@ internal sealed class WebView2StandardTab : IDisposable
 
         detachCoreEvents = () =>
         {
+            if (attachedController is not null)
+            {
+                if (onAcceleratorKeyPressed is not null)
+                    attachedController.AcceleratorKeyPressed -= onAcceleratorKeyPressed;
+                if (onControllerLostFocus is not null)
+                    attachedController.LostFocus -= onControllerLostFocus;
+            }
             webView.WebResourceRequested -= onWebResourceRequested;
             webView.NavigationStarting -= onNavigationStarting;
             webView.ContentLoading -= onContentLoading;

@@ -144,6 +144,7 @@ PrivacyTests.Run();
 BookmarkTests.Run();
 BookmarkSharingIsolationTests.Run();
 SessionHistoryTests.Run();
+ProfileSessionTabStoreTests.Run();
 ViewportLetterboxingTests.Run();
 ViewportZoomQueryTests.Run();
 AddressTests.Run();

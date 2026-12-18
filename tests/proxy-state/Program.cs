@@ -551,4 +551,56 @@ using (var fake407Proxy = new TcpListener(IPAddress.Loopback, 0))
           !gw.LastUpstreamError.Contains("wrongpass", StringComparison.Ordinal));
 }
 
+// Smart omnibox URL vs. search query resolution & per-profile session tab restore / bookmark / download store isolation checks.
+Check(AddressInputResolver.Resolve("example.com/study?id=7", "duckduckgo") ==
+      new AddressResolution(AddressInputKind.Navigation, "https://example.com/study?id=7"));
+Check(AddressInputResolver.Resolve("127.0.0.1:8080/local", "duckduckgo") ==
+      new AddressResolution(AddressInputKind.Navigation, "http://127.0.0.1:8080/local"));
+Check(AddressInputResolver.Resolve("best regional qa tools", "duckduckgo") ==
+      new AddressResolution(AddressInputKind.Search, "https://duckduckgo.com/?q=best%20regional%20qa%20tools"));
+Check(AddressInputResolver.Resolve("best regional qa tools", "google") ==
+      new AddressResolution(AddressInputKind.Search, "https://www.google.com/search?q=best%20regional%20qa%20tools"));
+Check(AddressInputResolver.Resolve("javascript:alert(1)", "duckduckgo").Kind == AddressInputKind.Rejected);
+
+var chromeStoreRoot = Path.Combine(Path.GetTempPath(), "aegis-chrome-stores-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(chromeStoreRoot);
+try
+{
+    var profDirA = BrowserPolicy.ProfilePath(chromeStoreRoot, "chrome-a");
+    var profDirB = BrowserPolicy.ProfilePath(chromeStoreRoot, "chrome-b");
+    Directory.CreateDirectory(profDirA);
+    Directory.CreateDirectory(profDirB);
+
+    var sessA = new ProfileSessionTabStore(profDirA);
+    var sessB = new ProfileSessionTabStore(profDirB);
+    Check(!sessA.Load().RestorePreviousTabs && sessA.Load().ShowBookmarksBar);
+
+    sessA.Save(new BrowserUiSessionState(
+        ShowBookmarksBar: true,
+        RestorePreviousTabs: true,
+        OpenTabUrls:
+        [
+            "https://portal.example.org/survey?pid=99&access_token=topsecret#frag",
+            "javascript:void(0)",
+            BrowserPolicy.DiagnosticsUrl,
+            "https://second.example.org/done"
+        ],
+        ActiveTabIndex: 3));
+
+    var loadedSessA = sessA.Load();
+    Check(loadedSessA.RestorePreviousTabs &&
+          loadedSessA.OpenTabUrls!.SequenceEqual(["https://portal.example.org/survey?pid=99", "https://second.example.org/done"]) &&
+          loadedSessA.ActiveTabIndex == 1);
+    Check(!File.ReadAllText(Path.Combine(profDirA, "browser-ui-session.json")).Contains("topsecret", StringComparison.Ordinal));
+    Check(!sessB.Load().RestorePreviousTabs && sessB.Load().OpenTabUrls!.Count == 0);
+
+    sessA.Save(loadedSessA, allowTabPersistence: false);
+    Check(sessA.Load().OpenTabUrls!.Count == 0);
+}
+finally
+{
+    if (Directory.Exists(chromeStoreRoot))
+        Directory.Delete(chromeStoreRoot, true);
+}
+
 Console.WriteLine($"PROXY_STATE_CHECKS={count}");

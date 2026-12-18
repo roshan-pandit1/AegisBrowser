@@ -10,6 +10,15 @@ public sealed partial class MainForm
     private readonly string? standardWebViewVersion;
     private readonly Dictionary<TabPage, WebView2StandardTab> standardWebViewTabs = new();
     private readonly Dictionary<TabPage, TabPage> standardTabOpeners = new();
+    private sealed record ClosedTabEntry(string Url, string Title);
+    private readonly List<ClosedTabEntry> closedTabHistory = [];
+    private const int MaxClosedTabHistory = 25;
+    private bool suppressSessionSave;
+    private static readonly double[] StandardZoomStops =
+    [
+        0.25, 0.33, 0.50, 0.67, 0.75, 0.80, 0.90, 1.00,
+        1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00, 4.00, 5.00
+    ];
     private Task<CoreWebView2Environment>? standardEnvironmentTask;
     private TaskCompletionSource? standardBrowserExited;
     private readonly PrivacyConfiguration standardStartupConfiguration = new();
@@ -116,6 +125,7 @@ public sealed partial class MainForm
                 if (page.IsDisposed) return;
                 committedUrls[page] = committedUrl;
                 if (tabs.SelectedTab == page) UpdateBookmarkStar();
+                SaveUiSessionState();
             }),
             onTitleUpdated: rawTitle => Post(() =>
             {
@@ -124,6 +134,7 @@ public sealed partial class MainForm
                 page.Text = title.Length > 28 ? title[..28] + "…" : title;
                 page.ToolTipText = title;
                 pageTitles[page] = title;
+                chromeTabs.Invalidate();
             }),
             onNavigationStateChanged: () => Post(() =>
             {
@@ -202,6 +213,10 @@ public sealed partial class MainForm
         {
             var environment = await GetOrCreateStandardEnvironmentAsync();
             if (closing || IsDisposed || page.IsDisposed) return;
+            if (!page.IsHandleCreated)
+                _ = page.Handle;
+            if (!tab.View.IsHandleCreated)
+                _ = tab.View.Handle;
             await tab.InitializeAsync(environment);
         }
         catch (Exception ex)
@@ -223,10 +238,18 @@ public sealed partial class MainForm
 
     private void CloseStandardWebView2Tab(TabPage page)
     {
+        CloseStandardWebView2TabCore(page, recordInClosedHistory: true, ensureReplacementIfEmpty: true);
+    }
+
+    private void CloseStandardWebView2TabCore(TabPage page, bool recordInClosedHistory, bool ensureReplacementIfEmpty)
+    {
         if (closing || IsDisposed || page.IsDisposed || !tabs.TabPages.Contains(page)) return;
         var wasSelected = tabs.SelectedTab == page;
         var closedIndex = tabs.TabPages.IndexOf(page);
         standardTabOpeners.TryGetValue(page, out var openerPage);
+
+        if (recordInClosedHistory)
+            RecordClosedTabForReopen(page);
 
         committedUrls.Remove(page);
         pageTitles.Remove(page);
@@ -238,10 +261,12 @@ public sealed partial class MainForm
             tab.Dispose();
         tabs.TabPages.Remove(page);
         page.Dispose();
+        chromeTabs.Invalidate();
 
-        if (tabs.TabCount == 0 && !closing)
+        if (tabs.TabCount == 0 && !closing && ensureReplacementIfEmpty)
         {
             NewTab(BrowserPolicy.DiagnosticsUrl);
+            SaveUiSessionState();
             return;
         }
 
@@ -258,6 +283,208 @@ public sealed partial class MainForm
             UpdateNavigation();
             UpdateBookmarkStar();
         }
+        SaveUiSessionState();
+    }
+
+    private void RecordClosedTabForReopen(TabPage page)
+    {
+        if (sessionHistory.IsPaused) return;
+        var rawUrl = committedUrls.TryGetValue(page, out var committed) && !string.IsNullOrWhiteSpace(committed)
+            ? committed
+            : (standardWebViewTabs.TryGetValue(page, out var tab) ? tab.Address : null);
+        if (string.IsNullOrWhiteSpace(rawUrl) ||
+            WebView2ParityPolicy.IsDiagnosticsUrl(rawUrl) ||
+            string.Equals(rawUrl, "about:blank", StringComparison.OrdinalIgnoreCase) ||
+            !BrowserPolicy.IsWebUrl(rawUrl))
+        {
+            return;
+        }
+
+        var title = pageTitles.TryGetValue(page, out var t) && !string.IsNullOrWhiteSpace(t) ? t : page.Text;
+        closedTabHistory.Add(new ClosedTabEntry(rawUrl, title));
+        while (closedTabHistory.Count > MaxClosedTabHistory)
+            closedTabHistory.RemoveAt(0);
+    }
+
+    internal bool CanReopenClosedStandardTab => closedTabHistory.Count > 0;
+    internal int ClosedTabHistoryCountForTests => closedTabHistory.Count;
+
+    internal bool ReopenClosedStandardTab()
+    {
+        if (closing || IsDisposed || closedTabHistory.Count == 0)
+        {
+            if (!closing && !IsDisposed)
+                status.Text = "No recently closed tabs to reopen.";
+            return false;
+        }
+
+        var lastIndex = closedTabHistory.Count - 1;
+        var entry = closedTabHistory[lastIndex];
+        closedTabHistory.RemoveAt(lastIndex);
+        NewStandardWebView2Tab(entry.Url, focusAddressBar: false);
+        return true;
+    }
+
+    internal void DuplicateStandardTab(TabPage sourcePage)
+    {
+        if (closing || IsDisposed || sourcePage.IsDisposed || !tabs.TabPages.Contains(sourcePage))
+            return;
+        var url = committedUrls.TryGetValue(sourcePage, out var committed) && !string.IsNullOrWhiteSpace(committed)
+            ? committed
+            : (standardWebViewTabs.TryGetValue(sourcePage, out var tab) && !string.IsNullOrWhiteSpace(tab.Address)
+                ? tab.Address
+                : BrowserPolicy.DiagnosticsUrl);
+        NewStandardWebView2Tab(url, focusAddressBar: false);
+    }
+
+    internal void CloseOtherStandardTabs(TabPage keepPage)
+    {
+        if (closing || IsDisposed || keepPage.IsDisposed || !tabs.TabPages.Contains(keepPage))
+            return;
+        if (tabs.SelectedTab != keepPage)
+            tabs.SelectedTab = keepPage;
+
+        foreach (var other in tabs.TabPages.Cast<TabPage>().Where(p => p != keepPage).ToArray())
+            CloseStandardWebView2TabCore(other, recordInClosedHistory: true, ensureReplacementIfEmpty: false);
+
+        address.Text = StandardWebViewCurrent?.Address ?? "";
+        UpdateNavigation();
+        UpdateBookmarkStar();
+        SaveUiSessionState();
+    }
+
+    internal void StepStandardZoom(bool zoomIn)
+    {
+        if (StandardWebViewCurrent is not { } tab) return;
+        var current = tab.ZoomFactor;
+        double target = current;
+        if (zoomIn)
+        {
+            target = StandardZoomStops.FirstOrDefault(s => s > current + 0.005);
+            if (target <= 0) target = StandardZoomStops[^1];
+        }
+        else
+        {
+            target = StandardZoomStops.LastOrDefault(s => s < current - 0.005);
+            if (target <= 0) target = StandardZoomStops[0];
+        }
+        if (tab.SetZoomFactor(target))
+        {
+            UpdateZoomBadge(tab);
+            status.Text = $"Zoom: {(int)Math.Round(target * 100)}%";
+        }
+    }
+
+    internal void ResetStandardZoom()
+    {
+        if (StandardWebViewCurrent is not { } tab) return;
+        if (tab.SetZoomFactor(1.0))
+        {
+            UpdateZoomBadge(tab);
+            status.Text = "Zoom: 100%";
+        }
+    }
+
+    private void OpenInitialStandardTabsOnStartup()
+    {
+        if (closing || IsDisposed) return;
+        if (privacyLoadBlocksTabs)
+        {
+            NewTab(BrowserPolicy.DiagnosticsUrl);
+            return;
+        }
+
+        if (uiSessionState.RestorePreviousTabs &&
+            privacy.Configuration.Mode != PrivacyMode.Strict &&
+            uiSessionState.OpenTabUrls is { Count: > 0 } savedUrls)
+        {
+            var targetActiveIndex = uiSessionState.ActiveTabIndex;
+            var openedAny = false;
+            suppressSessionSave = true;
+            try
+            {
+                foreach (var savedUrl in savedUrls)
+                {
+                    if (!ProfileSessionTabStore.TrySanitizeRestorableUrl(savedUrl, out var cleanUrl))
+                        continue;
+                    NewTab(cleanUrl, focusAddressBar: false);
+                    openedAny = true;
+                }
+                if (openedAny && tabs.TabCount > 0)
+                    tabs.SelectedIndex = Math.Clamp(targetActiveIndex, 0, tabs.TabCount - 1);
+            }
+            finally
+            {
+                suppressSessionSave = false;
+            }
+            if (openedAny && tabs.TabCount > 0)
+            {
+                SaveUiSessionState();
+                return;
+            }
+        }
+
+        NewTab(BrowserPolicy.DiagnosticsUrl);
+    }
+
+    internal void ToggleRestorePreviousTabs()
+    {
+        uiSessionState = uiSessionState with { RestorePreviousTabs = !uiSessionState.RestorePreviousTabs };
+        SaveUiSessionState();
+        status.Text = uiSessionState.RestorePreviousTabs
+            ? "Session restore enabled for this profile."
+            : "Session restore disabled; saved startup tabs cleared.";
+    }
+
+    private void ClearSavedAndClosedTabHistory()
+    {
+        closedTabHistory.Clear();
+        if (sessionTabStore is null) return;
+        try
+        {
+            uiSessionState = uiSessionState with { OpenTabUrls = [], ActiveTabIndex = 0 };
+            sessionTabStore.Save(uiSessionState, allowTabPersistence: false);
+        }
+        catch (IOException) { }
+    }
+
+    private void SaveUiSessionState()
+    {
+        if (sessionTabStore is null || closing || closeComplete || suppressSessionSave || IsDisposed) return;
+        var allowTabUrls = uiSessionState.RestorePreviousTabs &&
+                           privacy.Configuration.Mode != PrivacyMode.Strict &&
+                           !sessionHistory.IsPaused;
+        var urls = new List<string>();
+        var activeRestoredIdx = 0;
+        if (allowTabUrls)
+        {
+            for (var i = 0; i < tabs.TabCount; i++)
+            {
+                var page = tabs.TabPages[i];
+                var candidate = committedUrls.TryGetValue(page, out var committed) && !string.IsNullOrWhiteSpace(committed)
+                    ? committed
+                    : (standardWebViewTabs.TryGetValue(page, out var tab) ? tab.Address : null);
+                if (ProfileSessionTabStore.TrySanitizeRestorableUrl(candidate, out var clean))
+                {
+                    if (i == tabs.SelectedIndex)
+                        activeRestoredIdx = urls.Count;
+                    urls.Add(clean);
+                }
+            }
+        }
+
+        uiSessionState = uiSessionState with
+        {
+            ShowBookmarksBar = bookmarks is not null ? bookmarksBar.Visible : uiSessionState.ShowBookmarksBar,
+            OpenTabUrls = urls,
+            ActiveTabIndex = activeRestoredIdx
+        };
+
+        try
+        {
+            sessionTabStore.Save(uiSessionState, allowTabPersistence: allowTabUrls);
+        }
+        catch (IOException) { }
     }
 
     internal int StandardTabCountForTests => tabs.TabCount;
@@ -268,6 +495,36 @@ public sealed partial class MainForm
             : null;
     internal string GetStandardTabTitleForTests(int index) =>
         index >= 0 && index < tabs.TabCount ? tabs.TabPages[index].Text : "";
+    internal (bool Hooked, int Count) GetStandardTabAcceleratorStatsForTests(int index) =>
+        index >= 0 && index < tabs.TabCount && standardWebViewTabs.TryGetValue(tabs.TabPages[index], out var tab)
+            ? (tab.HasAcceleratorControllerHook, tab.AcceleratorEventsObservedCount)
+            : (false, -1);
+
+    internal void FocusStandardTabViewForTests(int index)
+    {
+        if (index >= 0 && index < tabs.TabCount && standardWebViewTabs.TryGetValue(tabs.TabPages[index], out var tab))
+            tab.FocusView();
+    }
+
+    internal bool SimulateWebViewAcceleratorChordForTests(int index, uint vk, bool ctrl = false, bool shift = false, bool alt = false)
+    {
+        if (index < 0 || index >= tabs.TabCount || !standardWebViewTabs.TryGetValue(tabs.TabPages[index], out var tab))
+            return false;
+
+        if (ctrl) _ = tab.ProcessAcceleratorKey(CoreWebView2KeyEventKind.KeyDown, 0x11, false, false);
+        if (shift) _ = tab.ProcessAcceleratorKey(CoreWebView2KeyEventKind.KeyDown, 0x10, false, false);
+        if (alt) _ = tab.ProcessAcceleratorKey(CoreWebView2KeyEventKind.SystemKeyDown, 0x12, true, false);
+
+        var downKind = alt && !ctrl ? CoreWebView2KeyEventKind.SystemKeyDown : CoreWebView2KeyEventKind.KeyDown;
+        var upKind = alt && !ctrl ? CoreWebView2KeyEventKind.SystemKeyUp : CoreWebView2KeyEventKind.KeyUp;
+        var handled = tab.ProcessAcceleratorKey(downKind, vk, alt, false);
+        _ = tab.ProcessAcceleratorKey(upKind, vk, alt, false);
+
+        if (alt) _ = tab.ProcessAcceleratorKey(CoreWebView2KeyEventKind.KeyUp, 0x12, false, false);
+        if (shift) _ = tab.ProcessAcceleratorKey(CoreWebView2KeyEventKind.KeyUp, 0x10, false, false);
+        if (ctrl) _ = tab.ProcessAcceleratorKey(CoreWebView2KeyEventKind.KeyUp, 0x11, false, false);
+        return handled;
+    }
 
     private void RefreshStandardWebView2Privacy()
     {
@@ -409,18 +666,56 @@ public sealed partial class MainForm
     {
         if (closing || closeComplete || IsDisposed || !IsHandleCreated) return false;
         var bookmarksActive = bookmarks is not null;
-        if (!bookmarksActive && (keys == (Keys.Control | Keys.D) || keys == (Keys.Control | Keys.Shift | Keys.O)))
+        if (!bookmarksActive &&
+            (keys == (Keys.Control | Keys.D) ||
+             keys == (Keys.Control | Keys.Shift | Keys.B) ||
+             keys == (Keys.Control | Keys.Shift | Keys.O)))
+        {
             return false;
+        }
         Keys[] supported =
         [
             Keys.Control | Keys.D,
+            Keys.Control | Keys.Shift | Keys.B,
             Keys.Control | Keys.Shift | Keys.O,
             Keys.Control | Keys.H,
+            Keys.Control | Keys.J,
             Keys.Control | Keys.L,
+            Keys.Alt | Keys.D,
             Keys.Control | Keys.T,
+            Keys.Control | Keys.Shift | Keys.T,
             Keys.Control | Keys.W,
+            Keys.Control | Keys.R,
+            Keys.Control | Keys.Shift | Keys.R,
+            Keys.Control | Keys.F5,
             Keys.Control | Keys.Tab,
             Keys.Control | Keys.Shift | Keys.Tab,
+            Keys.Control | Keys.D1,
+            Keys.Control | Keys.D2,
+            Keys.Control | Keys.D3,
+            Keys.Control | Keys.D4,
+            Keys.Control | Keys.D5,
+            Keys.Control | Keys.D6,
+            Keys.Control | Keys.D7,
+            Keys.Control | Keys.D8,
+            Keys.Control | Keys.D9,
+            Keys.Control | Keys.NumPad1,
+            Keys.Control | Keys.NumPad2,
+            Keys.Control | Keys.NumPad3,
+            Keys.Control | Keys.NumPad4,
+            Keys.Control | Keys.NumPad5,
+            Keys.Control | Keys.NumPad6,
+            Keys.Control | Keys.NumPad7,
+            Keys.Control | Keys.NumPad8,
+            Keys.Control | Keys.NumPad9,
+            Keys.Control | Keys.Oemplus,
+            Keys.Control | Keys.Shift | Keys.Oemplus,
+            Keys.Control | Keys.Add,
+            Keys.Control | Keys.OemMinus,
+            Keys.Control | Keys.Shift | Keys.OemMinus,
+            Keys.Control | Keys.Subtract,
+            Keys.Control | Keys.D0,
+            Keys.Control | Keys.NumPad0,
             Keys.F12,
             Keys.F5,
             Keys.Escape,
@@ -437,9 +732,12 @@ public sealed partial class MainForm
         if (closeComplete) return;
         e.Cancel = true;
         if (closing) return;
+        SaveUiSessionState();
         closing = true;
+        closedTabHistory.Clear();
         historyWindow?.Close();
         bookmarksWindow?.Close();
+        downloadsWindow?.Close();
         privacyWindow?.Close();
         searchWindow?.Close();
         proxyWindow?.Close();

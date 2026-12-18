@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using AegisBrowser;
@@ -23,6 +24,7 @@ internal static class WebView2HardeningAndRegionalQaTests
             await RunBlankRegionalQaHostDefaultsTestAsync(check);
             await RunPerProfileStorageAndCredentialIsolationTestsAsync(check);
             await RunInWindowTabbedPopupAndShortcutTestsAsync(check);
+            await RunChromeFeaturesAndFocusedWebViewShortcutsTestsAsync(check);
         });
     }
 
@@ -1201,6 +1203,483 @@ internal static class WebView2HardeningAndRegionalQaTests
         }
     }
 
+    private delegate bool EnumChildProc(IntPtr hwnd, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumChildWindows(IntPtr hWndParent, EnumChildProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr GetParent(IntPtr hWnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    private static (IntPtr TargetHwnd, string Summary) FindWebView2InputChildHwnd(WinForms.Control webViewControl)
+    {
+        IntPtr renderWidget = IntPtr.Zero;
+        IntPtr firstWidgetWin1 = IntPtr.Zero;
+        IntPtr firstWidgetWin0 = IntPtr.Zero;
+        var seen = new List<string>();
+        EnumChildWindows(webViewControl.Handle, (hwnd, _) =>
+        {
+            var sb = new StringBuilder(128);
+            _ = GetClassNameW(hwnd, sb, sb.Capacity);
+            var cls = sb.ToString();
+            seen.Add($"{cls}:0x{hwnd.ToInt64():X}");
+            if (cls == "Chrome_RenderWidgetHostHWND" && renderWidget == IntPtr.Zero) renderWidget = hwnd;
+            else if (cls == "Chrome_WidgetWin_1" && firstWidgetWin1 == IntPtr.Zero) firstWidgetWin1 = hwnd;
+            else if (cls == "Chrome_WidgetWin_0" && firstWidgetWin0 == IntPtr.Zero) firstWidgetWin0 = hwnd;
+            return true;
+        }, IntPtr.Zero);
+
+        if (renderWidget != IntPtr.Zero)
+        {
+            var parent = GetParent(renderWidget);
+            if (parent != IntPtr.Zero)
+                return (parent, $"parentOfRender=0x{parent.ToInt64():X} [{string.Join(", ", seen)}]");
+        }
+        if (firstWidgetWin1 != IntPtr.Zero) return (firstWidgetWin1, $"firstWin1=0x{firstWidgetWin1.ToInt64():X} [{string.Join(", ", seen)}]");
+        if (firstWidgetWin0 != IntPtr.Zero) return (firstWidgetWin0, $"firstWin0=0x{firstWidgetWin0.ToInt64():X} [{string.Join(", ", seen)}]");
+        if (renderWidget != IntPtr.Zero) return (renderWidget, $"render=0x{renderWidget.ToInt64():X} [{string.Join(", ", seen)}]");
+        return (webViewControl.Handle, $"root=0x{webViewControl.Handle.ToInt64():X} [{string.Join(", ", seen)}]");
+    }
+
+    private static void PostWebView2KeyChord(IntPtr targetHwnd, int vk, bool ctrl = false, bool shift = false, bool alt = false)
+    {
+        const uint WM_KEYDOWN = 0x0100;
+        const uint WM_KEYUP = 0x0101;
+        const uint WM_SYSKEYDOWN = 0x0104;
+        const uint WM_SYSKEYUP = 0x0105;
+        const int VK_SHIFT = 0x10;
+        const int VK_CONTROL = 0x11;
+        const int VK_MENU = 0x12;
+
+        uint downMsg = alt && !ctrl ? WM_SYSKEYDOWN : WM_KEYDOWN;
+        uint upMsg = alt && !ctrl ? WM_SYSKEYUP : WM_KEYUP;
+        IntPtr downLParam = alt ? new IntPtr(0x20000001) : new IntPtr(0x00000001);
+        IntPtr upLParam = unchecked((IntPtr)(alt ? 0xE0000001u : 0xC0000001u));
+
+        if (ctrl) PostMessageW(targetHwnd, WM_KEYDOWN, new IntPtr(VK_CONTROL), new IntPtr(0x001D0001));
+        if (shift) PostMessageW(targetHwnd, WM_KEYDOWN, new IntPtr(VK_SHIFT), new IntPtr(0x002A0001));
+        if (alt) PostMessageW(targetHwnd, WM_SYSKEYDOWN, new IntPtr(VK_MENU), new IntPtr(0x20380001));
+
+        PostMessageW(targetHwnd, downMsg, new IntPtr(vk), downLParam);
+        PostMessageW(targetHwnd, upMsg, new IntPtr(vk), upLParam);
+
+        if (alt) PostMessageW(targetHwnd, WM_SYSKEYUP, new IntPtr(VK_MENU), unchecked((IntPtr)0xC0380001u));
+        if (shift) PostMessageW(targetHwnd, WM_KEYUP, new IntPtr(VK_SHIFT), unchecked((IntPtr)0xC02A0001u));
+        if (ctrl) PostMessageW(targetHwnd, WM_KEYUP, new IntPtr(VK_CONTROL), unchecked((IntPtr)0xC01D0001u));
+    }
+
+    private static async Task CloseMainFormCleanlyAsync(MainForm form)
+    {
+        if (form.IsDisposed) return;
+        form.Close();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!form.IsDisposed && sw.Elapsed < TimeSpan.FromSeconds(10))
+            await Task.Delay(25);
+        if (!form.IsDisposed)
+            form.Dispose();
+    }
+
+    private static async Task RunChromeFeaturesAndFocusedWebViewShortcutsTestsAsync(Action<bool, string> check)
+    {
+        using var server = new ProbeHttpServer();
+        await using var gateway = LoopbackProxyGateway.StartStandardProfile();
+        gateway.SwitchToDirect();
+
+        var smallClampedFp = DeviceFingerprintGenerator.CreateUnique([], enabled: true, mode: FingerprintIsolationMode.CdpOnlyClean) with
+        {
+            ScreenWidth = 1366,
+            ScreenHeight = 768,
+            AvailWidth = 1366,
+            AvailHeight = 728,
+            DeviceScaleFactor = 1.0
+        };
+        var liveVer = WebView2RegionalQa.TryGetAvailableBrowserVersion() ?? "Evergreen";
+        var profilesRoot = CreateTempDir("aegis-wv2-chrome-features-");
+
+        try
+        {
+            var repo = new ProfileRepository(profilesRoot);
+            var profA = repo.Create("chrome-alpha");
+            var profB = repo.Create("chrome-beta");
+            var pathA = BrowserPolicy.ProfilePath(profilesRoot, profA.Slug);
+            var pathB = BrowserPolicy.ProfilePath(profilesRoot, profB.Slug);
+
+            // Seed a profile-scoped DownloadHistoryEntry in Profile A before launching MainForm.
+            var sampleDestA = Path.Combine(pathA, "survey-report.pdf");
+            File.WriteAllText(sampleDestA, "pdf-fixture");
+            using (var seedLeaseA = new ProfileLease(pathA))
+            {
+                var dlStoreA = new DownloadHistoryStore(pathA, seedLeaseA);
+                var now = DateTimeOffset.UtcNow;
+                dlStoreA.Save([
+                    new DownloadHistoryEntry("survey-report.pdf", "portal.example.org", sampleDestA, 11, 11, DownloadFinalStatus.Completed, now.AddSeconds(-2), now)
+                ]);
+            }
+
+            // Phase 1: Profile A — test AcceleratorKeyPressed while WebView2 <input> has focus, iframe NewWindowRequested,
+            // Chrome tab strip (+, × on inactive tab, middle-click, Duplicate, Close others, Reopen >=10 closed tabs),
+            // zoom badge, one-click Bookmark Star, Bookmarks Bar (Ctrl+Shift+B), Downloads (Ctrl+J), and window clamping.
+            using (var leaseA = new ProfileLease(pathA))
+            {
+                var wvFolderA = WebView2StandardProfile.PrepareUserDataFolder(profilesRoot, profA.Slug, leaseA);
+                var formA = new MainForm(
+                    profile: profA.Slug,
+                    profilePath: pathA,
+                    webView2UserDataFolder: wvFolderA,
+                    lease: leaseA,
+                    webView2RuntimeVersion: liveVer,
+                    compatibilityPreset: true,
+                    developerGateway: gateway,
+                    profilesRoot: profilesRoot,
+                    deviceFingerprint: smallClampedFp)
+                {
+                    ShowInTaskbar = false,
+                    StartPosition = WinForms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-32000, -32000)
+                };
+
+                try
+                {
+                    formA.Show();
+                    await WaitForConditionAsync(
+                        () => formA.StandardTabCountForTests == 1 &&
+                              formA.GetStandardTabCoreForTests(0) is not null &&
+                              formA.GetStandardTabTitleForTests(0).Contains("Local diagnostics", StringComparison.OrdinalIgnoreCase),
+                        TimeSpan.FromSeconds(15),
+                        "Profile A MainForm startup");
+
+                    var hostUrl = $"http://127.0.0.1:{server.Port}/chrome-focus-host";
+                    formA.SubmitAddress(hostUrl);
+                    await WaitForConditionAsync(
+                        () => formA.GetStandardTabTitleForTests(0) == "Chrome Focus Host",
+                        TimeSpan.FromSeconds(12),
+                        "Profile A navigation to /chrome-focus-host");
+
+                    var tab0Core = formA.GetStandardTabCoreForTests(0)!;
+                    var geomObs = await EvalAsyncScriptAsync(tab0Core, "({ ow: window.outerWidth, oh: window.outerHeight, sw: screen.width, ah: screen.availHeight })");
+                    check(geomObs.GetProperty("ow").GetInt32() <= geomObs.GetProperty("sw").GetInt32() &&
+                          geomObs.GetProperty("oh").GetInt32() <= geomObs.GetProperty("ah").GetInt32(),
+                        "MainForm Chrome tab strip and bookmarks bar preserve clamped window.outerWidth <= screen.width and window.outerHeight <= screen.availHeight");
+
+                    // Smart Omnibox checks: domain auto-prefixes https:// while plain terms route to configured search engine.
+                    var resolvedDomain = AddressInputResolver.Resolve("survey.example.org/portal", "duckduckgo");
+                    var resolvedSearchDdg = AddressInputResolver.Resolve("regional qa timezone check", "duckduckgo");
+                    var resolvedSearchBrave = AddressInputResolver.Resolve("regional qa timezone check", "brave");
+                    check(resolvedDomain.Kind == AddressInputKind.Navigation &&
+                          resolvedDomain.Url == "https://survey.example.org/portal" &&
+                          resolvedSearchDdg.Kind == AddressInputKind.Search &&
+                          resolvedSearchDdg.Url!.StartsWith("https://duckduckgo.com/", StringComparison.Ordinal) &&
+                          resolvedSearchBrave.Kind == AddressInputKind.Search &&
+                          resolvedSearchBrave.Url!.StartsWith("https://search.brave.com/", StringComparison.Ordinal),
+                        "Smart Omnibox distinguishes domain/URL inputs (auto-prefixing https://) from plain search queries routed to the configured search engine");
+
+                    // Focus the HTML <input id="focus-trap"> inside WebView2 and verify activeElement.
+                    var tab0Control = formA.TabStripForTests.TabPages[0].Controls[0];
+                    formA.FocusStandardTabViewForTests(0);
+                    await EvalUserGestureAsync(tab0Core, "const el = document.getElementById('focus-trap'); el.focus(); el.id === document.activeElement.id;");
+                    var activeId = (await EvalAsyncScriptAsync(tab0Core, "document.activeElement ? document.activeElement.id : ''")).GetString();
+                    check(activeId == "focus-trap", "HTML <input> inside WebView2 document holds active DOM focus");
+
+                    // Verify live cross-process CoreWebView2Controller.AcceleratorKeyPressed hook on Chrome_WidgetWin_1 via F5 (0x74) reload
+                    // (AreBrowserAcceleratorKeysEnabled = false, so reload proves our live COM AcceleratorKeyPressed hook intercepted and dispatched F5).
+                    var (inputHwnd, hwndSummary) = FindWebView2InputChildHwnd(tab0Control);
+                    var beforeLiveCount = formA.GetStandardTabAcceleratorStatsForTests(0).Count;
+                    var f5ReloadDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    void OnF5ReloadCompleted(object? s, CoreWebView2NavigationCompletedEventArgs e)
+                    {
+                        tab0Core.NavigationCompleted -= OnF5ReloadCompleted;
+                        f5ReloadDone.TrySetResult(e.IsSuccess);
+                    }
+                    tab0Core.NavigationCompleted += OnF5ReloadCompleted;
+                    PostWebView2KeyChord(inputHwnd, 0x74); // VK_F5 WM_KEYDOWN/WM_KEYUP across processes
+                    var f5ReloadSucceeded = await f5ReloadDone.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    var liveStats = formA.GetStandardTabAcceleratorStatsForTests(0);
+                    check(liveStats.Hooked &&
+                          liveStats.Count > beforeLiveCount &&
+                          f5ReloadSucceeded,
+                        $"live CoreWebView2Controller.AcceleratorKeyPressed hook receives cross-process F5 from Chrome_WidgetWin_1 and reloads active tab while WebView2 <input> had focus (hooked={liveStats.Hooked}, events={liveStats.Count}, hwnds={hwndSummary})");
+
+                    // Return focus inside WebView2 HTML <input id="focus-trap"> and verify normal editing/copy/paste keys are NOT swallowed.
+                    formA.FocusStandardTabViewForTests(0);
+                    await EvalUserGestureAsync(tab0Core, "document.getElementById('focus-trap').focus(); true;");
+                    check(!formA.SimulateWebViewAcceleratorChordForTests(0, 0x41) &&                  // 'A'
+                          !formA.SimulateWebViewAcceleratorChordForTests(0, 0x41, ctrl: true) &&      // Ctrl+A
+                          !formA.SimulateWebViewAcceleratorChordForTests(0, 0x43, ctrl: true) &&      // Ctrl+C
+                          !formA.SimulateWebViewAcceleratorChordForTests(0, 0x56, ctrl: true),        // Ctrl+V
+                        "AcceleratorKeyPressed leaves standard <input> typing and clipboard keys (A, Ctrl+A, Ctrl+C, Ctrl+V) untouched");
+
+                    // 1. Zoom via AcceleratorKeyPressed while WebView2 <input> has focus: Ctrl+Plus (0xBB) -> 110%, Ctrl+Minus (0xBD) -> 100% -> 90%, Ctrl+0 (0x30) -> hidden at 100%.
+                    check(formA.SimulateWebViewAcceleratorChordForTests(0, 0xBB, ctrl: true),
+                        "AcceleratorKeyPressed marks Ctrl+Plus handled");
+                    await WaitForConditionAsync(
+                        () => formA.ZoomBadgeForTests.Visible && formA.ZoomBadgeForTests.Text == "110%",
+                        TimeSpan.FromSeconds(8),
+                        "AcceleratorKeyPressed Ctrl+Plus zoom to 110%");
+                    check(formA.ZoomBadgeForTests.Visible && formA.ZoomBadgeForTests.Text == "110%",
+                        "AcceleratorKeyPressed Ctrl+Plus zooms active WebView2 tab and displays 110% ZoomBadge");
+
+                    _ = formA.SimulateWebViewAcceleratorChordForTests(0, 0xBD, ctrl: true);
+                    _ = formA.SimulateWebViewAcceleratorChordForTests(0, 0xBD, ctrl: true);
+                    await WaitForConditionAsync(
+                        () => formA.ZoomBadgeForTests.Visible && formA.ZoomBadgeForTests.Text == "90%",
+                        TimeSpan.FromSeconds(8),
+                        "AcceleratorKeyPressed Ctrl+Minus zoom to 90%");
+                    check(formA.ZoomBadgeForTests.Visible && formA.ZoomBadgeForTests.Text == "90%",
+                        "AcceleratorKeyPressed Ctrl+Minus zooms out and updates ZoomBadge to 90%");
+
+                    check(formA.SimulateWebViewAcceleratorChordForTests(0, 0x30, ctrl: true),
+                        "AcceleratorKeyPressed marks Ctrl+0 handled");
+                    await WaitForConditionAsync(
+                        () => !formA.ZoomBadgeForTests.Visible,
+                        TimeSpan.FromSeconds(8),
+                        "AcceleratorKeyPressed Ctrl+0 zoom reset to 100%");
+                    check(!formA.ZoomBadgeForTests.Visible,
+                        "AcceleratorKeyPressed Ctrl+0 resets zoom to 100% and hides ZoomBadge");
+
+                    // 2. One-click Bookmark toggle via AcceleratorKeyPressed Ctrl+D (0x44) + Bookmarks Bar toggle via Ctrl+Shift+B (0x42).
+                    var starBtn = formA.Controls.Find("BookmarkStar", true).OfType<WinForms.Button>().Single();
+                    check(starBtn.Text == "\u2606" && formA.BookmarksBarForTests.Visible,
+                        "BookmarkStar starts empty (☆) and BookmarksBar is visible for Profile A");
+
+                    check(formA.SimulateWebViewAcceleratorChordForTests(0, 0x44, ctrl: true),
+                        "AcceleratorKeyPressed marks Ctrl+D handled");
+                    await WaitForConditionAsync(
+                        () => starBtn.Text == "\u2605" &&
+                              formA.BookmarksBarForTests.Controls.OfType<WinForms.Button>().Any(b => b.Text == "Chrome Focus Host"),
+                        TimeSpan.FromSeconds(8),
+                        "AcceleratorKeyPressed Ctrl+D one-click bookmark add");
+                    check(starBtn.Text == "\u2605" &&
+                          formA.BookmarksBarForTests.Controls.OfType<WinForms.Button>().Any(b => b.Text == "Chrome Focus Host"),
+                        "AcceleratorKeyPressed Ctrl+D bookmarks the active page in one click and populates the Bookmarks Bar");
+
+                    _ = formA.SimulateWebViewAcceleratorChordForTests(0, 0x42, ctrl: true, shift: true);
+                    await WaitForConditionAsync(() => !formA.BookmarksBarForTests.Visible, TimeSpan.FromSeconds(8), "Ctrl+Shift+B hide BookmarksBar");
+                    _ = formA.SimulateWebViewAcceleratorChordForTests(0, 0x42, ctrl: true, shift: true);
+                    await WaitForConditionAsync(() => formA.BookmarksBarForTests.Visible, TimeSpan.FromSeconds(8), "Ctrl+Shift+B show BookmarksBar");
+                    check(formA.BookmarksBarForTests.Visible,
+                        "AcceleratorKeyPressed Ctrl+Shift+B toggles Bookmarks Bar visibility");
+
+                    // 3. Downloads panel via AcceleratorKeyPressed Ctrl+J (0x4A) showing Profile A's DownloadHistoryStore record.
+                    check(formA.SimulateWebViewAcceleratorChordForTests(0, 0x4A, ctrl: true),
+                        "AcceleratorKeyPressed marks Ctrl+J handled");
+                    await WaitForConditionAsync(() => formA.DownloadsWindowForTests is not null, TimeSpan.FromSeconds(8), "Ctrl+J DownloadsForm open");
+                    var dlFormA = formA.DownloadsWindowForTests!;
+                    var dlListA = dlFormA.Controls.Find("DownloadsList", true).OfType<WinForms.ListView>().Single();
+                    check(dlListA.Items.Count == 1 && dlListA.Items[0].Text == "survey-report.pdf",
+                        "AcceleratorKeyPressed Ctrl+J opens DownloadsForm backed by active profile's DownloadHistoryStore");
+                    dlFormA.Close();
+
+                    // 4. AcceleratorKeyPressed Ctrl+L (0x4C) focuses and selects full omnibox URL; verify <input> value wasn't corrupted.
+                    tab0Control.Focus();
+                    await EvalUserGestureAsync(tab0Core, "document.getElementById('focus-trap').focus(); true;");
+                    var inputValAfterChords = (await EvalAsyncScriptAsync(tab0Core, "document.getElementById('focus-trap').value")).GetString();
+                    check(formA.SimulateWebViewAcceleratorChordForTests(0, 0x4C, ctrl: true),
+                        "AcceleratorKeyPressed marks Ctrl+L handled");
+                    await WaitForConditionAsync(
+                        () => formA.IsAddressBarFocusedForTests && formA.AddressBarSelectionLengthForTests == formA.AddressBarTextForTests.Length,
+                        TimeSpan.FromSeconds(8),
+                        "AcceleratorKeyPressed Ctrl+L address bar focus & select-all");
+                    check(inputValAfterChords == "keep-intact" &&
+                          formA.IsAddressBarFocusedForTests &&
+                          formA.AddressBarSelectionLengthForTests == formA.AddressBarTextForTests.Length,
+                        "AcceleratorKeyPressed Ctrl+L focuses and selects full omnibox URL without leaking chord characters into the focused webpage <input>");
+
+                    // 5. Iframe NewWindowRequested audit: <a target="_blank"> and window.open(...) inside an <iframe> open as tabs in the same MainForm.
+                    await EvalUserGestureAsync(tab0Core, "document.getElementById('child-iframe').contentWindow.document.getElementById('iframe-blank-link').click(); true;");
+                    await WaitForConditionAsync(
+                        () => formA.StandardTabCountForTests == 2 && formA.GetStandardTabTitleForTests(1) == "Blank Target Child",
+                        TimeSpan.FromSeconds(12),
+                        "iframe <a target=\"_blank\"> in-window tab creation");
+
+                    formA.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.D1);
+                    await EvalUserGestureAsync(tab0Core, "document.getElementById('child-iframe').contentWindow.open('/tabs-grandchild', '_blank'); true;");
+                    await WaitForConditionAsync(
+                        () => formA.StandardTabCountForTests == 3 && formA.GetStandardTabTitleForTests(2) == "Grandchild Tab",
+                        TimeSpan.FromSeconds(12),
+                        "iframe window.open in-window tab creation");
+                    check(formA.StandardTabCountForTests == 3 && formA.OwnedForms.Length == 0,
+                        "links with target=\"_blank\" and window.open(...) inside an <iframe> open as tabs inside the same MainForm without spawning external windows");
+
+                    // 6. Focused WebView2 AcceleratorKeyPressed Ctrl+1..9, Ctrl+T, Ctrl+W, and Ctrl+Shift+T.
+                    _ = formA.SimulateWebViewAcceleratorChordForTests(2, 0x31, ctrl: true); // Ctrl+1 -> index 0
+                    await WaitForConditionAsync(() => formA.SelectedStandardTabIndexForTests == 0, TimeSpan.FromSeconds(8), "AcceleratorKeyPressed Ctrl+1");
+                    _ = formA.SimulateWebViewAcceleratorChordForTests(0, 0x39, ctrl: true); // Ctrl+9 -> last tab (index 2)
+                    await WaitForConditionAsync(() => formA.SelectedStandardTabIndexForTests == 2, TimeSpan.FromSeconds(8), "AcceleratorKeyPressed Ctrl+9");
+
+                    _ = formA.SimulateWebViewAcceleratorChordForTests(2, 0x57, ctrl: true); // Ctrl+W -> closes Grandchild Tab (index 2)
+                    await WaitForConditionAsync(() => formA.StandardTabCountForTests == 2, TimeSpan.FromSeconds(8), "AcceleratorKeyPressed Ctrl+W");
+
+                    _ = formA.SimulateWebViewAcceleratorChordForTests(formA.SelectedStandardTabIndexForTests, 0x54, ctrl: true, shift: true); // Ctrl+Shift+T
+                    await WaitForConditionAsync(
+                        () => formA.StandardTabCountForTests == 3 && formA.GetStandardTabTitleForTests(2) == "Grandchild Tab",
+                        TimeSpan.FromSeconds(12),
+                        "AcceleratorKeyPressed Ctrl+Shift+T reopen closed tab");
+                    check(formA.StandardTabCountForTests == 3 && formA.GetStandardTabTitleForTests(2) == "Grandchild Tab",
+                        "AcceleratorKeyPressed Ctrl+1, Ctrl+9, Ctrl+W, and Ctrl+Shift+T switch, close, and reopen closed tabs with original URL while WebView2 has focus");
+
+                    // 7. Chrome-style Tab Strip: inline '+' button, '×' close on INACTIVE tab, middle-click close, Duplicate tab, Close other tabs, and >=10 closed-tab stack depth.
+                    var strip = formA.TabStripForTests;
+                    var plusRect = strip.GetInlineNewTabButtonRect();
+                    strip.HandleHeaderMouseClickForTests(new System.Drawing.Point(plusRect.Left + plusRect.Width / 2, plusRect.Top + plusRect.Height / 2), WinForms.MouseButtons.Left);
+                    check(formA.StandardTabCountForTests == 4 && formA.SelectedStandardTabIndexForTests == 3 && formA.IsAddressBarFocusedForTests,
+                        "clicking inline '+' button at the end of ChromeTabStripControl opens a new tab and focuses the address bar");
+
+                    // Close INACTIVE Tab 1 via its per-tab '×' button while Tab 3 remains active!
+                    var inactiveCloseRect = strip.GetTabCloseButtonRect(1);
+                    strip.HandleHeaderMouseClickForTests(
+                        new System.Drawing.Point(inactiveCloseRect.Left + inactiveCloseRect.Width / 2, inactiveCloseRect.Top + inactiveCloseRect.Height / 2),
+                        WinForms.MouseButtons.Left);
+                    check(formA.StandardTabCountForTests == 3 && formA.SelectedStandardTabIndexForTests == 2,
+                        "clicking per-tab '×' close button on an inactive tab closes that specific tab while keeping the current active tab selected");
+
+                    // Middle-click Tab 2 header closes Tab 2.
+                    var tab2HeaderRect = strip.GetTabRect(2);
+                    strip.HandleHeaderMouseClickForTests(
+                        new System.Drawing.Point(tab2HeaderRect.Left + 24, tab2HeaderRect.Top + tab2HeaderRect.Height / 2),
+                        WinForms.MouseButtons.Middle);
+                    check(formA.StandardTabCountForTests == 2,
+                        "middle-clicking anywhere on a tab header closes that tab");
+
+                    // Duplicate Tab 0 and test Close other tabs + 10-deep closed-tab history stack (Ctrl+Shift+T).
+                    formA.DuplicateStandardTab(strip.TabPages[0]);
+                    await WaitForConditionAsync(
+                        () => formA.StandardTabCountForTests == 3 && formA.GetStandardTabTitleForTests(2) == "Chrome Focus Host",
+                        TimeSpan.FromSeconds(12),
+                        "Duplicate tab navigation");
+                    check(formA.StandardTabCountForTests == 3 && formA.GetStandardTabTitleForTests(2) == "Chrome Focus Host",
+                        "Duplicate tab opens a new tab in the same window at the source tab's URL");
+
+                    // Open 10 distinct numbered tabs so Close other tabs pushes >=10 URLs onto the closed-tab history stack.
+                    for (var n = 1; n <= 10; n++)
+                    {
+                        formA.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.T);
+                        formA.SubmitAddress($"http://127.0.0.1:{server.Port}/chrome-numbered?n={n}");
+                    }
+                    await WaitForConditionAsync(
+                        () => formA.StandardTabCountForTests == 13 &&
+                              Enumerable.Range(3, 10).All(idx => formA.GetStandardTabTitleForTests(idx).StartsWith("Numbered Tab ", StringComparison.Ordinal)),
+                        TimeSpan.FromSeconds(20),
+                        "10 numbered tabs loaded");
+
+                    formA.CloseOtherStandardTabs(strip.TabPages[0]);
+                    check(formA.StandardTabCountForTests == 1 && formA.ClosedTabHistoryCountForTests >= 10,
+                        $"Close other tabs closes all non-target tabs and retains >=10 entries on the closed-tab stack (count={formA.ClosedTabHistoryCountForTests})");
+
+                    for (var r = 0; r < 10; r++)
+                        check(formA.ReopenClosedStandardTab(), $"Ctrl+Shift+T reopens closed tab #{r + 1} from >=10-deep history stack");
+                    check(formA.StandardTabCountForTests == 11, "reopening 10 closed tabs restores all 10 tabs into MainForm");
+
+                    // Keep 2 clean tabs open and enable per-profile session tab restore before closing Profile A.
+                    formA.CloseOtherStandardTabs(strip.TabPages[0]);
+                    formA.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.T);
+                    formA.SubmitAddress($"http://127.0.0.1:{server.Port}/tabs-blank-child");
+                    await WaitForConditionAsync(
+                        () => formA.StandardTabCountForTests == 2 && formA.GetStandardTabTitleForTests(1) == "Blank Target Child",
+                        TimeSpan.FromSeconds(12),
+                        "second tab before session save");
+                    formA.RestorePreviousTabsEnabledForTests = true;
+                }
+                finally
+                {
+                    await CloseMainFormCleanlyAsync(formA);
+                }
+            }
+
+            // Phase 2: Relaunch Profile A -> verify open tabs restore automatically; launch Profile B -> verify zero bookmarks, downloads, or restored tabs leak from Profile A!
+            using (var leaseAReopen = new ProfileLease(pathA))
+            {
+                var wvFolderA = WebView2StandardProfile.PrepareUserDataFolder(profilesRoot, profA.Slug, leaseAReopen);
+                var formAReopened = new MainForm(
+                    profile: profA.Slug,
+                    profilePath: pathA,
+                    webView2UserDataFolder: wvFolderA,
+                    lease: leaseAReopen,
+                    webView2RuntimeVersion: liveVer,
+                    compatibilityPreset: true,
+                    developerGateway: gateway,
+                    profilesRoot: profilesRoot,
+                    deviceFingerprint: smallClampedFp)
+                {
+                    ShowInTaskbar = false,
+                    StartPosition = WinForms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-32000, -32000)
+                };
+
+                try
+                {
+                    formAReopened.Show();
+                    await WaitForConditionAsync(
+                        () => formAReopened.StandardTabCountForTests == 2 &&
+                              formAReopened.GetStandardTabTitleForTests(0) == "Chrome Focus Host" &&
+                              formAReopened.GetStandardTabTitleForTests(1) == "Blank Target Child",
+                        TimeSpan.FromSeconds(15),
+                        "Profile A session tab restore on relaunch");
+                    check(formAReopened.StandardTabCountForTests == 2 &&
+                          formAReopened.GetStandardTabTitleForTests(0) == "Chrome Focus Host" &&
+                          formAReopened.GetStandardTabTitleForTests(1) == "Blank Target Child",
+                        "Profile A restores its saved open tabs on relaunch when session tab restore is enabled");
+                }
+                finally
+                {
+                    await CloseMainFormCleanlyAsync(formAReopened);
+                }
+            }
+
+            using (var leaseB = new ProfileLease(pathB))
+            {
+                var wvFolderB = WebView2StandardProfile.PrepareUserDataFolder(profilesRoot, profB.Slug, leaseB);
+                var formB = new MainForm(
+                    profile: profB.Slug,
+                    profilePath: pathB,
+                    webView2UserDataFolder: wvFolderB,
+                    lease: leaseB,
+                    webView2RuntimeVersion: liveVer,
+                    compatibilityPreset: true,
+                    developerGateway: gateway,
+                    profilesRoot: profilesRoot,
+                    deviceFingerprint: smallClampedFp)
+                {
+                    ShowInTaskbar = false,
+                    StartPosition = WinForms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-32000, -32000)
+                };
+
+                try
+                {
+                    formB.Show();
+                    await WaitForConditionAsync(
+                        () => formB.StandardTabCountForTests == 1 &&
+                              formB.GetStandardTabTitleForTests(0).Contains("Local diagnostics", StringComparison.OrdinalIgnoreCase),
+                        TimeSpan.FromSeconds(15),
+                        "Profile B clean default startup");
+
+                    formB.OpenDownloads();
+                    var dlListB = formB.DownloadsWindowForTests!.Controls.Find("DownloadsList", true).OfType<WinForms.ListView>().Single();
+                    check(!formB.RestorePreviousTabsEnabledForTests &&
+                          formB.StandardTabCountForTests == 1 &&
+                          !formB.BookmarksBarForTests.Controls.OfType<WinForms.Button>().Any() &&
+                          dlListB.Items.Count == 0,
+                        "Profile B keeps Bookmarks Bar, DownloadHistoryStore, and session tab restore strictly isolated from Profile A");
+                    formB.DownloadsWindowForTests.Close();
+                }
+                finally
+                {
+                    await CloseMainFormCleanlyAsync(formB);
+                }
+            }
+        }
+        finally
+        {
+            await DeleteTempDirSafeAsync(profilesRoot);
+        }
+    }
+
     private static WinForms.Button FindButtonByText(WinForms.Control root, string text)
     {
         foreach (WinForms.Control child in root.Controls)
@@ -1708,6 +2187,28 @@ internal static class WebView2HardeningAndRegionalQaTests
                     else if (path.StartsWith("/tabs-grandchild", StringComparison.Ordinal))
                     {
                         body = "<!doctype html><head><title>Grandchild Tab</title></head><body><script>window.__grandchildOpener = !!window.opener;</script></body>";
+                    }
+                    else if (path.StartsWith("/chrome-focus-host", StringComparison.Ordinal))
+                    {
+                        body = """
+                            <!doctype html><head><title>Chrome Focus Host</title></head><body>
+                            <input id="focus-trap" type="text" value="keep-intact" />
+                            <iframe id="child-iframe" src="/chrome-iframe-links"></iframe>
+                            </body>
+                            """;
+                    }
+                    else if (path.StartsWith("/chrome-iframe-links", StringComparison.Ordinal))
+                    {
+                        body = """
+                            <!doctype html><body>
+                            <a id="iframe-blank-link" href="/tabs-blank-child" target="_blank">Iframe Blank Link</a>
+                            </body>
+                            """;
+                    }
+                    else if (path.StartsWith("/chrome-numbered", StringComparison.Ordinal))
+                    {
+                        var num = path.Contains("n=", StringComparison.Ordinal) ? path[(path.IndexOf("n=", StringComparison.Ordinal) + 2)..] : "0";
+                        body = $"<!doctype html><head><title>Numbered Tab {num}</title></head><body>tab-{num}</body>";
                     }
                     else if (path.StartsWith("/headers-echo", StringComparison.Ordinal))
                     {
