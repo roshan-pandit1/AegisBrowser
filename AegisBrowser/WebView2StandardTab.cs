@@ -32,8 +32,12 @@ internal sealed class WebView2StandardTab : IDisposable
     private readonly Action? requestCloseTab;
     private readonly Func<Task>? awaitBeforeExternalNavigationAsync;
     private readonly Func<QaRegionalSettings>? getLatestQaSettings;
+    private readonly ProfileDiagnosticsLogger? diagnosticsLogger;
+    private readonly Func<bool>? canCloseOnScriptRequest;
+    private readonly Func<Task<CoreWebView2Environment>>? recreateEnvironmentAsync;
+    private readonly bool isScriptOpenedTab;
     private readonly SemaphoreSlim regionalQaGate = new(1, 1);
-    private readonly WebView2 control = new();
+    private WebView2 control = new();
     private readonly Guid historyTabId = Guid.NewGuid();
     private readonly List<WebView2PopupWindow> popups = [];
 
@@ -44,6 +48,7 @@ internal sealed class WebView2StandardTab : IDisposable
     private CoreWebView2Controller? controller;
     private WebView2RegionalQa? regionalQa;
     private Action? detachCoreEvents;
+    private Action? detachProcessFailedEvent;
     private bool trackedCtrlDown;
     private bool trackedShiftDown;
     private bool trackedAltDown;
@@ -53,6 +58,11 @@ internal sealed class WebView2StandardTab : IDisposable
     private bool pendingDiagnosticsMainFrame;
     private bool adoptedMainDocumentPending;
     private bool nextNavigationIsReload;
+    private bool recoveryNavigationInFlight;
+    private string? stickyWarningNotice;
+    private int consecutiveProcessFailures;
+    private DateTimeOffset lastProcessFailureUtc = DateTimeOffset.MinValue;
+    private bool recreatingControl;
     private ulong? activeNavigationId;
     private long activeHistoryGeneration;
     private string? committedHistoryUrl;
@@ -88,7 +98,10 @@ internal sealed class WebView2StandardTab : IDisposable
         Action? requestCloseTab = null,
         string? adoptedTargetUri = null,
         Func<Task>? awaitBeforeExternalNavigationAsync = null,
-        Func<QaRegionalSettings>? getLatestQaSettings = null)
+        Func<QaRegionalSettings>? getLatestQaSettings = null,
+        ProfileDiagnosticsLogger? diagnosticsLogger = null,
+        Func<bool>? canCloseOnScriptRequest = null,
+        Func<Task<CoreWebView2Environment>>? recreateEnvironmentAsync = null)
     {
         this.ownerForm = ownerForm;
         this.page = page;
@@ -116,6 +129,10 @@ internal sealed class WebView2StandardTab : IDisposable
         this.requestCloseTab = requestCloseTab;
         this.awaitBeforeExternalNavigationAsync = awaitBeforeExternalNavigationAsync;
         this.getLatestQaSettings = getLatestQaSettings;
+        this.diagnosticsLogger = diagnosticsLogger;
+        this.canCloseOnScriptRequest = canCloseOnScriptRequest;
+        this.recreateEnvironmentAsync = recreateEnvironmentAsync;
+        isScriptOpenedTab = adoptedTargetUri is not null;
 
         if (adoptedTargetUri is not null)
         {
@@ -133,20 +150,26 @@ internal sealed class WebView2StandardTab : IDisposable
             displayedAddress = initialUrl;
         }
 
-        control.Dock = letterboxing ? DockStyle.None : DockStyle.Fill;
         if (letterboxing)
         {
-            control.Bounds = Rectangle.Empty;
             page.BackColor = Color.FromArgb(32, 37, 46);
             page.ClientSizeChanged += (_, _) => ResizeLetterbox();
             page.VisibleChanged += (_, _) => { if (page.Visible) ResizeLetterbox(); };
         }
-        control.ZoomFactorChanged += (_, _) =>
+        ConfigureControlShell(control);
+    }
+
+    private void ConfigureControlShell(WebView2 targetControl)
+    {
+        targetControl.Dock = letterboxing ? DockStyle.None : DockStyle.Fill;
+        if (letterboxing)
+            targetControl.Bounds = Rectangle.Empty;
+        targetControl.ZoomFactorChanged += (_, _) =>
         {
             if (letterboxing) ResizeLetterbox();
             onNavigationStateChanged();
         };
-        control.KeyDown += (_, e) =>
+        targetControl.KeyDown += (_, e) =>
         {
             if (!dispatchShortcut(e.KeyData)) return;
             e.Handled = true;
@@ -266,6 +289,7 @@ internal sealed class WebView2StandardTab : IDisposable
 
         var webView = control.CoreWebView2;
         controller = ControllerField?.GetValue(control) as CoreWebView2Controller;
+        WireProcessFailedHandler(webView);
         ConfigureSettingsAndPolicies(webView);
         await regionalQaGate.WaitAsync();
         try
@@ -279,8 +303,20 @@ internal sealed class WebView2StandardTab : IDisposable
                 qaSettings,
                 () =>
                 {
-                    reportStatus("Profile regional or device isolation override failed; the view was closed.");
-                    Dispose();
+                    var currentUrl = ResolveCurrentUrlForDiagnostics(webView);
+                    diagnosticsLogger?.LogCdpOrIsolationWarning(
+                        "RegionalQaCallback",
+                        "Isolation override callback invoked; preserving active WebView2 tab.",
+                        currentUrl);
+                    reportStatus("Warning: profile isolation reported a subtarget error; see webview2-diagnostics.log.");
+                },
+                diagnostic: (category, ex) =>
+                {
+                    var currentUrl = ResolveCurrentUrlForDiagnostics(webView);
+                    diagnosticsLogger?.LogCdpOrIsolationWarning(
+                        category,
+                        $"{ex.GetType().Name}: {ex.Message}",
+                        currentUrl);
                 },
                 deviceFingerprint: deviceFingerprint,
                 runtimeVersion: runtimeVersion,
@@ -380,6 +416,11 @@ internal sealed class WebView2StandardTab : IDisposable
     private void NavigateCore(string url)
     {
         if (closing || disposed || core is null) return;
+        if (!recoveryNavigationInFlight)
+        {
+            stickyWarningNotice = null;
+            consecutiveProcessFailures = 0;
+        }
         nextNavigationIsReload = false;
         if (WebView2ParityPolicy.IsDiagnosticsUrl(url))
             pendingDiagnosticsMainFrame = true;
@@ -389,17 +430,34 @@ internal sealed class WebView2StandardTab : IDisposable
 
     internal void Back()
     {
-        if (CanGoBack) { nextNavigationIsReload = false; core!.GoBack(); }
+        if (CanGoBack)
+        {
+            stickyWarningNotice = null;
+            consecutiveProcessFailures = 0;
+            nextNavigationIsReload = false;
+            core!.GoBack();
+        }
     }
 
     internal void Forward()
     {
-        if (CanGoForward) { nextNavigationIsReload = false; core!.GoForward(); }
+        if (CanGoForward)
+        {
+            stickyWarningNotice = null;
+            consecutiveProcessFailures = 0;
+            nextNavigationIsReload = false;
+            core!.GoForward();
+        }
     }
 
     internal void Reload()
     {
         if (closing || disposed || core is null) return;
+        if (!recoveryNavigationInFlight)
+        {
+            stickyWarningNotice = null;
+            consecutiveProcessFailures = 0;
+        }
         nextNavigationIsReload = true;
         if (WebView2ParityPolicy.IsDiagnosticsUrl(displayedAddress))
             pendingDiagnosticsMainFrame = true;
@@ -410,6 +468,8 @@ internal sealed class WebView2StandardTab : IDisposable
     internal void HardReload()
     {
         if (closing || disposed || core is null) return;
+        stickyWarningNotice = null;
+        consecutiveProcessFailures = 0;
         nextNavigationIsReload = true;
         if (WebView2ParityPolicy.IsDiagnosticsUrl(displayedAddress))
         {
@@ -473,6 +533,9 @@ internal sealed class WebView2StandardTab : IDisposable
         if (disposed) return;
         disposed = true;
         closing = true;
+        try { detachProcessFailedEvent?.Invoke(); }
+        catch (Exception) { }
+        detachProcessFailedEvent = null;
         try { detachCoreEvents?.Invoke(); }
         catch (Exception) { }
         detachCoreEvents = null;
@@ -538,15 +601,13 @@ internal sealed class WebView2StandardTab : IDisposable
             if (packageSmoke?.Matches(e.Uri) == true) packageSmoke.Record("navigation_start");
             if (regionalQa is not null)
                 _ = regionalQa.ReapplyMainFrameEmulationAsync();
-            reportStatus("Loading…");
+            reportStatus(stickyWarningNotice ?? "Loading…");
             onNavigationStateChanged();
         };
 
         EventHandler<CoreWebView2ContentLoadingEventArgs> onContentLoading = (_, _) =>
         {
             if (closing || disposed) return;
-            if (regionalQa is not null)
-                _ = regionalQa.ReapplyMainFrameEmulationAsync();
         };
 
         EventHandler<CoreWebView2SourceChangedEventArgs> onSourceChanged = (_, _) =>
@@ -564,6 +625,12 @@ internal sealed class WebView2StandardTab : IDisposable
         EventHandler<CoreWebView2NavigationCompletedEventArgs> onNavigationCompleted = (_, e) =>
         {
             if (closing || disposed) return;
+            if (activeNavigationId.HasValue && e.NavigationId != activeNavigationId.Value)
+            {
+                // Ignore stale completion events from an earlier navigation that was already
+                // superseded by a rapid redirect or new address submission.
+                return;
+            }
             isLoading = false;
             pendingDiagnosticsMainFrame = false;
             adoptedMainDocumentPending = false;
@@ -605,11 +672,15 @@ internal sealed class WebView2StandardTab : IDisposable
                 }
             }
 
+            var wasRecoveryNavigation = recoveryNavigationInFlight;
+            recoveryNavigationInFlight = false;
             var proxyStatusNow = getProxyStatus();
             var upstreamProxyError = getUpstreamProxyError?.Invoke();
             if (!e.IsSuccess && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
             {
-                if (proxyStatusNow.IsFailClosed && !string.IsNullOrWhiteSpace(proxyStatusNow.ErrorMessage))
+                if (!string.IsNullOrWhiteSpace(stickyWarningNotice))
+                    reportStatus(stickyWarningNotice);
+                else if (proxyStatusNow.IsFailClosed && !string.IsNullOrWhiteSpace(proxyStatusNow.ErrorMessage))
                     reportStatus($"Proxy fail-closed (502 Bad Gateway — {proxyStatusNow.ErrorMessage}) at {BrowserPolicy.DisplayOrigin(currentUrl)}.");
                 else if (!string.IsNullOrWhiteSpace(upstreamProxyError))
                     reportStatus($"Proxy error ({upstreamProxyError}) at {BrowserPolicy.DisplayOrigin(currentUrl)}. Check proxy settings or reload to retry.");
@@ -622,6 +693,14 @@ internal sealed class WebView2StandardTab : IDisposable
                     reportStatus($"Proxy error ({upstreamProxyError}) from {BrowserPolicy.DisplayOrigin(currentUrl)}. Check proxy settings or reload to retry.");
                 else
                     reportStatus($"HTTP {e.HttpStatusCode} from {BrowserPolicy.DisplayOrigin(currentUrl)}. Reload to retry.");
+            }
+            else if (wasRecoveryNavigation && !string.IsNullOrWhiteSpace(stickyWarningNotice))
+            {
+                reportStatus(stickyWarningNotice);
+            }
+            else if (!string.IsNullOrWhiteSpace(stickyWarningNotice))
+            {
+                reportStatus(stickyWarningNotice);
             }
             else
             {
@@ -646,7 +725,7 @@ internal sealed class WebView2StandardTab : IDisposable
 
         EventHandler<CoreWebView2NavigationStartingEventArgs> onFrameNavigationStarting = (_, e) =>
         {
-            if (WebView2ParityPolicy.IsDiagnosticsUrl(e.Uri) || !WebView2ParityPolicy.IsAllowedNavigation(e.Uri))
+            if (WebView2ParityPolicy.IsDiagnosticsUrl(e.Uri) || !WebView2ParityPolicy.IsAllowedSubframeNavigation(e.Uri))
                 e.Cancel = true;
         };
 
@@ -672,7 +751,7 @@ internal sealed class WebView2StandardTab : IDisposable
             string? frameUri = null;
             frame.NavigationStarting += (_, navArgs) =>
             {
-                if (WebView2ParityPolicy.IsDiagnosticsUrl(navArgs.Uri) || !WebView2ParityPolicy.IsAllowedNavigation(navArgs.Uri))
+                if (WebView2ParityPolicy.IsDiagnosticsUrl(navArgs.Uri) || !WebView2ParityPolicy.IsAllowedSubframeNavigation(navArgs.Uri))
                     navArgs.Cancel = true;
                 else
                     frameUri = navArgs.Uri;
@@ -711,6 +790,20 @@ internal sealed class WebView2StandardTab : IDisposable
         EventHandler<object> onWindowCloseRequested = (_, _) =>
         {
             if (closing || disposed) return;
+            var allowScriptClose = isScriptOpenedTab && (canCloseOnScriptRequest?.Invoke() ?? true);
+            if (!allowScriptClose)
+            {
+                var currentUrl = ResolveCurrentUrlForDiagnostics(webView);
+                var tabContext = isScriptOpenedTab ? "last-remaining-tab" : "main-tab";
+                diagnosticsLogger?.LogWindowCloseBlocked(currentUrl, tabContext);
+                var originText = string.IsNullOrWhiteSpace(currentUrl)
+                    ? "current page"
+                    : BrowserPolicy.DisplayOrigin(currentUrl);
+                var blockedMsg = $"Blocked script window.close() on main tab ({originText}).";
+                stickyWarningNotice = blockedMsg;
+                reportStatus(blockedMsg);
+                return;
+            }
             requestCloseTab?.Invoke();
         };
 
@@ -811,13 +904,6 @@ internal sealed class WebView2StandardTab : IDisposable
             }
         };
 
-        EventHandler<CoreWebView2ProcessFailedEventArgs> onProcessFailed = (_, e) =>
-        {
-            isLoading = false;
-            reportStatus($"Renderer stopped: {e.ProcessFailedKind}. Reload to recover; unsaved edits may be lost.");
-            onNavigationStateChanged();
-        };
-
         EventHandler<CoreWebView2AcceleratorKeyPressedEventArgs>? onAcceleratorKeyPressed = null;
         EventHandler<object>? onControllerLostFocus = null;
         var attachedController = controller;
@@ -858,7 +944,6 @@ internal sealed class WebView2StandardTab : IDisposable
         webView.LaunchingExternalUriScheme += onLaunchingExternalUriScheme;
         webView.WindowCloseRequested += onWindowCloseRequested;
         webView.NewWindowRequested += onNewWindowRequested;
-        webView.ProcessFailed += onProcessFailed;
 
         detachCoreEvents = () =>
         {
@@ -882,8 +967,339 @@ internal sealed class WebView2StandardTab : IDisposable
             webView.LaunchingExternalUriScheme -= onLaunchingExternalUriScheme;
             webView.WindowCloseRequested -= onWindowCloseRequested;
             webView.NewWindowRequested -= onNewWindowRequested;
-            webView.ProcessFailed -= onProcessFailed;
         };
+    }
+
+    private void WireProcessFailedHandler(CoreWebView2 webView)
+    {
+        try { detachProcessFailedEvent?.Invoke(); }
+        catch (Exception) { }
+        detachProcessFailedEvent = null;
+
+        EventHandler<CoreWebView2ProcessFailedEventArgs> onProcessFailed = (_, e) => HandleProcessFailed(webView, e);
+        webView.ProcessFailed += onProcessFailed;
+        detachProcessFailedEvent = () =>
+        {
+            try { webView.ProcessFailed -= onProcessFailed; }
+            catch (Exception) { }
+        };
+    }
+
+    private string? ResolveCurrentUrlForDiagnostics(CoreWebView2? webView)
+    {
+        if (!string.IsNullOrWhiteSpace(displayedAddress) && !string.Equals(displayedAddress, "about:blank", StringComparison.OrdinalIgnoreCase))
+            return displayedAddress;
+        if (!string.IsNullOrWhiteSpace(pendingMainFrameUrl))
+            return pendingMainFrameUrl;
+        if (webView is not null)
+        {
+            try
+            {
+                var src = webView.Source;
+                if (!string.IsNullOrWhiteSpace(src))
+                    return src;
+            }
+            catch (Exception)
+            {
+            }
+        }
+        return string.IsNullOrWhiteSpace(displayedAddress) ? null : displayedAddress;
+    }
+
+    private void HandleProcessFailed(CoreWebView2? webView, CoreWebView2ProcessFailedEventArgs e)
+    {
+        var kind = e.ProcessFailedKind;
+        string reasonText;
+        try { reasonText = e.Reason.ToString(); }
+        catch (Exception) { reasonText = "Unknown"; }
+
+        int exitCode;
+        try { exitCode = e.ExitCode; }
+        catch (Exception) { exitCode = 0; }
+
+        string? processDesc = null;
+        try { processDesc = e.ProcessDescription; }
+        catch (Exception) { }
+
+        HandleProcessFailedCore(webView, kind, reasonText, exitCode, processDesc);
+    }
+
+    internal void HandleProcessFailedCore(
+        CoreWebView2? webView,
+        CoreWebView2ProcessFailedKind kind,
+        string reasonText,
+        int exitCode,
+        string? processDescription = null)
+    {
+        if (closing || disposed) return;
+
+        isLoading = false;
+        var currentUrl = ResolveCurrentUrlForDiagnostics(webView ?? core);
+        var originLabel = string.IsNullOrWhiteSpace(currentUrl)
+            ? "current tab"
+            : BrowserPolicy.DisplayOrigin(currentUrl);
+
+        var now = DateTimeOffset.UtcNow;
+        var isRecoverableFailure = kind is CoreWebView2ProcessFailedKind.RenderProcessExited
+            or CoreWebView2ProcessFailedKind.FrameRenderProcessExited
+            or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive
+            or CoreWebView2ProcessFailedKind.BrowserProcessExited;
+
+        if (isRecoverableFailure)
+        {
+            if ((now - lastProcessFailureUtc) > TimeSpan.FromSeconds(20))
+                consecutiveProcessFailures = 0;
+            consecutiveProcessFailures++;
+            lastProcessFailureUtc = now;
+        }
+
+        string recoveryAction;
+        if (kind is CoreWebView2ProcessFailedKind.RenderProcessExited or CoreWebView2ProcessFailedKind.FrameRenderProcessExited)
+        {
+            recoveryAction = consecutiveProcessFailures <= 2 ? "AutoReload" : "FallbackRecoveryNotice";
+        }
+        else if (kind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+        {
+            recoveryAction = consecutiveProcessFailures == 1
+                ? "StopAndReload"
+                : (consecutiveProcessFailures == 2 ? "RecreateWebView" : "FallbackRecoveryNotice");
+        }
+        else if (kind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+        {
+            recoveryAction = consecutiveProcessFailures <= 2 ? "RecreateWebView" : "ManualReloadRequired";
+        }
+        else
+        {
+            recoveryAction = "ObserveOnly";
+        }
+
+        diagnosticsLogger?.LogProcessFailed(
+            kind.ToString(),
+            reasonText,
+            exitCode,
+            currentUrl,
+            processDescription,
+            recoveryAction);
+
+        if (!isRecoverableFailure)
+        {
+            var subprocNotice = $"WebView2 subprocess restarted ({kind}, reason: {reasonText}, exit code: {exitCode}) at {originLabel}.";
+            stickyWarningNotice = subprocNotice;
+            reportStatus(subprocNotice);
+            onNavigationStateChanged();
+            return;
+        }
+
+        if (kind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+        {
+            var exitWarning = consecutiveProcessFailures <= 2
+                ? $"Browser process exited ({kind}, reason: {reasonText}, exit code: {exitCode}) at {originLabel} — recovering tab…"
+                : $"Browser process exited repeatedly ({kind}, reason: {reasonText}, exit code: {exitCode}) at {originLabel}. Reload (Ctrl+R) to retry.";
+            stickyWarningNotice = exitWarning;
+            onTitleUpdated(consecutiveProcessFailures <= 2 ? "Recovering tab…" : "Browser stopped");
+            reportStatus(exitWarning);
+            onNavigationStateChanged();
+            if (consecutiveProcessFailures <= 2)
+                _ = RecreateControlAndRecoverAsync(currentUrl, kind, reasonText, exitCode, originLabel);
+            return;
+        }
+
+        if (kind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive && consecutiveProcessFailures == 2)
+        {
+            var hangWarning = $"Renderer unresponsive ({kind}, reason: {reasonText}, exit code: {exitCode}) at {originLabel} — recreating tab view…";
+            stickyWarningNotice = hangWarning;
+            onTitleUpdated("Recovering tab…");
+            reportStatus(hangWarning);
+            onNavigationStateChanged();
+            _ = RecreateControlAndRecoverAsync(currentUrl, kind, reasonText, exitCode, originLabel);
+            return;
+        }
+
+        if (consecutiveProcessFailures > 2)
+        {
+            var repeatedWarning = $"Renderer failed repeatedly ({kind}, reason: {reasonText}, exit code: {exitCode}) at {originLabel}. Press Ctrl+R to retry.";
+            stickyWarningNotice = repeatedWarning;
+            onTitleUpdated("Tab paused after crash");
+            reportStatus(repeatedWarning);
+            onNavigationStateChanged();
+            TryRenderProcessFailedFallbackNotice(webView ?? core, kind, reasonText, exitCode, currentUrl);
+            return;
+        }
+
+        var recoveringWarning = $"Renderer warning ({kind}, reason: {reasonText}, exit code: {exitCode}) at {originLabel} — recovering tab…";
+        stickyWarningNotice = recoveringWarning;
+        onTitleUpdated("Recovering tab…");
+        reportStatus(recoveringWarning);
+        onNavigationStateChanged();
+        _ = RecoverRendererInPlaceAsync(webView ?? core, kind, reasonText, exitCode, currentUrl, originLabel);
+    }
+
+    private async Task RecoverRendererInPlaceAsync(
+        CoreWebView2? targetWebView,
+        CoreWebView2ProcessFailedKind kind,
+        string reasonText,
+        int exitCode,
+        string? recoveryUrl,
+        string originLabel)
+    {
+        await Task.Yield();
+        if (closing || disposed || targetWebView is null || !ReferenceEquals(targetWebView, core))
+            return;
+
+        var targetUrl = !string.IsNullOrWhiteSpace(recoveryUrl) &&
+                        !string.Equals(recoveryUrl, "about:blank", StringComparison.OrdinalIgnoreCase) &&
+                        WebView2ParityPolicy.IsAllowedNavigation(recoveryUrl)
+            ? recoveryUrl
+            : BrowserPolicy.DiagnosticsUrl;
+
+        try
+        {
+            if (kind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+            {
+                try { targetWebView.Stop(); }
+                catch (Exception) { }
+            }
+
+            if (closing || disposed || !ReferenceEquals(targetWebView, core))
+                return;
+
+            // Navigate immediately to spawn a fresh renderer process; NavigationStarting and
+            // NavigationCompleted re-assert CDP main-frame emulation on the new renderer.
+            stickyWarningNotice = $"Recovered from {kind} (reason: {reasonText}, exit code: {exitCode}) at {originLabel}.";
+            recoveryNavigationInFlight = true;
+            displayedAddress = targetUrl;
+            if (WebView2ParityPolicy.IsDiagnosticsUrl(targetUrl))
+                pendingDiagnosticsMainFrame = true;
+            pendingMainFrameUrl = targetUrl;
+            targetWebView.Navigate(targetUrl);
+        }
+        catch (Exception ex)
+        {
+            recoveryNavigationInFlight = false;
+            diagnosticsLogger?.LogCdpOrIsolationWarning(
+                "ProcessFailedRecovery",
+                $"{ex.GetType().Name}: {ex.Message}",
+                targetUrl);
+            if (!closing && !disposed)
+                await RecreateControlAndRecoverAsync(targetUrl, kind, reasonText, exitCode, originLabel);
+        }
+    }
+
+    private async Task RecreateControlAndRecoverAsync(
+        string? recoveryUrl,
+        CoreWebView2ProcessFailedKind kind,
+        string reasonText,
+        int exitCode,
+        string originLabel)
+    {
+        if (closing || disposed || recreatingControl || recreateEnvironmentAsync is null || page.IsDisposed)
+            return;
+
+        recreatingControl = true;
+        var targetUrl = !string.IsNullOrWhiteSpace(recoveryUrl) &&
+                        !string.Equals(recoveryUrl, "about:blank", StringComparison.OrdinalIgnoreCase) &&
+                        WebView2ParityPolicy.IsAllowedNavigation(recoveryUrl)
+            ? recoveryUrl
+            : BrowserPolicy.DiagnosticsUrl;
+
+        try
+        {
+            await Task.Yield();
+            if (closing || disposed || page.IsDisposed) return;
+
+            var oldControl = control;
+            try { detachProcessFailedEvent?.Invoke(); } catch (Exception) { }
+            detachProcessFailedEvent = null;
+            try { detachCoreEvents?.Invoke(); } catch (Exception) { }
+            detachCoreEvents = null;
+            regionalQa?.Dispose();
+            regionalQa = null;
+            controller = null;
+            core = null;
+
+            var replacement = new WebView2();
+            ConfigureControlShell(replacement);
+            control = replacement;
+            page.Controls.Add(replacement);
+            if (page.Controls.Contains(oldControl))
+                page.Controls.Remove(oldControl);
+            if (!oldControl.IsDisposed)
+                oldControl.Dispose();
+
+            if (!page.IsHandleCreated) _ = page.Handle;
+            if (!replacement.IsHandleCreated) _ = replacement.Handle;
+
+            stickyWarningNotice = $"Recovered from {kind} (reason: {reasonText}, exit code: {exitCode}) at {originLabel}.";
+            recoveryNavigationInFlight = true;
+            pendingInitialUrl = targetUrl;
+            displayedAddress = targetUrl;
+
+            var freshEnvironment = await recreateEnvironmentAsync();
+            if (closing || disposed || page.IsDisposed) return;
+            await InitializeAsync(freshEnvironment);
+        }
+        catch (Exception ex)
+        {
+            recoveryNavigationInFlight = false;
+            diagnosticsLogger?.LogCdpOrIsolationWarning(
+                "ProcessFailedControlRecreate",
+                $"{ex.GetType().Name}: {ex.Message}",
+                targetUrl);
+            var failMsg = $"Tab recovery failed after {kind} (reason: {reasonText}, exit code: {exitCode}): {ex.GetType().Name}.";
+            stickyWarningNotice = failMsg;
+            reportStatus(failMsg);
+        }
+        finally
+        {
+            recreatingControl = false;
+        }
+    }
+
+    private void TryRenderProcessFailedFallbackNotice(
+        CoreWebView2? targetWebView,
+        CoreWebView2ProcessFailedKind kind,
+        string reasonText,
+        int exitCode,
+        string? rawUrl)
+    {
+        if (closing || disposed || targetWebView is null) return;
+        try
+        {
+            var safeKind = System.Net.WebUtility.HtmlEncode(kind.ToString());
+            var safeReason = System.Net.WebUtility.HtmlEncode(reasonText);
+            var safeUrl = System.Net.WebUtility.HtmlEncode(ProfileDiagnosticsLogger.SanitizeUrl(rawUrl));
+            var html = $$"""
+                <!doctype html>
+                <html lang="en">
+                <head>
+                <meta charset="utf-8">
+                <title>Tab paused after repeated crash</title>
+                <style>
+                body { background:#181d26; color:#e6edf7; font-family:"Segoe UI",system-ui,sans-serif; margin:0; padding:48px 32px; }
+                .card { max-width:640px; margin:0 auto; background:#222936; border:1px solid #364156; border-radius:8px; padding:24px 28px; }
+                h1 { font-size:18px; margin:0 0 12px; color:#ffcf70; }
+                p { font-size:14px; line-height:1.5; margin:8px 0; color:#c8d3e3; }
+                code { background:#141820; padding:2px 6px; border-radius:4px; color:#9ecbff; word-break:break-all; }
+                </style>
+                </head>
+                <body>
+                <div class="card">
+                  <h1>Renderer stopped repeatedly</h1>
+                  <p>Aegis Browser paused automatic reload to prevent a crash loop and logged details to <code>webview2-diagnostics.log</code>.</p>
+                  <p>Kind: <code>{{safeKind}}</code> &bull; Reason: <code>{{safeReason}}</code> &bull; Exit code: <code>{{exitCode}}</code></p>
+                  <p>URL: <code>{{safeUrl}}</code></p>
+                  <p>Press <strong>Ctrl+R</strong> or click <strong>Reload</strong> in the toolbar to try loading this page again.</p>
+                </div>
+                </body>
+                </html>
+                """;
+            recoveryNavigationInFlight = true;
+            targetWebView.NavigateToString(html);
+        }
+        catch (Exception)
+        {
+            recoveryNavigationInFlight = false;
+        }
     }
 
     private void HandleResourceRequest(CoreWebView2 webView, CoreWebView2WebResourceRequestedEventArgs e)
@@ -1156,7 +1572,7 @@ internal sealed class WebView2PopupWindow : Form
         };
         webView.FrameNavigationStarting += (_, e) =>
         {
-            if (WebView2ParityPolicy.IsDiagnosticsUrl(e.Uri) || !WebView2ParityPolicy.IsAllowedNavigation(e.Uri))
+            if (WebView2ParityPolicy.IsDiagnosticsUrl(e.Uri) || !WebView2ParityPolicy.IsAllowedSubframeNavigation(e.Uri))
                 e.Cancel = true;
         };
         webView.WebResourceRequested += (_, e) =>
@@ -1210,7 +1626,7 @@ internal sealed class WebView2PopupWindow : Form
             string? frameUri = null;
             frame.NavigationStarting += (_, navArgs) =>
             {
-                if (WebView2ParityPolicy.IsDiagnosticsUrl(navArgs.Uri) || !WebView2ParityPolicy.IsAllowedNavigation(navArgs.Uri))
+                if (WebView2ParityPolicy.IsDiagnosticsUrl(navArgs.Uri) || !WebView2ParityPolicy.IsAllowedSubframeNavigation(navArgs.Uri))
                     navArgs.Cancel = true;
                 else
                     frameUri = navArgs.Uri;

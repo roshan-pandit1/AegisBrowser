@@ -92,8 +92,19 @@ public sealed partial class MainForm
             Environment.SetEnvironmentVariable("TZ", previousTimeZone);
             StandardEnvironmentCreationGate.Release();
         }
-        environment.BrowserProcessExited += (_, _) => exited.TrySetResult();
+        environment.BrowserProcessExited += (_, _) =>
+        {
+            if (ReferenceEquals(standardBrowserExited, exited))
+                standardEnvironmentTask = null;
+            exited.TrySetResult();
+        };
         return environment;
+    }
+
+    private Task<CoreWebView2Environment> RecreateStandardEnvironmentAfterCrashAsync()
+    {
+        standardEnvironmentTask = null;
+        return GetOrCreateStandardEnvironmentAsync();
     }
 
     private (TabPage Page, WebView2StandardTab Tab)? CreateAndAttachStandardWebView2Tab(
@@ -161,7 +172,10 @@ public sealed partial class MainForm
             requestCloseTab: () => Post(() => CloseStandardWebView2Tab(page)),
             adoptedTargetUri: adoptedTargetUri,
             awaitBeforeExternalNavigationAsync: () => startupProxyPreflightTask ?? Task.CompletedTask,
-            getLatestQaSettings: () => Volatile.Read(ref standardQaSettings));
+            getLatestQaSettings: () => Volatile.Read(ref standardQaSettings),
+            diagnosticsLogger: diagnosticsLogger,
+            canCloseOnScriptRequest: () => adoptedTargetUri is not null && tabs.TabCount > 1,
+            recreateEnvironmentAsync: RecreateStandardEnvironmentAfterCrashAsync);
 
         standardWebViewTabs[page] = tab;
         if (openerPage is not null && !openerPage.IsDisposed)
@@ -553,8 +567,22 @@ public sealed partial class MainForm
     internal QaRegionalSettings CurrentStandardQaSettingsForTests => Volatile.Read(ref standardQaSettings);
     internal string StatusBarTextForTests => status.Text ?? "";
     internal string ProxyStatusBarLabelForTests => proxyStatusLabel.Text ?? "";
+    internal ProfileDiagnosticsLogger DiagnosticsLoggerForTests => diagnosticsLogger;
+    internal string? DiagnosticsLogPathForTests => diagnosticsLogger.FilePath;
     internal Exception? LastTabInitializationExceptionForTests { get; private set; }
     internal Task WaitForStartupProxyPreflightForTestsAsync() => startupProxyPreflightTask ?? Task.CompletedTask;
+    internal bool SimulateProcessFailedForTests(
+        int tabIndex,
+        CoreWebView2ProcessFailedKind kind,
+        CoreWebView2ProcessFailedReason reason,
+        int exitCode,
+        string? processDescription = null)
+    {
+        if (tabIndex < 0 || tabIndex >= tabs.TabCount || !standardWebViewTabs.TryGetValue(tabs.TabPages[tabIndex], out var tab))
+            return false;
+        tab.HandleProcessFailedCore(tab.CoreWebView2, kind, reason.ToString(), exitCode, processDescription);
+        return true;
+    }
 
     private void StartStartupProxyPreflightIfNeeded()
     {

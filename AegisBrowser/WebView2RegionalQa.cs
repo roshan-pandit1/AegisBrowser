@@ -22,6 +22,7 @@ public sealed class WebView2RegionalQa : IDisposable
     private readonly Action<string, Exception>? diagnostic;
     private readonly CoreWebView2DevToolsProtocolEventReceiver receiver;
     private readonly CoreWebView2DevToolsProtocolEventReceiver? fetchReceiver;
+    private readonly SemaphoreSlim emulationGate = new(1, 1);
     private readonly List<string> registeredDocumentScriptIds = [];
     private bool autoAttachEnabled;
     private bool disposed;
@@ -221,7 +222,9 @@ public sealed class WebView2RegionalQa : IDisposable
             workerBootstrapPrelude = DeviceFingerprintProtocol.BuildWorkerBootstrapScript(deviceFingerprint, majorVersion, voiceTags);
         }
 
-        await ApplyLiveMainFrameEmulationCoreAsync(forceResetTimezoneOnConflict: true);
+        await ApplyLiveMainFrameEmulationCoreAsync(
+            forceResetTimezoneOnConflict: true,
+            evaluateScriptsOnCurrentDocument: true);
         if (!disposed && !autoAttachEnabled)
         {
             var calls = QaCdpProtocol.MainFrameOverrides(
@@ -247,68 +250,85 @@ public sealed class WebView2RegionalQa : IDisposable
     }
 
     public Task ReapplyMainFrameEmulationAsync() =>
-        ApplyLiveMainFrameEmulationCoreAsync(forceResetTimezoneOnConflict: false);
+        ApplyLiveMainFrameEmulationCoreAsync(
+            forceResetTimezoneOnConflict: false,
+            evaluateScriptsOnCurrentDocument: false);
 
-    private async Task ApplyLiveMainFrameEmulationCoreAsync(bool forceResetTimezoneOnConflict)
+    private async Task ApplyLiveMainFrameEmulationCoreAsync(
+        bool forceResetTimezoneOnConflict,
+        bool evaluateScriptsOnCurrentDocument)
     {
         if (disposed) return;
-        var currentSettings = settings;
-        var calls = QaCdpProtocol.MainFrameOverrides(
-            currentSettings,
-            userAgent,
-            deviceFingerprint,
-            majorVersion,
-            sanitizeWebViewBrands,
-            liveBrowserVersion);
-        foreach (var (method, parameters) in calls)
+        await emulationGate.WaitAsync();
+        try
         {
-            if (method is "Page.addScriptToExecuteOnDocumentCreated" or "Fetch.enable")
-                continue;
             if (disposed) return;
-            try
+            var currentSettings = settings;
+            var calls = QaCdpProtocol.MainFrameOverrides(
+                currentSettings,
+                userAgent,
+                deviceFingerprint,
+                majorVersion,
+                sanitizeWebViewBrands,
+                liveBrowserVersion);
+            foreach (var (method, parameters) in calls)
             {
-                await webView.CallDevToolsProtocolMethodAsync(method, parameters);
-            }
-            catch
-            {
-                if (forceResetTimezoneOnConflict && method == "Emulation.setTimezoneOverride")
+                if (method is "Page.addScriptToExecuteOnDocumentCreated" or "Fetch.enable")
+                    continue;
+                if (disposed) return;
+                try
                 {
-                    try
+                    await webView.CallDevToolsProtocolMethodAsync(method, parameters);
+                }
+                catch
+                {
+                    if (forceResetTimezoneOnConflict && method == "Emulation.setTimezoneOverride")
                     {
-                        await webView.CallDevToolsProtocolMethodAsync("Emulation.setTimezoneOverride", "{\"timezoneId\":\"\"}");
-                        await webView.CallDevToolsProtocolMethodAsync(method, parameters);
-                    }
-                    catch
-                    {
+                        try
+                        {
+                            await webView.CallDevToolsProtocolMethodAsync("Emulation.setTimezoneOverride", "{\"timezoneId\":\"\"}");
+                            await webView.CallDevToolsProtocolMethodAsync(method, parameters);
+                        }
+                        catch
+                        {
+                        }
                     }
                 }
             }
+
+            if (!evaluateScriptsOnCurrentDocument)
+                return;
+
+            if (!disposed && hideWebViewMarkers)
+            {
+                try
+                {
+                    await webView.CallDevToolsProtocolMethodAsync(
+                        "Runtime.evaluate",
+                        DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(DeviceFingerprintProtocol.BuildHideWebViewMarkersScript()));
+                }
+                catch { }
+            }
+            if (!disposed && deviceFingerprint is { UsesJsRealmHooks: true })
+            {
+                try
+                {
+                    var voiceTags = QaCdpProtocol.ExtractVoiceLocaleTags(currentSettings);
+                    var currentDocScript = DeviceFingerprintProtocol.BuildWindowBootstrapScript(deviceFingerprint, majorVersion, voiceTags);
+                    await webView.CallDevToolsProtocolMethodAsync(
+                        "Runtime.evaluate",
+                        DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(currentDocScript));
+                }
+                catch (Exception ex)
+                {
+                    if (!disposed)
+                        diagnostic?.Invoke("ReapplyMainFrameEmulation", ex);
+                }
+            }
         }
-        if (!disposed && hideWebViewMarkers)
+        finally
         {
-            try
-            {
-                await webView.CallDevToolsProtocolMethodAsync(
-                    "Runtime.evaluate",
-                    DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(DeviceFingerprintProtocol.BuildHideWebViewMarkersScript()));
-            }
-            catch { }
-        }
-        if (!disposed && deviceFingerprint is { UsesJsRealmHooks: true })
-        {
-            try
-            {
-                var voiceTags = QaCdpProtocol.ExtractVoiceLocaleTags(currentSettings);
-                var currentDocScript = DeviceFingerprintProtocol.BuildWindowBootstrapScript(deviceFingerprint, majorVersion, voiceTags);
-                await webView.CallDevToolsProtocolMethodAsync(
-                    "Runtime.evaluate",
-                    DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(currentDocScript));
-            }
-            catch (Exception ex)
-            {
-                if (!disposed)
-                    diagnostic?.Invoke("ReapplyMainFrameEmulation", ex);
-            }
+            emulationGate.Release();
         }
     }
 
@@ -351,22 +371,85 @@ public sealed class WebView2RegionalQa : IDisposable
         }
     }
 
+    private static bool IsNonFatalSubtargetOverrideMethod(string method) =>
+        method is "Emulation.setTimezoneOverride"
+            or "Emulation.setLocaleOverride"
+            or "Emulation.setGeolocationOverride"
+            or "Emulation.setDeviceMetricsOverride"
+            or "Emulation.setAutomationOverride"
+            or "Fetch.enable";
+
     private async void Attached(object? sender, CoreWebView2DevToolsProtocolEventReceivedEventArgs e)
     {
         if (disposed) return;
+        string? session = null;
+        var type = "unknown";
+        var waiting = false;
+        var resumed = false;
         try
         {
             using var document = JsonDocument.Parse(e.ParameterObjectAsJson);
             var data = document.RootElement;
-            var session = data.GetProperty("sessionId").GetString() ?? throw new InvalidDataException();
-            var type = data.GetProperty("targetInfo").GetProperty("type").GetString() ?? throw new InvalidDataException();
-            var waiting = data.GetProperty("waitingForDebugger").GetBoolean();
+            session = data.GetProperty("sessionId").GetString() ?? throw new InvalidDataException();
+            type = data.GetProperty("targetInfo").GetProperty("type").GetString() ?? throw new InvalidDataException();
+            waiting = data.GetProperty("waitingForDebugger").GetBoolean();
+
+            async Task SendSubtargetAsync(string? targetSession, string method, string parameters)
+            {
+                if (disposed) return;
+                if (!string.IsNullOrEmpty(targetSession) && type == "iframe" && method == "Runtime.evaluate")
+                {
+                    // At Target.attachedToTarget (waitingForDebugger=true), an uncommitted OOPIF has no V8
+                    // document context yet (WebView2 throws E_INVALIDARG on Runtime.evaluate), and
+                    // CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync already runs automatically
+                    // on OOPIF document creation before any page script executes.
+                    return;
+                }
+                try
+                {
+                    _ = await SendWithResultAsync(targetSession, method, parameters);
+                    if (method == "Runtime.runIfWaitingForDebugger")
+                        resumed = true;
+                }
+                catch (Exception ex) when (!string.IsNullOrEmpty(targetSession) && IsNonFatalSubtargetOverrideMethod(method))
+                {
+                    // Child OOPIFs/workers sharing an existing renderer process or restricted target capabilities
+                    // may reject top-level/shared-process Emulation commands; log and continue remaining overrides.
+                    diagnostic?.Invoke($"{type}:{method}", ex);
+                }
+            }
+
+            if ((type is "worker" or "shared_worker") && !waiting)
+            {
+                // An already-running SharedWorker from another same-origin tab/frame was already initialized;
+                // apply worker overrides best-effort without tearing down the active browser tab.
+                diagnostic?.Invoke(
+                    $"Target.attachedToTarget:{type}",
+                    new InvalidOperationException("Attached to an already-running worker; applying overrides best-effort."));
+                var currentSettings = settings;
+                var workerCalls = QaCdpProtocol.WorkerOverrides(
+                    currentSettings,
+                    userAgent,
+                    deviceFingerprint,
+                    majorVersion,
+                    sanitizeWebViewBrands,
+                    liveBrowserVersion);
+                foreach (var (method, parameters) in workerCalls)
+                {
+                    try { await SendSubtargetAsync(session, method, parameters); }
+                    catch { }
+                }
+                try { await SendSubtargetAsync(session, "Target.setAutoAttach", QaCdpProtocol.AutoAttach); }
+                catch { }
+                return;
+            }
+
             await QaCdpProtocol.ConfigureAttachedTargetAsync(
                 settings,
                 session,
                 type,
                 waiting,
-                SendAsync,
+                SendSubtargetAsync,
                 userAgent,
                 deviceFingerprint,
                 majorVersion,
@@ -375,10 +458,22 @@ public sealed class WebView2RegionalQa : IDisposable
         }
         catch (Exception ex)
         {
-            diagnostic?.Invoke("Target.attachedToTarget", ex);
-            // Never release a paused target after an incomplete override. Close
-            // this view instead of silently running with host settings.
-            if (!disposed) failed();
+            // Short-lived cross-origin iframes and redirect workers can detach while async CDP setup is in flight.
+            // Log diagnostics without disposing the main tab's WebView2 control or disconnecting DevTools.
+            diagnostic?.Invoke($"Target.attachedToTarget:{type}", ex);
+        }
+        finally
+        {
+            if (waiting && !resumed && !disposed && !string.IsNullOrEmpty(session))
+            {
+                try
+                {
+                    await webView.CallDevToolsProtocolMethodForSessionAsync(session, "Runtime.runIfWaitingForDebugger", "{}");
+                }
+                catch
+                {
+                }
+            }
         }
     }
 

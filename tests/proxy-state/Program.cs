@@ -673,4 +673,54 @@ finally
         Directory.Delete(geoPersistDir, true);
 }
 
+// Subframe/OOPIF CDP overrides omit top-level-only Emulation.setDeviceMetricsOverride & Emulation.setAutomationOverride,
+// and worklet/"other" attached targets resume cleanly without sending unsupported frame Emulation commands.
+{
+    var subframeCleanCalls = QaCdpProtocol.SubframeOverrides(cleanQa, "Mozilla/5.0 Chrome/159.0.0.0", fpClean, 159);
+    Check(!subframeCleanCalls.Any(c => c.Method == "Emulation.setDeviceMetricsOverride") &&
+          !subframeCleanCalls.Any(c => c.Method == "Emulation.setAutomationOverride") &&
+          subframeCleanCalls.Any(c => c.Method == "Emulation.setTimezoneOverride") &&
+          subframeCleanCalls.Any(c => c.Method == "Emulation.setUserAgentOverride") &&
+          subframeCleanCalls.Any(c => c.Method == "Emulation.setHardwareConcurrencyOverride"));
+
+    var attachedCalls = new List<string>();
+    Task RecordAttached(string? session, string method, string _)
+    {
+        attachedCalls.Add($"{session}:{method}");
+        return Task.CompletedTask;
+    }
+
+    await QaCdpProtocol.ConfigureAttachedTargetAsync(cleanQa, "oopif-1", "iframe", true, RecordAttached, deviceFingerprint: fpClean, majorVersion: 159);
+    Check(!attachedCalls.Any(c => c.Contains("setDeviceMetricsOverride", StringComparison.Ordinal)) &&
+          !attachedCalls.Any(c => c.Contains("setAutomationOverride", StringComparison.Ordinal)) &&
+          attachedCalls[^1] == "oopif-1:Runtime.runIfWaitingForDebugger");
+
+    attachedCalls.Clear();
+    await QaCdpProtocol.ConfigureAttachedTargetAsync(cleanQa, "worklet-1", "auction_worklet", true, RecordAttached, deviceFingerprint: fpFull, majorVersion: 159);
+    Check(attachedCalls.SequenceEqual(["worklet-1:Runtime.runIfWaitingForDebugger"]));
+}
+
+// ProfileDiagnosticsLogger structured logging & token redaction checks.
+var diagLogDir = Path.Combine(Path.GetTempPath(), "aegis-diag-log-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(diagLogDir);
+try
+{
+    var diagLogger = new ProfileDiagnosticsLogger(diagLogDir);
+    _ = diagLogger.LogProcessFailed("RenderProcessExited", "Crashed", -1073741819, "https://user:pass@ups.surveyrouter.com/step?sid=99&token=secret123", "Renderer", "AutoReload");
+    _ = diagLogger.LogWindowCloseBlocked("https://ups.surveyrouter.com/disqualify?access_token=tok999", "main-tab");
+    var logContent = diagLogger.ReadLogText();
+    Check(File.Exists(diagLogger.FilePath) &&
+          logContent.Contains("[ProcessFailed] kind=RenderProcessExited reason=Crashed exitCode=-1073741819 url=https://ups.surveyrouter.com/step?sid=99&token=[REDACTED]", StringComparison.Ordinal) &&
+          logContent.Contains("recovery=AutoReload", StringComparison.Ordinal) &&
+          logContent.Contains("[WindowCloseBlocked] tab=main-tab url=https://ups.surveyrouter.com/disqualify?access_token=[REDACTED]", StringComparison.Ordinal) &&
+          !logContent.Contains("secret123", StringComparison.Ordinal) &&
+          !logContent.Contains("tok999", StringComparison.Ordinal) &&
+          !logContent.Contains("user:pass", StringComparison.Ordinal));
+}
+finally
+{
+    if (Directory.Exists(diagLogDir))
+        Directory.Delete(diagLogDir, true);
+}
+
 Console.WriteLine($"PROXY_STATE_CHECKS={count}");

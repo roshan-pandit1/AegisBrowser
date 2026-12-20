@@ -118,7 +118,40 @@ public static class QaCdpProtocol
         DeviceFingerprintProfile? deviceFingerprint = null,
         int? majorVersion = null,
         bool sanitizeWebViewBrands = false,
-        string? liveBrowserVersion = null)
+        string? liveBrowserVersion = null) =>
+        BuildFrameOverrides(
+            settings,
+            isTopLevelMainFrame: true,
+            userAgent,
+            deviceFingerprint,
+            majorVersion,
+            sanitizeWebViewBrands,
+            liveBrowserVersion);
+
+    public static IReadOnlyList<(string Method, string Parameters)> SubframeOverrides(
+        QaRegionalSettings settings,
+        string? userAgent = null,
+        DeviceFingerprintProfile? deviceFingerprint = null,
+        int? majorVersion = null,
+        bool sanitizeWebViewBrands = false,
+        string? liveBrowserVersion = null) =>
+        BuildFrameOverrides(
+            settings,
+            isTopLevelMainFrame: false,
+            userAgent,
+            deviceFingerprint,
+            majorVersion,
+            sanitizeWebViewBrands,
+            liveBrowserVersion);
+
+    private static IReadOnlyList<(string Method, string Parameters)> BuildFrameOverrides(
+        QaRegionalSettings settings,
+        bool isTopLevelMainFrame,
+        string? userAgent,
+        DeviceFingerprintProfile? deviceFingerprint,
+        int? majorVersion,
+        bool sanitizeWebViewBrands,
+        string? liveBrowserVersion)
     {
         var calls = RegionalOverrides(settings).ToList();
         var cleanTags = ExtractAcceptLanguageTags(settings);
@@ -128,8 +161,13 @@ public static class QaCdpProtocol
         {
             activeFp.Validate();
             var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(liveBrowserVersion ?? userAgent);
-            calls.Add(("Emulation.setAutomationOverride", DeviceFingerprintProtocol.BuildAutomationOverrideJson()));
-            calls.Add(("Emulation.setDeviceMetricsOverride", DeviceFingerprintProtocol.BuildDeviceMetricsOverrideJson(activeFp)));
+            if (isTopLevelMainFrame)
+            {
+                // Emulation.setAutomationOverride and Emulation.setDeviceMetricsOverride are
+                // top-level page-target-only CDP commands; Chromium rejects them on OOPIF subframe targets.
+                calls.Add(("Emulation.setAutomationOverride", DeviceFingerprintProtocol.BuildAutomationOverrideJson()));
+                calls.Add(("Emulation.setDeviceMetricsOverride", DeviceFingerprintProtocol.BuildDeviceMetricsOverrideJson(activeFp)));
+            }
             calls.Add(("Emulation.setHardwareConcurrencyOverride", DeviceFingerprintProtocol.BuildHardwareConcurrencyOverrideJson(activeFp)));
             calls.Add(("Emulation.setUserAgentOverride", DeviceFingerprintProtocol.BuildUserAgentOverrideJson(activeFp, major, cleanTags)));
         }
@@ -266,9 +304,21 @@ public static class QaCdpProtocol
         }
 
         var isWorker = targetType is "worker" or "shared_worker";
+        var isFrame = targetType is "iframe" or "page";
+        if (!isWorker && !isFrame)
+        {
+            // Non-frame, non-worker targets (such as auction_worklet, shared_storage_worklet, or "other")
+            // do not support Emulation/Page domains; resume cleanly if paused so page loads never stall.
+            if (waitingForDebugger)
+                await send(sessionId, "Runtime.runIfWaitingForDebugger", Empty);
+            return;
+        }
+
         var overrides = isWorker
             ? WorkerOverrides(settings, userAgent, deviceFingerprint, majorVersion, sanitizeWebViewBrands, liveBrowserVersion)
-            : MainFrameOverrides(settings, userAgent, deviceFingerprint, majorVersion, sanitizeWebViewBrands, liveBrowserVersion);
+            : (targetType == "page"
+                ? MainFrameOverrides(settings, userAgent, deviceFingerprint, majorVersion, sanitizeWebViewBrands, liveBrowserVersion)
+                : SubframeOverrides(settings, userAgent, deviceFingerprint, majorVersion, sanitizeWebViewBrands, liveBrowserVersion));
 
         foreach (var (method, parameters) in overrides)
             await send(sessionId, method, parameters);

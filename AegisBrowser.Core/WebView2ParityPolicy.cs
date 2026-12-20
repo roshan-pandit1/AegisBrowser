@@ -253,6 +253,9 @@ public static class WebView2ParityPolicy
     public static bool IsAllowedNavigation(string? uri) =>
         IsDiagnosticsUrl(uri) || uri == "about:blank" || (uri is not null && BrowserPolicy.IsWebUrl(uri));
 
+    public static bool IsAllowedSubframeNavigation(string? uri) =>
+        IsAllowedNavigation(uri) || string.Equals(uri, "about:srcdoc", StringComparison.OrdinalIgnoreCase);
+
     public static string MapResourceType(string? resourceContextName, bool isMainFrame) => resourceContextName switch
     {
         "Script" => "script",
@@ -284,7 +287,7 @@ public static class WebView2ParityPolicy
                 return new(WebView2ResourceAction.ServeDiagnostics, new(false, false, "Internal / non-network resource"));
             return new(WebView2ResourceAction.Block, new(true, true, "Blocked subresource access to local diagnostics"));
         }
-        if (requestUri == "about:blank")
+        if (requestUri == "about:blank" || string.Equals(requestUri, "about:srcdoc", StringComparison.OrdinalIgnoreCase))
             return new(WebView2ResourceAction.Allow, new(false, false, "Internal / non-network resource"));
         if (string.IsNullOrEmpty(requestUri) || !BrowserPolicy.IsWebUrl(requestUri))
             return new(WebView2ResourceAction.Block, new(true, null, "Blocked non-web scheme or embedded credentials"));

@@ -42,6 +42,7 @@ public sealed partial class MainForm : Form
     private readonly ProfileSessionTabStore? sessionTabStore;
     private BrowserUiSessionState uiSessionState = new();
     private readonly string? standardProfileDirectory;
+    private readonly ProfileDiagnosticsLogger diagnosticsLogger = new(null);
     private readonly Dictionary<TabPage, string> committedUrls = new();
     private readonly Dictionary<TabPage, string> pageTitles = new();
     private readonly PackageSmokeTrace? packageSmoke;
@@ -86,6 +87,7 @@ public sealed partial class MainForm : Form
         DeviceFingerprintProfile? deviceFingerprint = null, IProxyGeoResolver? startupGeoResolver = null, string? startupGeoEndpoint = null)
     {
         standardProfileDirectory = profilePath;
+        diagnosticsLogger = new ProfileDiagnosticsLogger(profilePath);
         if (profilePath is not null && bookmarkLease is not null)
         {
             try { bookmarks = new BookmarkStore(profilePath, bookmarkLease); }

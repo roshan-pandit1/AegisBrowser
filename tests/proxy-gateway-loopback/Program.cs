@@ -25,6 +25,18 @@ if (args.Length == 1 && args[0] == "--probe-fp")
     await WebView2FingerprintRuntimeProbe.RunAsync();
     return;
 }
+if (args.Length == 1 && args[0] == "--survey-router-only")
+{
+    var srChecks = 0;
+    await WebView2HardeningAndRegionalQaTests.RunSurveyRouterOnlyAsync((ok, desc) =>
+    {
+        if (!ok) throw new InvalidOperationException("FAIL: " + desc);
+        srChecks++;
+        Console.WriteLine($"PASS {desc}");
+    });
+    Console.WriteLine($"SURVEY_ROUTER_ONLY_CHECKS={srChecks}");
+    return;
+}
 if (args.Length == 1 && args[0] == "--webview2-hardening")
 {
     var wvChecks = 0;

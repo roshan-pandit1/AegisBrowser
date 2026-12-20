@@ -127,32 +127,78 @@ public static class DeviceFingerprintProtocol
 
     /// <summary>
     /// Removes WebView2's embedded-host marker (window.chrome.webview) on external HTTP/HTTPS documents
-    /// and child frames without touching internal diagnostics or modifying standard JS prototypes.
+    /// and child/sandboxed frames without touching internal diagnostics, invoking lazy WebView2 native getters,
+    /// or throwing in strict-mode or frozen/opaque-origin realms.
     /// </summary>
     public static string BuildHideWebViewMarkersScript() =>
         """
         (() => {
             "use strict";
             try {
-                const loc = window.location;
-                const host = loc && typeof loc.hostname === 'string' ? loc.hostname.toLowerCase() : '';
+                let host = '';
+                try {
+                    const loc = typeof window !== 'undefined' ? window.location : null;
+                    host = loc && typeof loc.hostname === 'string' ? loc.hostname.toLowerCase() : '';
+                } catch {}
                 if (host === 'aegis-diagnostics.invalid') return;
-                const ch = window.chrome;
+
+                let ch = null;
+                try { ch = typeof window !== 'undefined' ? window.chrome : null; } catch {}
                 if (!ch || (typeof ch !== 'object' && typeof ch !== 'function')) return;
-                if ('webview' in ch) {
-                    let deleted = false;
-                    try { deleted = delete ch.webview; } catch {}
-                    if (!deleted && 'webview' in ch) {
-                        try {
-                            Object.defineProperty(ch, 'webview', {
+
+                let hasMarker = false;
+                try { hasMarker = ('webview' in ch); } catch {}
+                if (!hasMarker) return;
+
+                let desc = null;
+                try { desc = Object.getOwnPropertyDescriptor(ch, 'webview'); } catch {}
+                if (desc && desc.configurable) {
+                    try {
+                        if (typeof Reflect !== 'undefined' && typeof Reflect.deleteProperty === 'function') {
+                            Reflect.deleteProperty(ch, 'webview');
+                        } else {
+                            delete ch.webview;
+                        }
+                    } catch {}
+                    try {
+                        if ('webview' in ch) {
+                            Reflect.defineProperty(ch, 'webview', {
                                 value: undefined,
                                 writable: false,
                                 enumerable: false,
                                 configurable: true
                             });
                             delete ch.webview;
-                        } catch {}
-                    }
+                        }
+                    } catch {}
+                }
+
+                let stillPresent = false;
+                try { stillPresent = ('webview' in ch); } catch {}
+                if (stillPresent) {
+                    try {
+                        const winDesc = Object.getOwnPropertyDescriptor(window, 'chrome');
+                        if (!winDesc || winDesc.configurable) {
+                            const cleanChrome = Object.create(Object.prototype);
+                            const keys = Reflect.ownKeys(ch);
+                            for (let i = 0; i < keys.length; i++) {
+                                const k = keys[i];
+                                if (k === 'webview') continue;
+                                try {
+                                    const kd = Object.getOwnPropertyDescriptor(ch, k);
+                                    if (kd) Reflect.defineProperty(cleanChrome, k, kd);
+                                } catch {}
+                            }
+                            Reflect.defineProperty(window, 'chrome', {
+                                value: cleanChrome,
+                                writable: winDesc ? !!winDesc.writable : true,
+                                enumerable: winDesc ? !!winDesc.enumerable : true,
+                                configurable: true
+                            });
+                        } else if (desc && desc.writable) {
+                            Reflect.set(ch, 'webview', undefined);
+                        }
+                    } catch {}
                 }
             } catch {}
         })();
@@ -303,7 +349,7 @@ public static class DeviceFingerprintProtocol
     {
         fingerprint.Validate();
         var cfgJson = BuildConfigJson(fingerprint, majorVersion, allowedVoiceLanguageTags);
-        return "(function(){\"use strict\";const CFG=" + cfgJson + ";" + CoreRealmInstallerJs + "installWorkerRealm(self);})();";
+        return "(function(){\"use strict\";try{const CFG=" + cfgJson + ";" + CoreRealmInstallerJs + "installWorkerRealm(self);}catch{}})();";
     }
 
     public static string BuildWindowBootstrapScript(
@@ -313,7 +359,7 @@ public static class DeviceFingerprintProtocol
     {
         fingerprint.Validate();
         var cfgJson = BuildConfigJson(fingerprint, majorVersion, allowedVoiceLanguageTags);
-        return "(function(){\"use strict\";const CFG=" + cfgJson + ";" + CoreRealmInstallerJs + "installWindowRealm(window);})();";
+        return "(function(){\"use strict\";try{const CFG=" + cfgJson + ";" + CoreRealmInstallerJs + "installWindowRealm(window);}catch{}})();";
     }
 
     private const string CoreRealmInstallerJs = """
@@ -400,41 +446,50 @@ public static class DeviceFingerprintProtocol
                 return origToString.call(this);
             } }).toString;
             wmSet.call(nativeMap, wrappedToString, 'function toString() { [native code] }');
-            defProp(Fn.prototype, 'toString', {
-                value: wrappedToString,
-                writable: true,
-                enumerable: false,
-                configurable: true
-            });
+            try {
+                defProp(Fn.prototype, 'toString', {
+                    value: wrappedToString,
+                    writable: true,
+                    enumerable: false,
+                    configurable: true
+                });
+            } catch {}
 
             function patchGetter(proto, prop, compute) {
                 if (!proto) return;
-                const desc = getOwnDesc(proto, prop);
+                let desc = null;
+                try { desc = getOwnDesc(proto, prop); } catch { return; }
+                if (desc && desc.configurable === false) return;
                 const origGet = desc && desc.get;
                 const getter = makeGetter(prop, (self) => {
                     const origVal = origGet ? origGet.call(self) : undefined;
                     return compute(self, origVal);
                 });
-                defProp(proto, prop, {
-                    get: getter,
-                    set: desc ? desc.set : undefined,
-                    enumerable: desc ? desc.enumerable : true,
-                    configurable: desc ? desc.configurable : true
-                });
+                try {
+                    defProp(proto, prop, {
+                        get: getter,
+                        set: desc ? desc.set : undefined,
+                        enumerable: desc ? desc.enumerable : true,
+                        configurable: desc ? desc.configurable : true
+                    });
+                } catch {}
             }
 
             function patchMethod(proto, name, len, wrap) {
                 if (!proto) return;
-                const desc = getOwnDesc(proto, name);
-                if (!desc || typeof desc.value !== 'function') return;
+                let desc = null;
+                try { desc = getOwnDesc(proto, name); } catch { return; }
+                if (!desc || desc.configurable === false || typeof desc.value !== 'function') return;
                 const orig = desc.value;
                 const fn = makeMethod(name, len, (self, args) => wrap(orig, self, args));
-                defProp(proto, name, {
-                    value: fn,
-                    writable: desc.writable,
-                    enumerable: desc.enumerable,
-                    configurable: desc.configurable
-                });
+                try {
+                    defProp(proto, name, {
+                        value: fn,
+                        writable: desc.writable,
+                        enumerable: desc.enumerable,
+                        configurable: desc.configurable
+                    });
+                } catch {}
             }
 
             return { defProp, getOwnDesc, makeMethod, makeGetter, makeSetter, patchGetter, patchMethod };
@@ -725,8 +780,12 @@ public static class DeviceFingerprintProtocol
             patchWebGlPrototype(g.WebGL2RenderingContext && g.WebGL2RenderingContext.prototype);
 
             let gpuProto = g.GPU && g.GPU.prototype;
-            if (!gpuProto && g.navigator && g.navigator.gpu) {
-                try { gpuProto = g.Object.getPrototypeOf(g.navigator.gpu); } catch {}
+            if (!gpuProto) {
+                try {
+                    const nav = g.navigator;
+                    const gpu = nav && nav.gpu;
+                    if (gpu) gpuProto = g.Object.getPrototypeOf(gpu);
+                } catch {}
             }
             if (gpuProto && typeof gpuProto.requestAdapter === 'function') {
                 tk.patchMethod(gpuProto, 'requestAdapter', 0, () => g.Promise.resolve(null));
@@ -940,18 +999,21 @@ public static class DeviceFingerprintProtocol
                 tk.patchGetter(Scr.prototype, 'pixelDepth', () => CFG.pd);
             }
             function patchWindowOwnGetter(prop, compute) {
-                const desc = tk.getOwnDesc(g, prop);
-                if (!desc || !desc.get) return;
+                let desc = null;
+                try { desc = tk.getOwnDesc(g, prop); } catch { return; }
+                if (!desc || !desc.get || desc.configurable === false) return;
                 const origGet = desc.get;
-                tk.defProp(g, prop, {
-                    get: tk.makeGetter(prop, (self) => {
-                        const receiver = (self === undefined || self === null) ? g : self;
-                        return compute(origGet.call(receiver));
-                    }),
-                    set: desc.set,
-                    enumerable: desc.enumerable,
-                    configurable: desc.configurable
-                });
+                try {
+                    tk.defProp(g, prop, {
+                        get: tk.makeGetter(prop, (self) => {
+                            const receiver = (self === undefined || self === null) ? g : self;
+                            return compute(origGet.call(receiver));
+                        }),
+                        set: desc.set,
+                        enumerable: desc.enumerable,
+                        configurable: desc.configurable
+                    });
+                } catch {}
             }
             patchWindowOwnGetter('devicePixelRatio', () => CFG.dpr);
             patchWindowOwnGetter('outerWidth', (origVal) => {
@@ -1006,8 +1068,11 @@ public static class DeviceFingerprintProtocol
 
         function patchSpeechSynthesis(g, tk) {
             let proto = g.SpeechSynthesis && g.SpeechSynthesis.prototype;
-            if (!proto && g.speechSynthesis) {
-                try { proto = g.Object.getPrototypeOf(g.speechSynthesis); } catch {}
+            if (!proto) {
+                try {
+                    const ss = g.speechSynthesis;
+                    if (ss) proto = g.Object.getPrototypeOf(ss);
+                } catch {}
             }
             if (!proto || typeof proto.getVoices !== 'function') return;
             tk.patchMethod(proto, 'getVoices', 0, (orig, self, args) => {
@@ -1032,10 +1097,23 @@ public static class DeviceFingerprintProtocol
 
         function patchSameOriginIframeAccessors(g, tk) {
             const IFrame = g.HTMLIFrameElement;
+            let origContentDocGet = null;
             if (IFrame && IFrame.prototype) {
-                tk.patchGetter(IFrame.prototype, 'contentWindow', (_self, win) => {
-                    if (win) {
-                        try { installWindowRealm(win); } catch {}
+                try {
+                    const docDesc = tk.getOwnDesc(IFrame.prototype, 'contentDocument');
+                    origContentDocGet = docDesc && typeof docDesc.get === 'function' ? docDesc.get : null;
+                } catch {}
+
+                tk.patchGetter(IFrame.prototype, 'contentWindow', (self, win) => {
+                    if (win && origContentDocGet) {
+                        try {
+                            // contentDocument returns null without throwing SecurityError on cross-origin
+                            // and opaque-origin (sandbox="allow-scripts") iframes.
+                            const doc = origContentDocGet.call(self);
+                            if (doc && doc.defaultView) {
+                                installWindowRealm(doc.defaultView);
+                            }
+                        } catch {}
                     }
                     return win;
                 });
@@ -1047,13 +1125,18 @@ public static class DeviceFingerprintProtocol
                 });
             }
             const NodeCtor = g.Node;
-            if (NodeCtor && NodeCtor.prototype) {
+            if (NodeCtor && NodeCtor.prototype && origContentDocGet) {
                 for (const m of ['appendChild', 'insertBefore', 'replaceChild']) {
                     tk.patchMethod(NodeCtor.prototype, m, m === 'appendChild' ? 1 : 2, (orig, self, args) => {
                         const res = orig.apply(self, args);
                         const node = args[0];
-                        if (node && node.tagName === 'IFRAME' && node.contentWindow) {
-                            try { installWindowRealm(node.contentWindow); } catch {}
+                        if (node && typeof node === 'object' && node.nodeType === 1 && node.tagName === 'IFRAME') {
+                            try {
+                                const doc = origContentDocGet.call(node);
+                                if (doc && doc.defaultView) {
+                                    installWindowRealm(doc.defaultView);
+                                }
+                            } catch {}
                         }
                         return res;
                     });
@@ -1062,60 +1145,105 @@ public static class DeviceFingerprintProtocol
         }
 
         function installWorkerRealm(g) {
-            if (!g || (typeof g !== 'object' && typeof g !== 'function')) return;
-            if (isRealmAlreadyPatched(g)) return;
-            wsAdd.call(patchedRealms, g);
-            const tk = createRealmToolkit(g);
-            const dynamicFonts = new Set();
-            patchNavigatorCommon(g, tk, g.WorkerNavigator && g.WorkerNavigator.prototype);
-            patchCanvasAndWebGl(g, tk, dynamicFonts);
+            try {
+                if (!g || (typeof g !== 'object' && typeof g !== 'function')) return;
+                if (isRealmAlreadyPatched(g)) return;
+                wsAdd.call(patchedRealms, g);
+                const tk = createRealmToolkit(g);
+                const dynamicFonts = new Set();
+                try { patchNavigatorCommon(g, tk, g.WorkerNavigator && g.WorkerNavigator.prototype); } catch {}
+                try { patchCanvasAndWebGl(g, tk, dynamicFonts); } catch {}
+            } catch {}
         }
 
         function scrubEmbeddedWebViewMarker(g) {
             try {
-                const loc = g.location;
-                const host = loc && typeof loc.hostname === 'string' ? loc.hostname.toLowerCase() : '';
+                let host = '';
+                try {
+                    const loc = g.location;
+                    host = loc && typeof loc.hostname === 'string' ? loc.hostname.toLowerCase() : '';
+                } catch {}
                 if (host === 'aegis-diagnostics.invalid') return;
-                const ch = g.chrome;
+
+                let ch = null;
+                try { ch = g.chrome; } catch {}
                 if (!ch || (typeof ch !== 'object' && typeof ch !== 'function')) return;
-                if ('webview' in ch) {
-                    let deleted = false;
-                    try { deleted = delete ch.webview; } catch {}
-                    if (!deleted && 'webview' in ch) {
-                        try {
-                            g.Object.defineProperty(ch, 'webview', {
+
+                let hasMarker = false;
+                try { hasMarker = ('webview' in ch); } catch {}
+                if (!hasMarker) return;
+
+                const Obj = g.Object;
+                const Refl = g.Reflect;
+                let desc = null;
+                try { desc = Obj.getOwnPropertyDescriptor(ch, 'webview'); } catch {}
+                if (desc && desc.configurable && Refl) {
+                    try { Refl.deleteProperty(ch, 'webview'); } catch {}
+                    try {
+                        if ('webview' in ch) {
+                            Refl.defineProperty(ch, 'webview', {
                                 value: undefined,
                                 writable: false,
                                 enumerable: false,
                                 configurable: true
                             });
-                            delete ch.webview;
-                        } catch {}
-                    }
+                            Refl.deleteProperty(ch, 'webview');
+                        }
+                    } catch {}
+                }
+
+                let stillPresent = false;
+                try { stillPresent = ('webview' in ch); } catch {}
+                if (stillPresent && Obj && Refl) {
+                    try {
+                        const winDesc = Obj.getOwnPropertyDescriptor(g, 'chrome');
+                        if (!winDesc || winDesc.configurable) {
+                            const cleanChrome = Obj.create(Obj.prototype);
+                            const keys = Refl.ownKeys(ch);
+                            for (let i = 0; i < keys.length; i++) {
+                                const k = keys[i];
+                                if (k === 'webview') continue;
+                                try {
+                                    const kd = Obj.getOwnPropertyDescriptor(ch, k);
+                                    if (kd) Refl.defineProperty(cleanChrome, k, kd);
+                                } catch {}
+                            }
+                            Refl.defineProperty(g, 'chrome', {
+                                value: cleanChrome,
+                                writable: winDesc ? !!winDesc.writable : true,
+                                enumerable: winDesc ? !!winDesc.enumerable : true,
+                                configurable: true
+                            });
+                        } else if (desc && desc.writable) {
+                            Refl.set(ch, 'webview', undefined);
+                        }
+                    } catch {}
                 }
             } catch {}
         }
 
         function installWindowRealm(g) {
-            if (!g || (typeof g !== 'object' && typeof g !== 'function')) return;
             try {
-                // Cross-origin frame access throws SecurityError; ignore so OOPIF CDP handles its own realm.
-                void g.Object;
-            } catch {
-                return;
-            }
-            scrubEmbeddedWebViewMarker(g);
-            if (isRealmAlreadyPatched(g)) return;
-            wsAdd.call(patchedRealms, g);
-            const tk = createRealmToolkit(g);
-            const dynamicFonts = new Set();
-            patchNavigatorCommon(g, tk, g.Navigator && g.Navigator.prototype);
-            patchScreenAndWindowMetrics(g, tk);
-            patchCanvasAndWebGl(g, tk, dynamicFonts);
-            patchAudio(g, tk);
-            patchWindowFontsDomAndMedia(g, tk, dynamicFonts);
-            patchSpeechSynthesis(g, tk);
-            patchSameOriginIframeAccessors(g, tk);
+                if (!g || (typeof g !== 'object' && typeof g !== 'function')) return;
+                try {
+                    // Cross-origin frame access throws SecurityError; ignore so OOPIF CDP handles its own realm.
+                    void g.Object;
+                } catch {
+                    return;
+                }
+                scrubEmbeddedWebViewMarker(g);
+                if (isRealmAlreadyPatched(g)) return;
+                wsAdd.call(patchedRealms, g);
+                const tk = createRealmToolkit(g);
+                const dynamicFonts = new Set();
+                try { patchNavigatorCommon(g, tk, g.Navigator && g.Navigator.prototype); } catch {}
+                try { patchScreenAndWindowMetrics(g, tk); } catch {}
+                try { patchCanvasAndWebGl(g, tk, dynamicFonts); } catch {}
+                try { patchAudio(g, tk); } catch {}
+                try { patchWindowFontsDomAndMedia(g, tk, dynamicFonts); } catch {}
+                try { patchSpeechSynthesis(g, tk); } catch {}
+                try { patchSameOriginIframeAccessors(g, tk); } catch {}
+            } catch {}
         }
         """;
 }

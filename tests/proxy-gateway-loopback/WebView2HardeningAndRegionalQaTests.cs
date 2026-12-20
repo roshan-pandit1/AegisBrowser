@@ -26,8 +26,12 @@ internal static class WebView2HardeningAndRegionalQaTests
             await RunInWindowTabbedPopupAndShortcutTestsAsync(check);
             await RunChromeFeaturesAndFocusedWebViewShortcutsTestsAsync(check);
             await RunEmbeddedMarkerHidingAndStartupProxyGeoGuardTestsAsync(check);
+            await RunSurveyRouterStabilityAndRecoveryTestsAsync(check);
         });
     }
+
+    public static Task RunSurveyRouterOnlyAsync(Action<bool, string> check) =>
+        RunOnStaAsync(() => RunSurveyRouterStabilityAndRecoveryTestsAsync(check));
 
     private static int CountFlagOccurrences(string arguments, string flagPrefix) =>
         arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries)
@@ -2082,6 +2086,225 @@ internal static class WebView2HardeningAndRegionalQaTests
         }
     }
 
+    private static async Task RunSurveyRouterStabilityAndRecoveryTestsAsync(Action<bool, string> check)
+    {
+        using var routerOrigin = new ProbeHttpServer();
+        using var vendorOrigin = new ProbeHttpServer();
+        using var multiSocks = new MultiHostSocks5hServer(new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ups.surveyrouter.invalid"] = routerOrigin.Port,
+            ["fraud-check.vendor.invalid"] = vendorOrigin.Port
+        });
+
+        var liveVer = WebView2RegionalQa.TryGetAvailableBrowserVersion() ?? "Evergreen";
+        var profilesRoot = CreateTempDir("aegis-wv2-survey-router-");
+        var routerQa = new QaRegionalSettings
+        {
+            QaTimezoneId = "America/New_York",
+            QaLocale = "en-US",
+            QaAcceptLanguage = "en-US,en;q=0.9"
+        };
+
+        try
+        {
+            var profileRepo = new ProfileRepository(profilesRoot);
+
+            foreach (var mode in new[] { FingerprintIsolationMode.CdpOnlyClean, FingerprintIsolationMode.FullDeterministic })
+            {
+                var slug = mode == FingerprintIsolationMode.CdpOnlyClean ? "router-clean" : "router-full";
+                var prof = profileRepo.Create(slug);
+                var profPath = BrowserPolicy.ProfilePath(profilesRoot, prof.Slug);
+                new QaRegionalSettingsStore(profPath).Save(routerQa);
+                var fp = profileRepo.SetDeviceFingerprintMode(prof, mode);
+
+                await using var gateway = LoopbackProxyGateway.StartStandardProfile();
+                gateway.SwitchToUpstream(ProxyProtocol.Socks5, multiSocks.Endpoint);
+
+                using var lease = new ProfileLease(profPath);
+                var wvFolder = WebView2StandardProfile.PrepareUserDataFolder(profilesRoot, prof.Slug, lease);
+                var form = new MainForm(
+                    profile: prof.Slug,
+                    profilePath: profPath,
+                    webView2UserDataFolder: wvFolder,
+                    lease: lease,
+                    webView2RuntimeVersion: liveVer,
+                    compatibilityPreset: true,
+                    developerGateway: gateway,
+                    qaSettings: routerQa,
+                    profilesRoot: profilesRoot,
+                    developerCliOverride: true,
+                    deviceFingerprint: fp)
+                {
+                    ShowInTaskbar = false,
+                    StartPosition = WinForms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-32000, -32000)
+                };
+
+                try
+                {
+                    form.Show();
+                    await WaitForConditionAsync(
+                        () => form.StandardTabCountForTests == 1 &&
+                              form.GetStandardTabCoreForTests(0) is not null &&
+                              form.GetStandardTabTitleForTests(0).Contains("Local diagnostics", StringComparison.OrdinalIgnoreCase) &&
+                              form.StatusBarTextForTests.StartsWith("Ready", StringComparison.Ordinal),
+                        TimeSpan.FromSeconds(15),
+                        $"MainForm startup for {mode}");
+
+                    var core = form.GetStandardTabCoreForTests(0)!;
+                    var routerUrl = $"http://ups.surveyrouter.invalid:{routerOrigin.Port}/survey-router?vendorPort={vendorOrigin.Port}&sid=42&token=secret-router-tok";
+                    check(form.SubmitAddress(routerUrl), $"MainForm accepts survey router URL submission in {mode} mode");
+
+                    await WaitForConditionAsync(
+                        () => form.GetStandardTabTitleForTests(0) == "UPS Survey Router Ready",
+                        TimeSpan.FromSeconds(15),
+                        $"cross-site OOPIF + sandboxed iframe postMessage handshake in {mode} mode (status={form.StatusBarTextForTests}, diag={form.DiagnosticsLoggerForTests.ReadLogText().Replace('\r', ' ').Replace('\n', '|')})");
+
+                    check(form.GetStandardTabTitleForTests(0) == "UPS Survey Router Ready",
+                        $"survey router page with cross-site OOPIF and sandbox=\"allow-scripts\" iframe loads cleanly in {mode} mode");
+
+                    check(ReferenceEquals(form.GetStandardTabCoreForTests(0), core) && form.StandardTabCountForTests == 1,
+                        $"cross-site OOPIF attachment in {mode} mode never disposes WebView2 or disconnects DevTools");
+
+                    var frameReport = await EvalAsyncScriptAsync(core, "window.__routerReport");
+                    var oopifData = frameReport.GetProperty("oopif");
+                    var sandboxData = frameReport.GetProperty("sandbox");
+                    var srcdocData = frameReport.GetProperty("srcdoc");
+                    check(frameReport.GetProperty("topWebviewType").GetString() == "undefined" &&
+                          frameReport.GetProperty("frozenClean").GetBoolean() &&
+                          oopifData.GetProperty("webviewType").GetString() == "undefined" &&
+                          oopifData.GetProperty("tz").GetString() == "America/New_York" &&
+                          oopifData.GetProperty("pingReceived").GetBoolean() &&
+                          sandboxData.GetProperty("webviewType").GetString() == "undefined" &&
+                          sandboxData.GetProperty("origin").GetString() == "null" &&
+                          sandboxData.GetProperty("pingReceived").GetBoolean() &&
+                          srcdocData.GetProperty("webviewType").GetString() == "undefined",
+                        $"top-level page, cross-site OOPIF, opaque-origin sandbox=\"allow-scripts\" iframe, and srcdoc frame all hide window.chrome.webview without strict-mode or SecurityError failures ({mode})");
+
+                    if (mode == FingerprintIsolationMode.FullDeterministic)
+                    {
+                        // 1. Guard WindowCloseRequested on main tab: open a fresh user main tab directly at routerUrl (history.length == 1,
+                        //    where Chromium fires CoreWebView2.WindowCloseRequested on window.close()!) and verify script window.close()
+                        //    cannot dispose WebView2 or close the user's main tab.
+                        form.DuplicateStandardTab(form.TabStripForTests.TabPages[0]);
+                        await WaitForConditionAsync(
+                            () => form.StandardTabCountForTests == 2 &&
+                                  form.GetStandardTabCoreForTests(1) is not null &&
+                                  form.GetStandardTabTitleForTests(1) == "UPS Survey Router Ready",
+                            TimeSpan.FromSeconds(15),
+                            "direct-entry main survey tab (history.length == 1) ready");
+
+                        var directMainCore = form.GetStandardTabCoreForTests(1)!;
+                        await EvalUserGestureAsync(directMainCore, "window.close(); true;");
+                        await WaitForConditionAsync(
+                            () => form.StatusBarTextForTests.Contains("Blocked script window.close() on main tab", StringComparison.Ordinal),
+                            TimeSpan.FromSeconds(8),
+                            "main-tab window.close() status bar warning");
+
+                        var aliveAfterClose = await EvalStringAsync(directMainCore, "document.getElementById('router-state').innerText");
+                        var logAfterClose = form.DiagnosticsLoggerForTests.ReadLogText();
+                        var expectedSanitizedUrl = $"http://ups.surveyrouter.invalid:{routerOrigin.Port}/survey-router?vendorPort={vendorOrigin.Port}&sid=42&token=[REDACTED]";
+                        check(form.StandardTabCountForTests == 2 &&
+                              ReferenceEquals(form.GetStandardTabCoreForTests(1), directMainCore) &&
+                              aliveAfterClose == "router-active" &&
+                              File.Exists(form.DiagnosticsLogPathForTests) &&
+                              logAfterClose.Contains($"[WindowCloseBlocked] tab=main-tab url={expectedSanitizedUrl}", StringComparison.Ordinal) &&
+                              !logAfterClose.Contains("secret-router-tok", StringComparison.Ordinal),
+                            "survey script calling window.close() on a main tab leaves WebView2 live and interactive, warns in status bar, and logs sanitized entry to webview2-diagnostics.log");
+
+                        // 2. Real renderer crash via CDP Page.crash -> ProcessFailed (RenderProcessExited) logging, warning, and automatic recovery!
+                        // Close Tab 0 first so only Tab 1 is open (avoiding two same-site tabs sharing a single renderer process).
+                        form.CloseOtherStandardTabs(form.TabStripForTests.TabPages[1]);
+                        check(form.StandardTabCountForTests == 1, "isolated single active main tab before live Page.crash test");
+
+                        var crashRecoveryNavDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        void OnCrashRecoveryCompleted(object? s, CoreWebView2NavigationCompletedEventArgs e)
+                        {
+                            if (!e.IsSuccess) return;
+                            directMainCore.NavigationCompleted -= OnCrashRecoveryCompleted;
+                            crashRecoveryNavDone.TrySetResult(true);
+                        }
+                        directMainCore.NavigationCompleted += OnCrashRecoveryCompleted;
+
+                        try
+                        {
+                            _ = directMainCore.CallDevToolsProtocolMethodAsync("Page.crash", "{}");
+                        }
+                        catch
+                        {
+                        }
+
+                        await WaitForConditionAsync(
+                            () => form.DiagnosticsLoggerForTests.ReadLogText().Contains("kind=RenderProcessExited", StringComparison.Ordinal),
+                            TimeSpan.FromSeconds(12),
+                            "CoreWebView2.ProcessFailed RenderProcessExited logged");
+
+                        await WaitForConditionAsync(
+                            () => form.StatusBarTextForTests.Contains("RenderProcessExited", StringComparison.Ordinal),
+                            TimeSpan.FromSeconds(12),
+                            "ProcessFailed status bar warning surfaced");
+
+                        await crashRecoveryNavDone.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                        await WaitForConditionAsync(
+                            () => form.GetStandardTabCoreForTests(0) is not null &&
+                                  form.GetStandardTabTitleForTests(0) == "UPS Survey Router Ready",
+                            TimeSpan.FromSeconds(12),
+                            "automatic tab recovery handshake after RenderProcessExited");
+
+                        var recoveredCore = form.GetStandardTabCoreForTests(0)!;
+                        var domAfterCrashRecovery = await EvalStringAsync(recoveredCore, "document.getElementById('router-state').innerText")
+                            .WaitAsync(TimeSpan.FromSeconds(10));
+                        var logAfterCrash = form.DiagnosticsLoggerForTests.ReadLogText();
+                        check(domAfterCrashRecovery == "router-active" &&
+                              form.StatusBarTextForTests.Contains("RenderProcessExited", StringComparison.Ordinal) &&
+                              logAfterCrash.Contains("[ProcessFailed] kind=RenderProcessExited", StringComparison.Ordinal) &&
+                              logAfterCrash.Contains("reason=", StringComparison.Ordinal) &&
+                              logAfterCrash.Contains("exitCode=", StringComparison.Ordinal) &&
+                              logAfterCrash.Contains($"url={expectedSanitizedUrl}", StringComparison.Ordinal) &&
+                              logAfterCrash.Contains("recovery=AutoReload", StringComparison.Ordinal),
+                            "CoreWebView2.ProcessFailed (RenderProcessExited) logs kind/reason/exitCode/URL to webview2-diagnostics.log, surfaces status bar warning, and recovers the tab without leaving a white canvas");
+
+                        // 3. RenderProcessUnresponsive handling -> logs kind/reason/exitCode/URL, warns in status bar, and triggers clean recovery
+                        //    (escalating on 2nd failure within 20s to RecreateControlAndRecoverAsync with a fresh WebView2 control!).
+                        check(form.SimulateProcessFailedForTests(
+                                0,
+                                CoreWebView2ProcessFailedKind.RenderProcessUnresponsive,
+                                CoreWebView2ProcessFailedReason.Unresponsive,
+                                -1,
+                                "Renderer"),
+                            "SimulateProcessFailedForTests dispatches RenderProcessUnresponsive to active tab");
+
+                        await WaitForConditionAsync(
+                            () => form.DiagnosticsLoggerForTests.ReadLogText().Contains("kind=RenderProcessUnresponsive reason=Unresponsive exitCode=-1", StringComparison.Ordinal) &&
+                                  form.StatusBarTextForTests.Contains("RenderProcessUnresponsive", StringComparison.Ordinal),
+                            TimeSpan.FromSeconds(12),
+                            "RenderProcessUnresponsive logged and warned in status bar");
+
+                        await WaitForConditionAsync(
+                            () => form.GetStandardTabCoreForTests(0) is { } freshCore &&
+                                  !ReferenceEquals(freshCore, recoveredCore) &&
+                                  form.GetStandardTabTitleForTests(0) == "UPS Survey Router Ready",
+                            TimeSpan.FromSeconds(15),
+                            "clean recovery after RenderProcessUnresponsive");
+
+                        var domAfterUnresponsive = await EvalStringAsync(form.GetStandardTabCoreForTests(0)!, "document.getElementById('router-state').innerText")
+                            .WaitAsync(TimeSpan.FromSeconds(10));
+                        check(domAfterUnresponsive == "router-active",
+                            "RenderProcessUnresponsive recovers cleanly back to an interactive document instead of a dead white canvas");
+                    }
+                }
+                finally
+                {
+                    await CloseMainFormCleanlyAsync(form);
+                }
+            }
+        }
+        finally
+        {
+            await DeleteTempDirSafeAsync(profilesRoot);
+        }
+    }
+
     private sealed class Always407HttpProxyServer : IDisposable
     {
         private readonly TcpListener listener = new(IPAddress.Loopback, 0);
@@ -2426,8 +2649,19 @@ internal static class WebView2HardeningAndRegionalQaTests
                     await upstream.ConnectAsync(IPAddress.Loopback, targetPort, cts.Token);
                     await s.WriteAsync(new byte[] { 5, 0, 0, 1, 127, 0, 0, 1, 0, 0 }, cts.Token);
                     var upStream = upstream.GetStream();
-                    _ = Task.Run(async () => { try { await s.CopyToAsync(upStream, cts.Token); } catch { } });
+                    var clientToUp = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await s.CopyToAsync(upStream, cts.Token);
+                            try { upstream.Client.Shutdown(SocketShutdown.Send); } catch { }
+                        }
+                        catch { }
+                    });
                     await upStream.CopyToAsync(s, cts.Token);
+                    await s.FlushAsync(cts.Token);
+                    try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    try { await clientToUp.WaitAsync(TimeSpan.FromMilliseconds(500)); } catch { }
                 }
                 catch { }
             }
@@ -2595,6 +2829,116 @@ internal static class WebView2HardeningAndRegionalQaTests
                     if (path.StartsWith("/echo-page", StringComparison.Ordinal))
                     {
                         body = "<!doctype html><body>{\"ok\":true}</body>";
+                    }
+                    else if (path.StartsWith("/survey-router", StringComparison.Ordinal))
+                    {
+                        var vPort = CrossOriginPort;
+                        var qIdx = path.IndexOf("vendorPort=", StringComparison.Ordinal);
+                        if (qIdx >= 0)
+                        {
+                            var slice = path[(qIdx + "vendorPort=".Length)..];
+                            var amp = slice.IndexOf('&');
+                            var numStr = amp >= 0 ? slice[..amp] : slice;
+                            if (int.TryParse(numStr, out var parsedVp))
+                                vPort = parsedVp;
+                        }
+                        var vendorAuthority = vPort > 0 ? $"fraud-check.vendor.invalid:{vPort}" : "fraud-check.vendor.invalid";
+                        body = $$"""
+                            <!doctype html>
+                            <html>
+                            <head>
+                            <title>UPS Survey Router Loading</title>
+                            <script>
+                            "use strict";
+                            const frozenClean = (() => {
+                                const fake = Object.freeze({ app: 1, webview: { marker: true } });
+                                const desc = Object.getOwnPropertyDescriptor(fake, 'webview');
+                                return !!desc && desc.configurable === false;
+                            })();
+                            window.__routerReport = {
+                                topWebviewType: typeof (window.chrome && window.chrome.webview),
+                                frozenClean,
+                                oopif: null,
+                                sandbox: null,
+                                srcdoc: null
+                            };
+                            function checkComplete() {
+                                const r = window.__routerReport;
+                                if (r.oopif && r.oopif.pingReceived && r.sandbox && r.sandbox.pingReceived && r.srcdoc) {
+                                    document.title = 'UPS Survey Router Ready';
+                                }
+                            }
+                            window.addEventListener('message', (ev) => {
+                                const d = ev.data;
+                                if (!d || typeof d !== 'object') return;
+                                if (d.kind === 'oopif-init') {
+                                    const f = document.getElementById('cross-site-oopif');
+                                    if (f && f.contentWindow) f.contentWindow.postMessage({ cmd: 'router-ping' }, '*');
+                                } else if (d.kind === 'oopif-ack') {
+                                    window.__routerReport.oopif = d;
+                                    checkComplete();
+                                } else if (d.kind === 'sandbox-init') {
+                                    const f = document.getElementById('sandboxed-opaque');
+                                    if (f && f.contentWindow) f.contentWindow.postMessage({ cmd: 'router-ping' }, '*');
+                                } else if (d.kind === 'sandbox-ack') {
+                                    window.__routerReport.sandbox = d;
+                                    checkComplete();
+                                } else if (d.kind === 'srcdoc') {
+                                    window.__routerReport.srcdoc = d;
+                                    checkComplete();
+                                }
+                            });
+                            </script>
+                            </head>
+                            <body>
+                            <div id="router-state">router-active</div>
+                            <iframe id="cross-site-oopif" src="http://{{vendorAuthority}}/oopif-probe"></iframe>
+                            <iframe id="sandboxed-opaque" sandbox="allow-scripts" src="http://{{vendorAuthority}}/sandbox-probe"></iframe>
+                            <iframe id="same-origin-srcdoc" srcdoc="<!doctype html><script>'use strict';parent.postMessage({kind:'srcdoc',webviewType:typeof (window.chrome&&window.chrome.webview)},'*');</script>"></iframe>
+                            </body>
+                            </html>
+                            """;
+                    }
+                    else if (path.StartsWith("/oopif-probe", StringComparison.Ordinal))
+                    {
+                        body = """
+                            <!doctype html>
+                            <html><body><script>
+                            "use strict";
+                            window.addEventListener('message', (ev) => {
+                                if (ev.data && ev.data.cmd === 'router-ping') {
+                                    parent.postMessage({
+                                        kind: 'oopif-ack',
+                                        pingReceived: true,
+                                        webviewType: typeof (window.chrome && window.chrome.webview),
+                                        tz: Intl.DateTimeFormat().resolvedOptions().timeZone
+                                    }, '*');
+                                }
+                            });
+                            parent.postMessage({ kind: 'oopif-init' }, '*');
+                            </script></body></html>
+                            """;
+                    }
+                    else if (path.StartsWith("/sandbox-probe", StringComparison.Ordinal))
+                    {
+                        body = """
+                            <!doctype html>
+                            <html><body><script>
+                            "use strict";
+                            window.addEventListener('message', (ev) => {
+                                if (ev.data && ev.data.cmd === 'router-ping') {
+                                    parent.postMessage({
+                                        kind: 'sandbox-ack',
+                                        pingReceived: true,
+                                        origin: String(window.origin),
+                                        webviewType: typeof (window.chrome && window.chrome.webview),
+                                        tz: Intl.DateTimeFormat().resolvedOptions().timeZone
+                                    }, '*');
+                                }
+                            });
+                            parent.postMessage({ kind: 'sandbox-init' }, '*');
+                            </script></body></html>
+                            """;
                     }
                     else if (path.StartsWith("/tabs-parent", StringComparison.Ordinal))
                     {
@@ -2811,8 +3155,20 @@ internal static class WebView2HardeningAndRegionalQaTests
                     var bodyBytes = Encoding.UTF8.GetBytes(body);
                     var header = Encoding.ASCII.GetBytes(
                         $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nAccept-CH: Sec-CH-UA, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform, Sec-CH-UA-Platform-Version\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
-                    await stream.WriteAsync(header, cts.Token);
-                    await stream.WriteAsync(bodyBytes, cts.Token);
+                    var combinedResponse = new byte[header.Length + bodyBytes.Length];
+                    Buffer.BlockCopy(header, 0, combinedResponse, 0, header.Length);
+                    Buffer.BlockCopy(bodyBytes, 0, combinedResponse, header.Length, bodyBytes.Length);
+                    await stream.WriteAsync(combinedResponse, cts.Token);
+                    await stream.FlushAsync(cts.Token);
+                    try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    try
+                    {
+                        using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                        drainCts.CancelAfter(TimeSpan.FromMilliseconds(250));
+                        var drainBuf = new byte[64];
+                        while (await stream.ReadAsync(drainBuf, drainCts.Token) > 0) { }
+                    }
+                    catch { }
                 }
                 catch { }
             }
@@ -2999,8 +3355,20 @@ internal static class WebView2HardeningAndRegionalQaTests
                     var bodyBytes = Encoding.UTF8.GetBytes(body);
                     var header = Encoding.ASCII.GetBytes(
                         $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\n{extraHeaders}Content-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
-                    await stream.WriteAsync(header, cts.Token);
-                    await stream.WriteAsync(bodyBytes, cts.Token);
+                    var combinedResponse = new byte[header.Length + bodyBytes.Length];
+                    Buffer.BlockCopy(header, 0, combinedResponse, 0, header.Length);
+                    Buffer.BlockCopy(bodyBytes, 0, combinedResponse, header.Length, bodyBytes.Length);
+                    await stream.WriteAsync(combinedResponse, cts.Token);
+                    await stream.FlushAsync(cts.Token);
+                    try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    try
+                    {
+                        using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                        drainCts.CancelAfter(TimeSpan.FromMilliseconds(250));
+                        var drainBuf = new byte[64];
+                        while (await stream.ReadAsync(drainBuf, drainCts.Token) > 0) { }
+                    }
+                    catch { }
                 }
                 catch { }
             }
