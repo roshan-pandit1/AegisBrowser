@@ -70,12 +70,12 @@ public sealed partial class MainForm : Form
     public MainForm(string profile, string profilePath, string webView2UserDataFolder, ProfileLease lease, string webView2RuntimeVersion,
         bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null, QaRegionalSettings? qaSettings = null,
         string? profilesRoot = null, bool developerCliOverride = false, ProfileProxyStatus? initialProxyStatus = null,
-        DeviceFingerprintProfile? deviceFingerprint = null)
+        DeviceFingerprintProfile? deviceFingerprint = null, IProxyGeoResolver? startupGeoResolver = null, string? startupGeoEndpoint = null)
         : this(profile, profilePath, privacyLoadWarning: null, bookmarkLease: lease,
                webView2UserDataFolder: webView2UserDataFolder, webView2RuntimeVersion: webView2RuntimeVersion,
                compatibilityPreset: compatibilityPreset, developerGateway: developerGateway, qaSettings: qaSettings,
                profilesRoot: profilesRoot, developerCliOverride: developerCliOverride, initialProxyStatus: initialProxyStatus,
-               deviceFingerprint: deviceFingerprint)
+               deviceFingerprint: deviceFingerprint, startupGeoResolver: startupGeoResolver, startupGeoEndpoint: startupGeoEndpoint)
     {
     }
 
@@ -83,7 +83,7 @@ public sealed partial class MainForm : Form
         ProfileLease? bookmarkLease = null, string? webView2UserDataFolder = null, string? webView2RuntimeVersion = null,
         bool compatibilityPreset = false, LoopbackProxyGateway? developerGateway = null, QaRegionalSettings? qaSettings = null,
         string? profilesRoot = null, bool developerCliOverride = false, ProfileProxyStatus? initialProxyStatus = null,
-        DeviceFingerprintProfile? deviceFingerprint = null)
+        DeviceFingerprintProfile? deviceFingerprint = null, IProxyGeoResolver? startupGeoResolver = null, string? startupGeoEndpoint = null)
     {
         standardProfileDirectory = profilePath;
         if (profilePath is not null && bookmarkLease is not null)
@@ -123,6 +123,8 @@ public sealed partial class MainForm : Form
                 : ProfileProxyStatus.DeveloperCliOverride());
         standardQaSettings = qaSettings ?? new QaRegionalSettings();
         standardDeviceFingerprint = deviceFingerprint;
+        standardStartupGeoResolver = startupGeoResolver;
+        standardStartupGeoEndpoint = startupGeoEndpoint;
         privacyLoadBlocksTabs = privacyWarning is not null;
         privacy = new(configuration);
         letterboxingAtStartup = configuration.LetterboxWebContent;
@@ -428,6 +430,7 @@ public sealed partial class MainForm : Form
         Shown += (_, _) =>
         {
             WebView2WindowGeometry.ApplyScreenClamping(this, standardDeviceFingerprint);
+            StartStartupProxyPreflightIfNeeded();
             OpenInitialStandardTabsOnStartup();
         };
         FormClosing += (_, e) => OnStandardWebView2Closing(e);
@@ -561,9 +564,20 @@ public sealed partial class MainForm : Form
             address.Text = webViewTab?.Address ?? "";
         }
         var currentProxy = Volatile.Read(ref standardProxyStatus);
-        status.Text = currentProxy.IsFailClosed && currentProxy.ErrorMessage is { } proxyError
-            ? "Proxy error (fail-closed — traffic blocked): " + proxyError
-            : (tabs.SelectedTab?.Tag as string ?? "Ready");
+        var rawTag = tabs.SelectedTab?.Tag as string ?? "Ready";
+        var syncedSummary = Volatile.Read(ref lastSyncedRegionStatusNote);
+        if (currentProxy.IsFailClosed && currentProxy.ErrorMessage is { } proxyError)
+        {
+            status.Text = "Proxy error (fail-closed — traffic blocked): " + proxyError;
+        }
+        else if (!string.IsNullOrWhiteSpace(syncedSummary) && (rawTag == "Ready" || rawTag == "Loading…"))
+        {
+            status.Text = $"{rawTag} — {syncedSummary}";
+        }
+        else
+        {
+            status.Text = rawTag;
+        }
         back.Enabled = webViewTab?.CanGoBack == true;
         forward.Enabled = webViewTab?.CanGoForward == true;
         reload.Text = webViewTab?.IsLoading == true ? "Stop" : "Reload";

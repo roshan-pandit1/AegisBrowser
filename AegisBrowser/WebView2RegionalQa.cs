@@ -10,23 +10,31 @@ namespace AegisBrowser;
 public sealed class WebView2RegionalQa : IDisposable
 {
     private readonly CoreWebView2 webView;
-    private readonly QaRegionalSettings settings;
+    private QaRegionalSettings settings;
     private readonly DeviceFingerprintProfile? deviceFingerprint;
     private readonly int majorVersion;
+    private readonly string? liveBrowserVersion;
     private readonly string userAgent;
-    private readonly string? workerBootstrapPrelude;
+    private readonly bool sanitizeWebViewBrands;
+    private readonly bool hideWebViewMarkers;
+    private string? workerBootstrapPrelude;
     private readonly Action failed;
     private readonly Action<string, Exception>? diagnostic;
     private readonly CoreWebView2DevToolsProtocolEventReceiver receiver;
     private readonly CoreWebView2DevToolsProtocolEventReceiver? fetchReceiver;
     private readonly List<string> registeredDocumentScriptIds = [];
+    private bool autoAttachEnabled;
     private bool disposed;
+
+    public QaRegionalSettings CurrentSettings => settings;
 
     private WebView2RegionalQa(
         CoreWebView2 webView,
         QaRegionalSettings settings,
         DeviceFingerprintProfile? deviceFingerprint,
         string? runtimeVersion,
+        bool sanitizeWebViewBrands,
+        bool hideWebViewMarkers,
         Action failed,
         Action<string, Exception>? diagnostic)
     {
@@ -34,12 +42,14 @@ public sealed class WebView2RegionalQa : IDisposable
         this.webView = webView;
         this.settings = settings;
         this.deviceFingerprint = deviceFingerprint is { Enabled: true } ? deviceFingerprint : null;
+        this.sanitizeWebViewBrands = sanitizeWebViewBrands;
+        this.hideWebViewMarkers = hideWebViewMarkers;
         userAgent = webView.Settings.UserAgent;
-        var liveBrowserVersion = TryGetLiveEnvironmentVersion(webView);
-        majorVersion = DeviceFingerprintProfile.ResolveMajorVersion(
-            DeviceFingerprintProfile.TryParseMajorVersion(liveBrowserVersion, out _)
-                ? liveBrowserVersion
-                : (runtimeVersion ?? userAgent));
+        var envVersion = TryGetLiveEnvironmentVersion(webView);
+        liveBrowserVersion = DeviceFingerprintProfile.TryParseMajorVersion(envVersion, out _)
+            ? envVersion
+            : runtimeVersion;
+        majorVersion = DeviceFingerprintProfile.ResolveMajorVersion(liveBrowserVersion ?? userAgent);
         this.failed = failed;
         this.diagnostic = diagnostic;
 
@@ -127,9 +137,23 @@ public sealed class WebView2RegionalQa : IDisposable
         Action failed,
         Action<string, Exception>? diagnostic = null,
         DeviceFingerprintProfile? deviceFingerprint = null,
-        string? runtimeVersion = null)
+        string? runtimeVersion = null,
+        bool sanitizeWebViewBrands = false,
+        bool? hideWebViewMarkers = null)
     {
-        var qa = new WebView2RegionalQa(webView, settings, deviceFingerprint, runtimeVersion, failed, diagnostic);
+        bool effectiveHideMarkers;
+        try { effectiveHideMarkers = hideWebViewMarkers ?? !webView.Settings.IsWebMessageEnabled; }
+        catch { effectiveHideMarkers = hideWebViewMarkers ?? false; }
+
+        var qa = new WebView2RegionalQa(
+            webView,
+            settings,
+            deviceFingerprint,
+            runtimeVersion,
+            sanitizeWebViewBrands,
+            effectiveHideMarkers,
+            failed,
+            diagnostic);
         try
         {
             await QaCdpProtocol.ConfigureMainFrameAsync(
@@ -137,16 +161,30 @@ public sealed class WebView2RegionalQa : IDisposable
                 qa.SendAsync,
                 qa.userAgent,
                 qa.deviceFingerprint,
-                qa.majorVersion);
+                qa.majorVersion,
+                qa.sanitizeWebViewBrands,
+                qa.liveBrowserVersion);
+
+            if (effectiveHideMarkers)
+                await qa.InstallHideWebViewMarkersAsync();
+
+            qa.autoAttachEnabled = QaCdpProtocol.MainFrameOverrides(
+                settings,
+                qa.userAgent,
+                qa.deviceFingerprint,
+                qa.majorVersion,
+                qa.sanitizeWebViewBrands,
+                qa.liveBrowserVersion).Count > 0;
 
             if (settings.QaTimezoneId is not null ||
                 settings.QaLocale is not null ||
                 settings.QaAcceptLanguage is not null ||
-                qa.deviceFingerprint is not null)
+                qa.deviceFingerprint is not null ||
+                qa.sanitizeWebViewBrands)
             {
                 var observed = await webView.CallDevToolsProtocolMethodAsync(
                     "Runtime.evaluate",
-                    QaCdpProtocol.PreflightParameters(settings, qa.deviceFingerprint));
+                    QaCdpProtocol.PreflightParameters(settings, qa.deviceFingerprint, qa.sanitizeWebViewBrands));
                 if (!QaCdpProtocol.PreflightSucceeded(observed))
                     throw new InvalidOperationException("Profile regional or device isolation settings could not be verified in this runtime.");
             }
@@ -159,10 +197,69 @@ public sealed class WebView2RegionalQa : IDisposable
         }
     }
 
-    public async Task ReapplyMainFrameEmulationAsync()
+    private async Task InstallHideWebViewMarkersAsync()
+    {
+        var hideScript = DeviceFingerprintProtocol.BuildHideWebViewMarkersScript();
+        var scriptId = await webView.AddScriptToExecuteOnDocumentCreatedAsync(hideScript);
+        if (!string.IsNullOrEmpty(scriptId))
+            registeredDocumentScriptIds.Add(scriptId);
+        await webView.CallDevToolsProtocolMethodAsync(
+            "Runtime.evaluate",
+            DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(hideScript));
+    }
+
+    public async Task UpdateRegionalSettingsAsync(QaRegionalSettings updatedSettings)
+    {
+        ArgumentNullException.ThrowIfNull(updatedSettings);
+        updatedSettings.Validate();
+        if (disposed) return;
+
+        settings = updatedSettings;
+        if (deviceFingerprint is { UsesJsRealmHooks: true })
+        {
+            var voiceTags = QaCdpProtocol.ExtractVoiceLocaleTags(updatedSettings);
+            workerBootstrapPrelude = DeviceFingerprintProtocol.BuildWorkerBootstrapScript(deviceFingerprint, majorVersion, voiceTags);
+        }
+
+        await ApplyLiveMainFrameEmulationCoreAsync(forceResetTimezoneOnConflict: true);
+        if (!disposed && !autoAttachEnabled)
+        {
+            var calls = QaCdpProtocol.MainFrameOverrides(
+                settings,
+                userAgent,
+                deviceFingerprint,
+                majorVersion,
+                sanitizeWebViewBrands,
+                liveBrowserVersion);
+            if (calls.Count > 0)
+            {
+                try
+                {
+                    await webView.CallDevToolsProtocolMethodAsync("Target.setAutoAttach", QaCdpProtocol.AutoAttach);
+                    autoAttachEnabled = true;
+                }
+                catch (Exception ex)
+                {
+                    diagnostic?.Invoke("Target.setAutoAttach", ex);
+                }
+            }
+        }
+    }
+
+    public Task ReapplyMainFrameEmulationAsync() =>
+        ApplyLiveMainFrameEmulationCoreAsync(forceResetTimezoneOnConflict: false);
+
+    private async Task ApplyLiveMainFrameEmulationCoreAsync(bool forceResetTimezoneOnConflict)
     {
         if (disposed) return;
-        var calls = QaCdpProtocol.MainFrameOverrides(settings, userAgent, deviceFingerprint, majorVersion);
+        var currentSettings = settings;
+        var calls = QaCdpProtocol.MainFrameOverrides(
+            currentSettings,
+            userAgent,
+            deviceFingerprint,
+            majorVersion,
+            sanitizeWebViewBrands,
+            liveBrowserVersion);
         foreach (var (method, parameters) in calls)
         {
             if (method is "Page.addScriptToExecuteOnDocumentCreated" or "Fetch.enable")
@@ -174,15 +271,34 @@ public sealed class WebView2RegionalQa : IDisposable
             }
             catch
             {
-                // Emulation.setTimezoneOverride throws if already active in a shared renderer process;
-                // continue so browser-process device metrics and UA/hardware overrides still apply.
+                if (forceResetTimezoneOnConflict && method == "Emulation.setTimezoneOverride")
+                {
+                    try
+                    {
+                        await webView.CallDevToolsProtocolMethodAsync("Emulation.setTimezoneOverride", "{\"timezoneId\":\"\"}");
+                        await webView.CallDevToolsProtocolMethodAsync(method, parameters);
+                    }
+                    catch
+                    {
+                    }
+                }
             }
+        }
+        if (!disposed && hideWebViewMarkers)
+        {
+            try
+            {
+                await webView.CallDevToolsProtocolMethodAsync(
+                    "Runtime.evaluate",
+                    DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(DeviceFingerprintProtocol.BuildHideWebViewMarkersScript()));
+            }
+            catch { }
         }
         if (!disposed && deviceFingerprint is { UsesJsRealmHooks: true })
         {
             try
             {
-                var voiceTags = QaCdpProtocol.ExtractVoiceLocaleTags(settings);
+                var voiceTags = QaCdpProtocol.ExtractVoiceLocaleTags(currentSettings);
                 var currentDocScript = DeviceFingerprintProtocol.BuildWindowBootstrapScript(deviceFingerprint, majorVersion, voiceTags);
                 await webView.CallDevToolsProtocolMethodAsync(
                     "Runtime.evaluate",
@@ -253,7 +369,9 @@ public sealed class WebView2RegionalQa : IDisposable
                 SendAsync,
                 userAgent,
                 deviceFingerprint,
-                majorVersion);
+                majorVersion,
+                sanitizeWebViewBrands,
+                liveBrowserVersion);
         }
         catch (Exception ex)
         {

@@ -15,10 +15,24 @@ public static class DeviceFingerprintProtocol
     public static string? AppendBrowserArguments(
         string? baseArguments,
         DeviceFingerprintProfile? fingerprint,
-        string? runtimeVersionOrUserAgent = null)
+        string? runtimeVersionOrUserAgent = null,
+        bool sanitizeWebViewBrands = false)
     {
         if (fingerprint is not { Enabled: true })
-            return WebView2ParityPolicy.ConsolidateDisableFeatures(baseArguments);
+        {
+            if (!sanitizeWebViewBrands)
+                return WebView2ParityPolicy.ConsolidateDisableFeatures(baseArguments);
+
+            var hostMajor = DeviceFingerprintProfile.ResolveMajorVersion(runtimeVersionOrUserAgent);
+            var hostUa = BuildDefaultDesktopEdgeUserAgent(hostMajor);
+            var hostBlink = WebView2ParityPolicy.ConsolidateDisableBlinkFeatures(baseArguments, "AutomationControlled");
+            var hostConsolidated = WebView2ParityPolicy.ConsolidateDisableFeatures(hostBlink);
+            var hostParts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(hostConsolidated))
+                hostParts.Add(hostConsolidated);
+            hostParts.Add($"--user-agent=\"{hostUa}\"");
+            return string.Join(" ", hostParts);
+        }
 
         fingerprint.Validate();
         var major = DeviceFingerprintProfile.ResolveMajorVersion(runtimeVersionOrUserAgent);
@@ -39,6 +53,111 @@ public static class DeviceFingerprintProtocol
         return string.Join(" ", parts);
     }
 
+    public static string BuildDefaultDesktopEdgeUserAgent(int majorVersion) =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{majorVersion}.0.0.0 Safari/537.36 Edg/{majorVersion}.0.0.0");
+
+    public static string ResolveCleanFullVersion(int majorVersion, string? liveBrowserVersion)
+    {
+        if (!string.IsNullOrWhiteSpace(liveBrowserVersion))
+        {
+            var trimmed = liveBrowserVersion.Trim();
+            var parts = trimmed.Split('.');
+            if (parts.Length == 4 &&
+                parts.All(p => p.Length is >= 1 and <= 6 && p.All(char.IsAsciiDigit)) &&
+                int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var parsedMajor) &&
+                parsedMajor == majorVersion)
+            {
+                return trimmed;
+            }
+        }
+        return string.Create(CultureInfo.InvariantCulture, $"{majorVersion}.0.0.0");
+    }
+
+    public static string BuildCleanDesktopUserAgentOverrideJson(
+        int majorVersion,
+        string? liveBrowserVersion = null,
+        string? acceptLanguageTags = null)
+    {
+        var ua = BuildDefaultDesktopEdgeUserAgent(majorVersion);
+        var major = majorVersion.ToString(CultureInfo.InvariantCulture);
+        var fullVersion = ResolveCleanFullVersion(majorVersion, liveBrowserVersion);
+        var lowBrands = new[]
+        {
+            new { brand = "Not/A)Brand", version = "8" },
+            new { brand = "Chromium", version = major },
+            new { brand = "Microsoft Edge", version = major }
+        };
+        var fullBrands = new[]
+        {
+            new { brand = "Not/A)Brand", version = "8.0.0.0" },
+            new { brand = "Chromium", version = fullVersion },
+            new { brand = "Microsoft Edge", version = fullVersion }
+        };
+        var metadata = new
+        {
+            brands = lowBrands,
+            fullVersionList = fullBrands,
+            fullVersion,
+            platform = "Windows",
+            platformVersion = "15.0.0",
+            architecture = "x86",
+            model = "",
+            mobile = false,
+            bitness = "64",
+            wow64 = false
+        };
+
+        return acceptLanguageTags is not null
+            ? JsonSerializer.Serialize(new
+            {
+                userAgent = ua,
+                acceptLanguage = acceptLanguageTags,
+                platform = "Win32",
+                userAgentMetadata = metadata
+            })
+            : JsonSerializer.Serialize(new
+            {
+                userAgent = ua,
+                platform = "Win32",
+                userAgentMetadata = metadata
+            });
+    }
+
+    /// <summary>
+    /// Removes WebView2's embedded-host marker (window.chrome.webview) on external HTTP/HTTPS documents
+    /// and child frames without touching internal diagnostics or modifying standard JS prototypes.
+    /// </summary>
+    public static string BuildHideWebViewMarkersScript() =>
+        """
+        (() => {
+            "use strict";
+            try {
+                const loc = window.location;
+                const host = loc && typeof loc.hostname === 'string' ? loc.hostname.toLowerCase() : '';
+                if (host === 'aegis-diagnostics.invalid') return;
+                const ch = window.chrome;
+                if (!ch || (typeof ch !== 'object' && typeof ch !== 'function')) return;
+                if ('webview' in ch) {
+                    let deleted = false;
+                    try { deleted = delete ch.webview; } catch {}
+                    if (!deleted && 'webview' in ch) {
+                        try {
+                            Object.defineProperty(ch, 'webview', {
+                                value: undefined,
+                                writable: false,
+                                enumerable: false,
+                                configurable: true
+                            });
+                            delete ch.webview;
+                        } catch {}
+                    }
+                }
+            } catch {}
+        })();
+        """;
+
     public static string BuildAutomationOverrideJson() => "{\"enabled\":false}";
 
     public static string BuildHardwareConcurrencyOverrideJson(DeviceFingerprintProfile fingerprint) =>
@@ -49,7 +168,7 @@ public static class DeviceFingerprintProtocol
         {
             width = 0,
             height = 0,
-            deviceScaleFactor = fingerprint.DeviceScaleFactor,
+            deviceScaleFactor = fingerprint.UsesJsRealmHooks ? fingerprint.DeviceScaleFactor : 0.0,
             mobile = false,
             screenWidth = fingerprint.ScreenWidth,
             screenHeight = fingerprint.ScreenHeight,
@@ -952,6 +1071,31 @@ public static class DeviceFingerprintProtocol
             patchCanvasAndWebGl(g, tk, dynamicFonts);
         }
 
+        function scrubEmbeddedWebViewMarker(g) {
+            try {
+                const loc = g.location;
+                const host = loc && typeof loc.hostname === 'string' ? loc.hostname.toLowerCase() : '';
+                if (host === 'aegis-diagnostics.invalid') return;
+                const ch = g.chrome;
+                if (!ch || (typeof ch !== 'object' && typeof ch !== 'function')) return;
+                if ('webview' in ch) {
+                    let deleted = false;
+                    try { deleted = delete ch.webview; } catch {}
+                    if (!deleted && 'webview' in ch) {
+                        try {
+                            g.Object.defineProperty(ch, 'webview', {
+                                value: undefined,
+                                writable: false,
+                                enumerable: false,
+                                configurable: true
+                            });
+                            delete ch.webview;
+                        } catch {}
+                    }
+                }
+            } catch {}
+        }
+
         function installWindowRealm(g) {
             if (!g || (typeof g !== 'object' && typeof g !== 'function')) return;
             try {
@@ -960,6 +1104,7 @@ public static class DeviceFingerprintProtocol
             } catch {
                 return;
             }
+            scrubEmbeddedWebViewMarker(g);
             if (isRealmAlreadyPatched(g)) return;
             wsAdd.call(patchedRealms, g);
             const tk = createRealmToolkit(g);

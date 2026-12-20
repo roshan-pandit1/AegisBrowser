@@ -400,7 +400,6 @@ public static class DeviceFingerprintGenerator
         var hwIdx = slotHint is int h ? Math.Abs(h) % HardwarePresets.Length : (int)(HashSlot("hardware") % (uint)HardwarePresets.Length);
         var osIdx = slotHint is int o ? Math.Abs(o) % OsPresets.Length : (int)(HashSlot("os") % (uint)OsPresets.Length);
         var gpuIdx = slotHint is int g ? Math.Abs(g) % GpuPresets.Length : (int)(HashSlot("gpu") % (uint)GpuPresets.Length);
-        var brandIsChrome = slotHint is int b ? (Math.Abs(b) % 2 == 1) : ((HashSlot("brand") & 1u) == 1u);
 
         var screen = ScreenPresets[screenIdx];
         var hw = HardwarePresets[hwIdx];
@@ -409,9 +408,7 @@ public static class DeviceFingerprintGenerator
         var grease = GreasePresets[(int)(HashSlot("grease") % (uint)GreasePresets.Length)];
 
         var taskbar = os.IsWindows11 ? screen.TaskbarWin11 : screen.TaskbarWin10;
-        var buildNumber = brandIsChrome
-            ? 6998 + (int)(HashSlot("chrome-build") % 90u)
-            : 4350 + (int)(HashSlot("edge-build") % 60u);
+        var buildNumber = 4350 + (int)(HashSlot("edge-build") % 60u);
         var patchNumber = 25 + (int)(HashSlot("patch") % 120u);
         var brandOrder = (int)(HashSlot("brand-order") % 3u);
 
@@ -459,7 +456,7 @@ public static class DeviceFingerprintGenerator
             PlatformVersion = os.PlatformVersion,
             Architecture = "x86",
             Bitness = "64",
-            BrowserBrandName = brandIsChrome ? "Google Chrome" : "Microsoft Edge",
+            BrowserBrandName = "Microsoft Edge",
             BrowserBuildNumber = buildNumber,
             BrowserPatchNumber = patchNumber,
             GreaseBrand = grease.Brand,
@@ -535,19 +532,14 @@ public static class DeviceFingerprintGenerator
         var gpuIdx = PickIndex(GpuPresets.Length, "gpu", i =>
             usedGpus.Contains(GpuPresets[i].Renderer));
 
-        var osBrandComboCount = OsPresets.Length * 2;
-        var osBrandIdx = PickIndex(osBrandComboCount, "os-brand", i =>
-        {
-            var osCandidate = OsPresets[i % OsPresets.Length];
-            var brandCandidate = (i / OsPresets.Length) == 1 ? "Google Chrome" : "Microsoft Edge";
-            return usedOsBrand.Contains((osCandidate.PlatformVersion, brandCandidate));
-        });
+        var osIdx = PickIndex(OsPresets.Length, "os-brand", i =>
+            usedOsBrand.Contains((OsPresets[i].PlatformVersion, "Microsoft Edge")));
 
         var screen = ScreenPresets[screenIdx];
         var hw = HardwarePresets[hwIdx];
         var gpu = GpuPresets[gpuIdx];
-        var os = OsPresets[osBrandIdx % OsPresets.Length];
-        var brandName = (osBrandIdx / OsPresets.Length) == 1 ? "Google Chrome" : "Microsoft Edge";
+        var os = OsPresets[osIdx];
+        const string brandName = "Microsoft Edge";
         var grease = GreasePresets[(int)(BitConverter.ToUInt32(HMACSHA256.HashData(seedBytes, "grease"u8), 0) % (uint)GreasePresets.Length)];
         var taskbar = os.IsWindows11 ? screen.TaskbarWin11 : screen.TaskbarWin10;
 
@@ -555,7 +547,7 @@ public static class DeviceFingerprintGenerator
         if (avoidPrevious is not null)
             usedPatches.Add((avoidPrevious.BrowserBuildNumber, avoidPrevious.BrowserPatchNumber));
 
-        var buildBase = brandName == "Google Chrome" ? 6998 : 4350;
+        const int buildBase = 4350;
         var buildNumber = buildBase + (int)(BitConverter.ToUInt32(HMACSHA256.HashData(seedBytes, "build"u8), 0) % 75u);
         var patchNumber = 20 + (int)(BitConverter.ToUInt32(HMACSHA256.HashData(seedBytes, "patch"u8), 0) % 140u);
         while (usedPatches.Contains((buildNumber, patchNumber)))

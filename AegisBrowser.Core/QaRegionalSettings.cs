@@ -7,11 +7,14 @@ namespace AegisBrowser.Core;
 /// <summary>Optional regional overrides for a profile's QA session.</summary>
 public sealed record QaRegionalSettings
 {
+    public const double DefaultSyncedAccuracyMeters = 5000.0;
+
     public string? QaTimezoneId { get; init; }
     public string? QaLocale { get; init; }
     public string? QaAcceptLanguage { get; init; }
     public double? QaLatitude { get; init; }
     public double? QaLongitude { get; init; }
+    public double? QaAccuracyMeters { get; init; }
 
     public bool HasOverrides =>
         QaTimezoneId is not null || QaLocale is not null || QaAcceptLanguage is not null ||
@@ -33,7 +36,8 @@ public sealed record QaRegionalSettings
             (overrides.QaLocale is not null && !string.Equals(overrides.QaLocale, QaLocale, StringComparison.OrdinalIgnoreCase)
                 ? null : QaAcceptLanguage),
         QaLatitude = overrides.QaLatitude ?? QaLatitude,
-        QaLongitude = overrides.QaLongitude ?? QaLongitude
+        QaLongitude = overrides.QaLongitude ?? QaLongitude,
+        QaAccuracyMeters = overrides.QaAccuracyMeters ?? QaAccuracyMeters
     };
 
     public void Validate()
@@ -58,6 +62,8 @@ public sealed record QaRegionalSettings
             (QaLatitude is double lat && (!double.IsFinite(lat) || lat is < -90 or > 90)) ||
             (QaLongitude is double lon && (!double.IsFinite(lon) || lon is < -180 or > 180)))
             throw new ArgumentException("Enter both latitude (-90 to 90) and longitude (-180 to 180).");
+        if (QaAccuracyMeters is double acc && (!double.IsFinite(acc) || acc is <= 0 or > 1_000_000))
+            throw new ArgumentException("Enter a valid geolocation accuracy (1 to 1000000 meters).");
     }
 }
 

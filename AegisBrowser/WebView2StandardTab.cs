@@ -21,7 +21,7 @@ internal sealed class WebView2StandardTab : IDisposable
     private readonly Func<string?>? getUpstreamProxyError;
     private readonly Action? onNavigationCompletedProxyRefresh;
     private readonly PrivacyConfiguration startupConfiguration;
-    private readonly QaRegionalSettings qaSettings;
+    private QaRegionalSettings qaSettings;
     private readonly DeviceFingerprintProfile? deviceFingerprint;
     private readonly Action<string> reportStatus;
     private readonly Action<string> onCommittedUrl;
@@ -30,6 +30,9 @@ internal sealed class WebView2StandardTab : IDisposable
     private readonly Func<Keys, bool> dispatchShortcut;
     private readonly Func<CoreWebView2Environment, string?, Task<WebView2StandardTab?>>? openNewWindowAsTabAsync;
     private readonly Action? requestCloseTab;
+    private readonly Func<Task>? awaitBeforeExternalNavigationAsync;
+    private readonly Func<QaRegionalSettings>? getLatestQaSettings;
+    private readonly SemaphoreSlim regionalQaGate = new(1, 1);
     private readonly WebView2 control = new();
     private readonly Guid historyTabId = Guid.NewGuid();
     private readonly List<WebView2PopupWindow> popups = [];
@@ -83,7 +86,9 @@ internal sealed class WebView2StandardTab : IDisposable
         Action? onNavigationCompletedProxyRefresh = null,
         Func<CoreWebView2Environment, string?, Task<WebView2StandardTab?>>? openNewWindowAsTabAsync = null,
         Action? requestCloseTab = null,
-        string? adoptedTargetUri = null)
+        string? adoptedTargetUri = null,
+        Func<Task>? awaitBeforeExternalNavigationAsync = null,
+        Func<QaRegionalSettings>? getLatestQaSettings = null)
     {
         this.ownerForm = ownerForm;
         this.page = page;
@@ -109,6 +114,8 @@ internal sealed class WebView2StandardTab : IDisposable
         this.dispatchShortcut = dispatchShortcut;
         this.openNewWindowAsTabAsync = openNewWindowAsTabAsync;
         this.requestCloseTab = requestCloseTab;
+        this.awaitBeforeExternalNavigationAsync = awaitBeforeExternalNavigationAsync;
+        this.getLatestQaSettings = getLatestQaSettings;
 
         if (adoptedTargetUri is not null)
         {
@@ -260,7 +267,13 @@ internal sealed class WebView2StandardTab : IDisposable
         var webView = control.CoreWebView2;
         controller = ControllerField?.GetValue(control) as CoreWebView2Controller;
         ConfigureSettingsAndPolicies(webView);
-        if (QaCdpProtocol.MainFrameOverrides(qaSettings, deviceFingerprint: deviceFingerprint).Count != 0)
+        await regionalQaGate.WaitAsync();
+        try
+        {
+            if (closing || disposed || control.IsDisposed)
+                return;
+            if (getLatestQaSettings is not null)
+                qaSettings = getLatestQaSettings();
             regionalQa = await WebView2RegionalQa.ConfigureAsync(
                 webView,
                 qaSettings,
@@ -270,15 +283,20 @@ internal sealed class WebView2StandardTab : IDisposable
                     Dispose();
                 },
                 deviceFingerprint: deviceFingerprint,
-                runtimeVersion: runtimeVersion);
+                runtimeVersion: runtimeVersion,
+                sanitizeWebViewBrands: true,
+                hideWebViewMarkers: true);
+        }
+        finally
+        {
+            regionalQaGate.Release();
+        }
         if (closing || disposed || control.IsDisposed)
         {
             regionalQa?.Dispose();
             regionalQa = null;
             return;
         }
-        await webView.AddScriptToExecuteOnDocumentCreatedAsync("(() => { try { if (window.chrome && 'webview' in window.chrome) { delete window.chrome.webview; } } catch {} })();");
-        if (closing || disposed || control.IsDisposed) return;
         core = webView;
         if (letterboxing) ResizeLetterbox();
 
@@ -286,6 +304,22 @@ internal sealed class WebView2StandardTab : IDisposable
         pendingInitialUrl = "";
         if (!string.IsNullOrEmpty(initial))
             Navigate(initial);
+    }
+
+    internal async Task UpdateRegionalSettingsAsync(QaRegionalSettings updatedSettings)
+    {
+        ArgumentNullException.ThrowIfNull(updatedSettings);
+        await regionalQaGate.WaitAsync();
+        try
+        {
+            qaSettings = updatedSettings;
+            if (!closing && !disposed && regionalQa is not null)
+                await regionalQa.UpdateRegionalSettingsAsync(updatedSettings);
+        }
+        finally
+        {
+            regionalQaGate.Release();
+        }
     }
 
     internal void RefreshPrivacyConfiguration()
@@ -318,6 +352,34 @@ internal sealed class WebView2StandardTab : IDisposable
             onNavigationStateChanged();
             return;
         }
+        if (!WebView2ParityPolicy.IsDiagnosticsUrl(url) &&
+            !string.Equals(url, "about:blank", StringComparison.OrdinalIgnoreCase) &&
+            awaitBeforeExternalNavigationAsync is { } preflightGate)
+        {
+            var gateTask = preflightGate();
+            if (!gateTask.IsCompleted)
+            {
+                displayedAddress = url;
+                isLoading = true;
+                onNavigationStateChanged();
+                _ = NavigateAfterPreflightAsync(url, gateTask);
+                return;
+            }
+        }
+        NavigateCore(url);
+    }
+
+    private async Task NavigateAfterPreflightAsync(string url, Task gateTask)
+    {
+        try { await gateTask; }
+        catch { }
+        if (closing || disposed || core is null) return;
+        NavigateCore(url);
+    }
+
+    private void NavigateCore(string url)
+    {
+        if (closing || disposed || core is null) return;
         nextNavigationIsReload = false;
         if (WebView2ParityPolicy.IsDiagnosticsUrl(url))
             pendingDiagnosticsMainFrame = true;
@@ -1016,22 +1078,26 @@ internal sealed class WebView2PopupWindow : Form
 
         var webView = control.CoreWebView2;
         Core = webView;
-        if (QaCdpProtocol.MainFrameOverrides(qaSettings).Count != 0)
-            regionalQa = await WebView2RegionalQa.ConfigureAsync(webView, qaSettings, () =>
+        webView.Settings.AreDevToolsEnabled = true;
+        webView.Settings.AreHostObjectsAllowed = false;
+        webView.Settings.IsWebMessageEnabled = false;
+        regionalQa = await WebView2RegionalQa.ConfigureAsync(
+            webView,
+            qaSettings,
+            () =>
             {
                 reportStatus("Regional QA override failed; the popup was closed.");
                 Close();
-            });
+            },
+            runtimeVersion: runtimeVersion,
+            sanitizeWebViewBrands: true,
+            hideWebViewMarkers: true);
         if (closing || IsDisposed || control.IsDisposed)
         {
             regionalQa?.Dispose();
             regionalQa = null;
             return;
         }
-        webView.Settings.AreDevToolsEnabled = true;
-        webView.Settings.AreHostObjectsAllowed = false;
-        webView.Settings.IsWebMessageEnabled = false;
-        await webView.AddScriptToExecuteOnDocumentCreatedAsync("(() => { try { if (window.chrome && 'webview' in window.chrome) { delete window.chrome.webview; } } catch {} })();");
         webView.Settings.AreDefaultScriptDialogsEnabled = true;
         webView.Settings.AreBrowserAcceleratorKeysEnabled = false;
         webView.Settings.IsStatusBarEnabled = false;

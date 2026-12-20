@@ -603,4 +603,74 @@ finally
         Directory.Delete(chromeStoreRoot, true);
 }
 
+// Embedded WebView2 marker hiding, clean desktop brand strings, and full proxy geolocation sync (lat/lon + ~5000m accuracy) checks.
+var generatedEdgeFp = DeviceFingerprintGenerator.CreateUnique([], enabled: true, mode: FingerprintIsolationMode.CdpOnlyClean);
+Check(generatedEdgeFp.BrowserBrandName == "Microsoft Edge");
+var generatedUa = generatedEdgeFp.BuildUserAgent(159);
+var generatedLowBrands = generatedEdgeFp.BuildLowEntropyBrands(159);
+var generatedFullBrands = generatedEdgeFp.BuildFullVersionBrands(159);
+Check(!generatedUa.Contains("WebView2", StringComparison.OrdinalIgnoreCase) &&
+      !generatedUa.Contains("AegisBrowser", StringComparison.OrdinalIgnoreCase) &&
+      generatedLowBrands.All(b => !b.Brand.Contains("WebView2", StringComparison.OrdinalIgnoreCase) && !b.Brand.Contains("AegisBrowser", StringComparison.OrdinalIgnoreCase)) &&
+      generatedFullBrands.All(b => !b.Brand.Contains("WebView2", StringComparison.OrdinalIgnoreCase) && !b.Brand.Contains("AegisBrowser", StringComparison.OrdinalIgnoreCase)));
+
+var cleanHostUaOverride = DeviceFingerprintProtocol.BuildCleanDesktopUserAgentOverrideJson(159, "159.0.4402.55", "en-US,en");
+Check(!cleanHostUaOverride.Contains("WebView2", StringComparison.OrdinalIgnoreCase) &&
+      !cleanHostUaOverride.Contains("AegisBrowser", StringComparison.OrdinalIgnoreCase) &&
+      cleanHostUaOverride.Contains("\"Microsoft Edge\"", StringComparison.Ordinal) &&
+      cleanHostUaOverride.Contains("\"Chromium\"", StringComparison.Ordinal) &&
+      cleanHostUaOverride.Contains("159.0.4402.55", StringComparison.Ordinal));
+
+var sanitizedOffArgs = DeviceFingerprintProtocol.AppendBrowserArguments(proxiedBaseArgs, fpOff, "159.0.4402.55", sanitizeWebViewBrands: true) ?? "";
+Check(sanitizedOffArgs.Contains("--disable-blink-features=AutomationControlled", StringComparison.Ordinal) &&
+      sanitizedOffArgs.Contains("Edg/159.0.0.0", StringComparison.Ordinal) &&
+      !sanitizedOffArgs.Contains("WebView2", StringComparison.OrdinalIgnoreCase) &&
+      !sanitizedOffArgs.Contains("AegisBrowser", StringComparison.OrdinalIgnoreCase));
+
+var hideMarkersScript = DeviceFingerprintProtocol.BuildHideWebViewMarkersScript();
+Check(hideMarkersScript.Contains("aegis-diagnostics.invalid", StringComparison.Ordinal) &&
+      hideMarkersScript.Contains("delete ch.webview", StringComparison.Ordinal));
+
+var usGeoPayload = "{\"ip\":\"198.51.100.210\",\"success\":true,\"country_code\":\"US\",\"city\":\"Los Angeles\",\"latitude\":34.0522,\"longitude\":-118.2437,\"timezone\":{\"id\":\"America/Los_Angeles\"}}"u8;
+Check(ProxyGeoMapper.TryParseGeoResponse(usGeoPayload, out var parsedUsIp, out var parsedUsCc, out var parsedUsQa, out var geoErr) &&
+      string.IsNullOrEmpty(geoErr) &&
+      parsedUsIp == "198.51.100.210" &&
+      parsedUsCc == "US" &&
+      parsedUsQa is
+      {
+          QaTimezoneId: "America/Los_Angeles",
+          QaLocale: "en-US",
+          QaAcceptLanguage: "en-US,en;q=0.9",
+          QaLatitude: 34.0522,
+          QaLongitude: -118.2437,
+          QaAccuracyMeters: 5000.0
+      });
+
+var geoPersistDir = Path.Combine(Path.GetTempPath(), "aegis-geo-coords-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(geoPersistDir);
+try
+{
+    var qaStore = new QaRegionalSettingsStore(geoPersistDir);
+    qaStore.Save(parsedUsQa!);
+    var reloadedUsQa = qaStore.Load();
+    Check(reloadedUsQa.QaLatitude == 34.0522 &&
+          reloadedUsQa.QaLongitude == -118.2437 &&
+          reloadedUsQa.QaAccuracyMeters == 5000.0);
+
+    var syncedCdpCalls = QaCdpProtocol.MainFrameOverrides(reloadedUsQa, sanitizeWebViewBrands: true, majorVersion: 159, liveBrowserVersion: "159.0.4402.55");
+    var geoOverrideCall = syncedCdpCalls.Single(c => c.Method == "Emulation.setGeolocationOverride");
+    using var geoDoc = System.Text.Json.JsonDocument.Parse(geoOverrideCall.Parameters);
+    Check(Math.Abs(geoDoc.RootElement.GetProperty("latitude").GetDouble() - 34.0522) < 0.0001 &&
+          Math.Abs(geoDoc.RootElement.GetProperty("longitude").GetDouble() - (-118.2437)) < 0.0001 &&
+          geoDoc.RootElement.GetProperty("accuracy").GetInt32() == 5000);
+
+    Check(!ProxyGeoMapper.NeedsRegionalSyncUpdate(reloadedUsQa, parsedUsQa!, "US"));
+    Check(ProxyGeoMapper.NeedsRegionalSyncUpdate(new QaRegionalSettings { QaTimezoneId = "Europe/Belgrade", QaLocale = "sr-RS", QaAcceptLanguage = "sr-RS,sr;q=0.9" }, parsedUsQa!, "US"));
+}
+finally
+{
+    if (Directory.Exists(geoPersistDir))
+        Directory.Delete(geoPersistDir, true);
+}
+
 Console.WriteLine($"PROXY_STATE_CHECKS={count}");

@@ -191,8 +191,22 @@ internal sealed class ProfileEditorForm : Form
                     throw new ArgumentException("Enter coordinates as decimal numbers.");
                 return result;
             }
-            var regional = new QaRegionalSettings { QaTimezoneId = Optional(qaTimezone.Text), QaLocale = Optional(qaLocale.Text),
-                QaAcceptLanguage = Optional(qaLanguage.Text), QaLatitude = Coordinate(qaLatitude.Text), QaLongitude = Coordinate(qaLongitude.Text) };
+            var latVal = Coordinate(qaLatitude.Text);
+            var lonVal = Coordinate(qaLongitude.Text);
+            var preservedAcc = (latVal.HasValue && lonVal.HasValue &&
+                                latVal == originalRegional.QaLatitude &&
+                                lonVal == originalRegional.QaLongitude)
+                ? originalRegional.QaAccuracyMeters
+                : null;
+            var regional = new QaRegionalSettings
+            {
+                QaTimezoneId = Optional(qaTimezone.Text),
+                QaLocale = Optional(qaLocale.Text),
+                QaAcceptLanguage = Optional(qaLanguage.Text),
+                QaLatitude = latVal,
+                QaLongitude = lonVal,
+                QaAccuracyMeters = preservedAcc
+            };
             regional.Validate();
             var saved = await Task.Run(() => original is null
                 ? dashboard.CreateWithRegionalSettings(

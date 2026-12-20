@@ -1007,8 +1007,13 @@ internal sealed class ProxySettingsForm : Form
             {
                 onRegionalSettingsSynced?.Invoke(synced);
                 SyncedRegionalSettings = synced;
+                var coordsNote = synced.QaLatitude is double lat && synced.QaLongitude is double lon
+                    ? string.Create(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        $" \u2022 {lat:0.####}, {lon:0.####} (\u00b1{synced.QaAccuracyMeters ?? QaRegionalSettings.DefaultSyncedAccuracyMeters:0}m)")
+                    : "";
                 var ipNote = geoResult.ReportedIp is { Length: > 0 } ip ? $" (IP {ip})" : "";
-                testResult.Text = $"Synced region: {synced.QaTimezoneId} \u2022 {synced.QaLocale} \u2022 {synced.QaAcceptLanguage}{ipNote}";
+                testResult.Text = $"Synced region: {synced.QaTimezoneId} \u2022 {synced.QaLocale} \u2022 {synced.QaAcceptLanguage}{coordsNote}{ipNote}";
             }
             else
             {

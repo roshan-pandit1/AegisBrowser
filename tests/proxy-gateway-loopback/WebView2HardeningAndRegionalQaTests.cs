@@ -25,6 +25,7 @@ internal static class WebView2HardeningAndRegionalQaTests
             await RunPerProfileStorageAndCredentialIsolationTestsAsync(check);
             await RunInWindowTabbedPopupAndShortcutTestsAsync(check);
             await RunChromeFeaturesAndFocusedWebViewShortcutsTestsAsync(check);
+            await RunEmbeddedMarkerHidingAndStartupProxyGeoGuardTestsAsync(check);
         });
     }
 
@@ -601,8 +602,11 @@ internal static class WebView2HardeningAndRegionalQaTests
                   !string.IsNullOrWhiteSpace(persistedQa.QaLocale) &&
                   persistedQa.QaLocale.StartsWith("sr", StringComparison.OrdinalIgnoreCase) &&
                   !string.IsNullOrWhiteSpace(persistedQa.QaAcceptLanguage) &&
-                  persistedQa.QaAcceptLanguage.StartsWith(persistedQa.QaLocale, StringComparison.OrdinalIgnoreCase),
-                $"Sync Region from Proxy queries geolocation through the configured proxy and populates Regional QA timezone, locale, and Accept-Language ({persistedQa.QaTimezoneId}, {persistedQa.QaLocale}, {persistedQa.QaAcceptLanguage})");
+                  persistedQa.QaAcceptLanguage.StartsWith(persistedQa.QaLocale, StringComparison.OrdinalIgnoreCase) &&
+                  persistedQa.QaLatitude is double syncedLat && Math.Abs(syncedLat - 44.7866) < 0.0001 &&
+                  persistedQa.QaLongitude is double syncedLon && Math.Abs(syncedLon - 20.4489) < 0.0001 &&
+                  persistedQa.QaAccuracyMeters == 5000.0,
+                $"Sync Region from Proxy queries geolocation through the configured proxy and populates Regional QA timezone, locale, Accept-Language, coordinates, and ~5000m accuracy ({persistedQa.QaTimezoneId}, {persistedQa.QaLocale}, {persistedQa.QaLatitude}, {persistedQa.QaLongitude}, ±{persistedQa.QaAccuracyMeters}m)");
 
             dialog.Close();
         }
@@ -1680,6 +1684,451 @@ internal static class WebView2HardeningAndRegionalQaTests
         }
     }
 
+    private static async Task RunEmbeddedMarkerHidingAndStartupProxyGeoGuardTestsAsync(Action<bool, string> check)
+    {
+        using var origin = new ProbeHttpServer();
+        using var publicSocks = new MultiHostSocks5hServer(new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["public-audit.qa.invalid"] = origin.Port
+        });
+        using var usHttpProxy = new HostnameCapturingHttpProxyServer(origin.Port, allowLoopbackTarget: true);
+        using var auth407Proxy = new Always407HttpProxyServer();
+
+        var liveVer = WebView2RegionalQa.TryGetAvailableBrowserVersion() ?? "Evergreen";
+        var expectedMajor = DeviceFingerprintProfile.ResolveMajorVersion(liveVer);
+        var expectedMajorStr = expectedMajor.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var profilesRoot = CreateTempDir("aegis-wv2-markers-geosync-");
+
+        try
+        {
+            var profileRepo = new ProfileRepository(profilesRoot);
+            var proxyRepo = new ProxyRepository(profilesRoot);
+            var vault = new ProxyCredentialVault(profilesRoot);
+            var proxyEditor = new ProxyConfigurationEditor(profilesRoot, proxyRepo, vault);
+
+            // 1. Embedded-browser marker hiding & brand audit on public HTTP origin + secure loopback origin
+            //    even when FingerprintIsolationMode is Off (where native WebView2 would otherwise expose "Microsoft Edge WebView2" & chrome.webview).
+            var offProfile = profileRepo.Create("markers-off-profile");
+            var offFp = profileRepo.SetDeviceFingerprintMode(offProfile, FingerprintIsolationMode.Off);
+            var offPath = BrowserPolicy.ProfilePath(profilesRoot, offProfile.Slug);
+            await using (var gateway1 = LoopbackProxyGateway.StartStandardProfile())
+            {
+                gateway1.SwitchToUpstream(ProxyProtocol.Socks5, publicSocks.Endpoint);
+                using var lease1 = new ProfileLease(offPath);
+                var wvFolder1 = WebView2StandardProfile.PrepareUserDataFolder(profilesRoot, offProfile.Slug, lease1);
+                var form1 = new MainForm(
+                    profile: offProfile.Slug,
+                    profilePath: offPath,
+                    webView2UserDataFolder: wvFolder1,
+                    lease: lease1,
+                    webView2RuntimeVersion: liveVer,
+                    compatibilityPreset: true,
+                    developerGateway: gateway1,
+                    profilesRoot: profilesRoot,
+                    initialProxyStatus: ProfileProxyStatus.ActiveUpstream(ProxyProtocol.Socks5, "127.0.0.1", publicSocks.Endpoint.Port),
+                    deviceFingerprint: offFp)
+                {
+                    ShowInTaskbar = false,
+                    StartPosition = WinForms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-32000, -32000)
+                };
+
+                try
+                {
+                    form1.Show();
+                    await WaitForConditionAsync(
+                        () => form1.StandardTabCountForTests == 1 &&
+                              form1.GetStandardTabCoreForTests(0) is not null &&
+                              form1.GetStandardTabTitleForTests(0).Contains("Local diagnostics", StringComparison.OrdinalIgnoreCase),
+                        TimeSpan.FromSeconds(15),
+                        "MainForm diagnostics startup in FingerprintIsolationMode.Off");
+
+                    var core1 = form1.GetStandardTabCoreForTests(0)!;
+                    var diagText = await EvalStringAsync(core1, "document.getElementById('engine-state')?.textContent || ''");
+                    check(diagText.Contains("\"profile\": \"markers-off-profile\"", StringComparison.Ordinal),
+                        "internal aegis-diagnostics.invalid page continues rendering cleanly with WebView2 marker hiding active");
+
+                    // Public HTTP origin check through SOCKS5h proxy:
+                    var pubNavDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    void OnPubNav(object? s, CoreWebView2NavigationCompletedEventArgs e)
+                    {
+                        if (!e.IsSuccess && e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+                        core1.NavigationCompleted -= OnPubNav;
+                        pubNavDone.TrySetResult(e.IsSuccess);
+                    }
+                    core1.NavigationCompleted += OnPubNav;
+                    form1.SubmitAddress($"http://public-audit.qa.invalid:{origin.Port}/chrome-focus-host");
+                    check(await pubNavDone.Task.WaitAsync(TimeSpan.FromSeconds(12)),
+                        "public HTTP page loads through SOCKS5h proxy for embedded-marker audit");
+
+                    var publicMarkerObs = await EvalAsyncScriptAsync(core1, """
+                        (async () => {
+                            const net = await fetch('/headers-echo').then(r => r.json());
+                            const iframeWin = document.getElementById('child-iframe')?.contentWindow;
+                            const blankFrame = document.createElement('iframe');
+                            document.body.appendChild(blankFrame);
+                            const blankWin = blankFrame.contentWindow;
+                            return {
+                                webviewType: typeof window.chrome?.webview,
+                                webviewInChrome: !!(window.chrome && ('webview' in window.chrome)),
+                                iframeWebviewType: iframeWin ? typeof iframeWin.chrome?.webview : 'undefined',
+                                blankWebviewType: blankWin ? typeof blankWin.chrome?.webview : 'undefined',
+                                jsUa: navigator.userAgent,
+                                httpUa: net.ua
+                            };
+                        })()
+                        """);
+
+                    check(publicMarkerObs.GetProperty("webviewType").GetString() == "undefined" &&
+                          !publicMarkerObs.GetProperty("webviewInChrome").GetBoolean() &&
+                          publicMarkerObs.GetProperty("iframeWebviewType").GetString() == "undefined" &&
+                          publicMarkerObs.GetProperty("blankWebviewType").GetString() == "undefined",
+                        "typeof window.chrome?.webview === 'undefined' across public HTTP pages and child iframes");
+
+                    // Secure-context [SecureContext] check for Client Hints brands & Sec-CH-UA / Sec-CH-UA-Full-Version-List headers:
+                    gateway1.SwitchToDirect();
+                    var secNavDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    void OnSecNav(object? s, CoreWebView2NavigationCompletedEventArgs e)
+                    {
+                        if (!e.IsSuccess && e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+                        core1.NavigationCompleted -= OnSecNav;
+                        secNavDone.TrySetResult(e.IsSuccess);
+                    }
+                    core1.NavigationCompleted += OnSecNav;
+                    form1.SubmitAddress($"http://127.0.0.1:{origin.Port}/echo-page");
+                    check(await secNavDone.Task.WaitAsync(TimeSpan.FromSeconds(12)),
+                        "secure-context page loads with Accept-CH for full Client Hints header audit");
+
+                    var brandAuditObs = await EvalAsyncScriptAsync(core1, """
+                        (async () => {
+                            const net = await fetch('/headers-echo').then(r => r.json());
+                            const brands = navigator.userAgentData ? navigator.userAgentData.brands : [];
+                            const he = navigator.userAgentData
+                                ? await navigator.userAgentData.getHighEntropyValues(['fullVersionList'])
+                                : { fullVersionList: [] };
+                            return {
+                                webviewType: typeof window.chrome?.webview,
+                                jsUa: navigator.userAgent,
+                                httpUa: net.ua,
+                                secChUa: net.secChUa,
+                                secChUaFull: net.secChUaFull,
+                                brands: brands.map(b => b.brand + ':' + b.version).join('|'),
+                                fullBrands: (he.fullVersionList || []).map(b => b.brand + ':' + b.version).join('|')
+                            };
+                        })()
+                        """);
+
+                    var jsUa = brandAuditObs.GetProperty("jsUa").GetString() ?? "";
+                    var httpUa = brandAuditObs.GetProperty("httpUa").GetString() ?? "";
+                    var secChUa = brandAuditObs.GetProperty("secChUa").GetString() ?? "";
+                    var secChUaFull = brandAuditObs.GetProperty("secChUaFull").GetString() ?? "";
+                    var lowBrandsText = brandAuditObs.GetProperty("brands").GetString() ?? "";
+                    var fullBrandsText = brandAuditObs.GetProperty("fullBrands").GetString() ?? "";
+                    var combinedBrandSurface = string.Join(" || ", [jsUa, httpUa, secChUa, secChUaFull, lowBrandsText, fullBrandsText]);
+
+                    check(brandAuditObs.GetProperty("webviewType").GetString() == "undefined" &&
+                          !combinedBrandSurface.Contains("WebView2", StringComparison.OrdinalIgnoreCase) &&
+                          !combinedBrandSurface.Contains("AegisBrowser", StringComparison.OrdinalIgnoreCase) &&
+                          lowBrandsText.Contains($"Chromium:{expectedMajorStr}", StringComparison.Ordinal) &&
+                          lowBrandsText.Contains($"Microsoft Edge:{expectedMajorStr}", StringComparison.Ordinal) &&
+                          fullBrandsText.Contains($"Chromium:{expectedMajorStr}.", StringComparison.Ordinal) &&
+                          fullBrandsText.Contains($"Microsoft Edge:{expectedMajorStr}.", StringComparison.Ordinal) &&
+                          secChUa.Contains($"\"Chromium\";v=\"{expectedMajorStr}\"", StringComparison.Ordinal) &&
+                          secChUa.Contains($"\"Microsoft Edge\";v=\"{expectedMajorStr}\"", StringComparison.Ordinal),
+                        $"User-Agent, Sec-CH-UA, Sec-CH-UA-Full-Version-List, and navigator.userAgentData.brands contain zero WebView2 or AegisBrowser tokens and advertise standard desktop Chromium/Microsoft Edge v{expectedMajorStr} (brands={lowBrandsText})");
+                }
+                finally
+                {
+                    await CloseMainFormCleanlyAsync(form1);
+                }
+            }
+
+            // 2. Automatic Startup Proxy Geo-Sync + Emulation.setGeolocationOverride US City Alignment:
+            //    Seed profile with stale Europe/Belgrade settings, configure saved US NYC proxy, and verify MainForm
+            //    automatically updates timezone, locale, Accept-Language, and geolocation (lat/lon + 5000m accuracy) on launch!
+            var usSyncProfile = profileRepo.Create("auto-us-geosync");
+            var usSyncPath = BrowserPolicy.ProfilePath(profilesRoot, usSyncProfile.Slug);
+            new QaRegionalSettingsStore(usSyncPath).Save(new QaRegionalSettings
+            {
+                QaTimezoneId = "Europe/Belgrade",
+                QaLocale = "sr-RS",
+                QaAcceptLanguage = "sr-RS,sr;q=0.9",
+                QaLatitude = 44.7866,
+                QaLongitude = 20.4489
+            });
+            var savedUsProxy = proxyEditor.Save(
+                usSyncProfile,
+                new ProxyDraft(ProxyProtocol.Http, "127.0.0.1", usHttpProxy.Endpoint.Port, false, null, "US NYC Exit", true),
+                0,
+                null).Configuration;
+
+            await using (var gateway2 = LoopbackProxyGateway.StartStandardProfile())
+            {
+                var initialUsStatus = await gateway2.ApplyProfileProxyAsync(savedUsProxy, usSyncProfile.Id, vault);
+                using var lease2 = new ProfileLease(usSyncPath);
+                var wvFolder2 = WebView2StandardProfile.PrepareUserDataFolder(profilesRoot, usSyncProfile.Slug, lease2);
+                var tester2 = new ProxyTransportTester(TimeSpan.FromSeconds(5));
+                var cleanFp2 = profileRepo.SetDeviceFingerprintMode(usSyncProfile, FingerprintIsolationMode.CdpOnlyClean);
+
+                var form2 = new MainForm(
+                    profile: usSyncProfile.Slug,
+                    profilePath: usSyncPath,
+                    webView2UserDataFolder: wvFolder2,
+                    lease: lease2,
+                    webView2RuntimeVersion: liveVer,
+                    compatibilityPreset: true,
+                    developerGateway: gateway2,
+                    qaSettings: new QaRegionalSettingsStore(usSyncPath).Load(),
+                    profilesRoot: profilesRoot,
+                    initialProxyStatus: initialUsStatus,
+                    deviceFingerprint: cleanFp2,
+                    startupGeoResolver: tester2,
+                    startupGeoEndpoint: $"http://127.0.0.1:{origin.Port}/geo-us-nyc")
+                {
+                    ShowInTaskbar = false,
+                    StartPosition = WinForms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-32000, -32000)
+                };
+
+                try
+                {
+                    form2.Show();
+                    var startSw = System.Diagnostics.Stopwatch.StartNew();
+                    while (startSw.Elapsed < TimeSpan.FromSeconds(15))
+                    {
+                        if (form2.StandardTabCountForTests == 1 &&
+                            form2.GetStandardTabCoreForTests(0) is not null &&
+                            form2.GetStandardTabTitleForTests(0).Contains("Local diagnostics", StringComparison.OrdinalIgnoreCase))
+                        {
+                            break;
+                        }
+                        if (form2.LastTabInitializationExceptionForTests is { } initErr)
+                            throw new InvalidOperationException($"US proxied MainForm tab init threw: {initErr}");
+                        await Task.Delay(25);
+                    }
+                    await WaitForConditionAsync(
+                        () => form2.StandardTabCountForTests == 1 &&
+                              form2.GetStandardTabCoreForTests(0) is not null &&
+                              form2.GetStandardTabTitleForTests(0).Contains("Local diagnostics", StringComparison.OrdinalIgnoreCase),
+                        TimeSpan.FromSeconds(2),
+                        $"US proxied MainForm startup (status={form2.StatusBarTextForTests}, proxy={form2.ProxyStatusBarLabelForTests})");
+                    await form2.WaitForStartupProxyPreflightForTestsAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+                    var autoPersistedQa = new QaRegionalSettingsStore(usSyncPath).Load();
+                    check(autoPersistedQa.QaTimezoneId == "America/New_York" &&
+                          autoPersistedQa.QaLocale == "en-US" &&
+                          autoPersistedQa.QaAcceptLanguage == "en-US,en;q=0.9" &&
+                          autoPersistedQa.QaLatitude is double nyLat && Math.Abs(nyLat - 40.7128) < 0.0001 &&
+                          autoPersistedQa.QaLongitude is double nyLon && Math.Abs(nyLon - (-74.0060)) < 0.0001 &&
+                          autoPersistedQa.QaAccuracyMeters == 5000.0 &&
+                          form2.StatusBarTextForTests.Contains("America/New_York", StringComparison.Ordinal) &&
+                          form2.ProxyStatusBarLabelForTests.Contains("America/New_York", StringComparison.Ordinal),
+                        $"startup proxy geo-sync automatically detects stale Europe/Belgrade vs US proxy exit, persists America/New_York + en-US + (40.7128, -74.0060 ±5000m), and surfaces synced region in MainForm status bar ({form2.StatusBarTextForTests})");
+
+                    var core2 = form2.GetStandardTabCoreForTests(0)!;
+
+                    // Verify proxied public origin navigation first, then [SecureContext] loopback navigation for navigator.geolocation.
+                    var usProxiedNavDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    void OnUsProxiedNav(object? s, CoreWebView2NavigationCompletedEventArgs e)
+                    {
+                        if (!e.IsSuccess && e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+                        core2.NavigationCompleted -= OnUsProxiedNav;
+                        usProxiedNavDone.TrySetResult(e.IsSuccess);
+                    }
+                    core2.NavigationCompleted += OnUsProxiedNav;
+                    form2.SubmitAddress($"http://us-city.qa.invalid:{origin.Port}/echo-page");
+                    check(await usProxiedNavDone.Task.WaitAsync(TimeSpan.FromSeconds(12)),
+                        "proxied navigation to us-city.qa.invalid succeeds after automatic startup geo-sync");
+                    var proxiedTz = await EvalStringAsync(core2, "Intl.DateTimeFormat().resolvedOptions().timeZone");
+                    check(proxiedTz == "America/New_York",
+                        "first proxied page navigation immediately observes auto-synced America/New_York timezone");
+
+                    gateway2.SwitchToDirect();
+                    form2.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.T);
+                    await WaitForConditionAsync(
+                        () => form2.StandardTabCountForTests == 2 &&
+                              form2.GetStandardTabCoreForTests(1) is not null &&
+                              form2.GetStandardTabTitleForTests(1).Contains("Local diagnostics", StringComparison.OrdinalIgnoreCase),
+                        TimeSpan.FromSeconds(12),
+                        "second tab initialization with auto-synced US Regional QA");
+
+                    var core2Geo = form2.GetStandardTabCoreForTests(1)!;
+                    core2Geo.PermissionRequested += (_, e) =>
+                    {
+                        if (e.PermissionKind == CoreWebView2PermissionKind.Geolocation)
+                        {
+                            e.State = CoreWebView2PermissionState.Allow;
+                            e.SavesInProfile = false;
+                            e.Handled = true;
+                        }
+                    };
+                    var nyLoopbackNavDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    void OnNyLoopbackNav(object? s, CoreWebView2NavigationCompletedEventArgs e)
+                    {
+                        if (!e.IsSuccess && e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
+                        core2Geo.NavigationCompleted -= OnNyLoopbackNav;
+                        nyLoopbackNavDone.TrySetResult(e.IsSuccess);
+                    }
+                    core2Geo.NavigationCompleted += OnNyLoopbackNav;
+                    form2.SubmitAddress($"http://127.0.0.1:{origin.Port}/echo-page");
+                    check(await nyLoopbackNavDone.Task.WaitAsync(TimeSpan.FromSeconds(12)),
+                        "top-level user navigation to loopback [SecureContext] test origin succeeds for geolocation verification");
+
+                    var nyPageObs = await EvalAsyncScriptAsync(core2Geo, """
+                        (async () => {
+                            const net = await fetch('/headers-echo').then(r => r.json());
+                            const geo = await new Promise((resolve, reject) => {
+                                navigator.geolocation.getCurrentPosition(
+                                    p => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy }),
+                                    err => reject(new Error(err.message)),
+                                    { timeout: 5000 }
+                                );
+                            });
+                            return {
+                                tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                                janOffset: new Date('2026-01-15T12:00:00Z').getTimezoneOffset(),
+                                julOffset: new Date('2026-07-15T12:00:00Z').getTimezoneOffset(),
+                                lang: navigator.language,
+                                acceptLang: net.acceptLanguage,
+                                lat: geo.lat,
+                                lon: geo.lon,
+                                acc: geo.acc
+                            };
+                        })()
+                        """);
+
+                    check(nyPageObs.GetProperty("tz").GetString() == "America/New_York" &&
+                          nyPageObs.GetProperty("janOffset").GetInt32() == 300 &&
+                          nyPageObs.GetProperty("julOffset").GetInt32() == 240 &&
+                          string.Equals(nyPageObs.GetProperty("lang").GetString(), "en-US", StringComparison.OrdinalIgnoreCase) &&
+                          (nyPageObs.GetProperty("acceptLang").GetString() ?? "").StartsWith("en-US,en;q=0.9", StringComparison.OrdinalIgnoreCase) &&
+                          Math.Abs(nyPageObs.GetProperty("lat").GetDouble() - 40.7128) < 0.0001 &&
+                          Math.Abs(nyPageObs.GetProperty("lon").GetDouble() - (-74.0060)) < 0.0001 &&
+                          Math.Abs(nyPageObs.GetProperty("acc").GetDouble() - 5000.0) < 0.1,
+                        "Emulation.setGeolocationOverride aligns navigator.geolocation (40.7128, -74.0060, accuracy 5000m), Intl timezone (America/New_York), Date.getTimezoneOffset() (300/240), and navigator.language (en-US) with US proxy exit");
+                }
+                finally
+                {
+                    await CloseMainFormCleanlyAsync(form2);
+                }
+            }
+
+            // 3. Pre-Flight Proxy Guard on HTTP 407 authentication failure:
+            //    Verify MainForm immediately fail-closes LoopbackProxyGateway, blocks leaks, and surfaces HTTP 407 warning in status bar.
+            var badAuthProfile = profileRepo.Create("preflight-407-guard");
+            var badAuthPath = BrowserPolicy.ProfilePath(profilesRoot, badAuthProfile.Slug);
+            var savedBadProxy = proxyEditor.Save(
+                badAuthProfile,
+                new ProxyDraft(ProxyProtocol.Http, "127.0.0.1", auth407Proxy.Port, true, Guid.NewGuid(), "Bad Auth Proxy", true),
+                0,
+                new ProxyCredentials("wrong-user", "wrong-pass")).Configuration;
+
+            await using (var gateway3 = LoopbackProxyGateway.StartStandardProfile())
+            {
+                var initial407Status = await gateway3.ApplyProfileProxyAsync(savedBadProxy, badAuthProfile.Id, vault);
+                using var lease3 = new ProfileLease(badAuthPath);
+                var wvFolder3 = WebView2StandardProfile.PrepareUserDataFolder(profilesRoot, badAuthProfile.Slug, lease3);
+                var tester3 = new ProxyTransportTester(TimeSpan.FromSeconds(5));
+
+                var form3 = new MainForm(
+                    profile: badAuthProfile.Slug,
+                    profilePath: badAuthPath,
+                    webView2UserDataFolder: wvFolder3,
+                    lease: lease3,
+                    webView2RuntimeVersion: liveVer,
+                    compatibilityPreset: true,
+                    developerGateway: gateway3,
+                    profilesRoot: profilesRoot,
+                    initialProxyStatus: initial407Status,
+                    startupGeoResolver: tester3,
+                    startupGeoEndpoint: $"http://127.0.0.1:{origin.Port}/geo-us-nyc")
+                {
+                    ShowInTaskbar = false,
+                    StartPosition = WinForms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-32000, -32000)
+                };
+
+                try
+                {
+                    var hitsBefore407 = origin.RequestCount;
+                    form3.Show();
+                    await WaitForConditionAsync(
+                        () => form3.StandardTabCountForTests == 1 && form3.GetStandardTabCoreForTests(0) is not null,
+                        TimeSpan.FromSeconds(15),
+                        "407-guarded MainForm startup");
+                    await form3.WaitForStartupProxyPreflightForTestsAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                    await WaitForConditionAsync(
+                        () => form3.CurrentStandardProxyStatusForTests.IsFailClosed &&
+                              form3.StatusBarTextForTests.Contains("407", StringComparison.Ordinal),
+                        TimeSpan.FromSeconds(8),
+                        "HTTP 407 fail-closed status bar warning");
+
+                    check(form3.CurrentStandardProxyStatusForTests.IsFailClosed &&
+                          gateway3.CurrentMode == GatewayRoutingMode.FailClosed &&
+                          form3.StatusBarTextForTests.Contains("407", StringComparison.Ordinal) &&
+                          form3.ProxyStatusBarLabelForTests.Contains("fail-closed", StringComparison.OrdinalIgnoreCase) &&
+                          origin.RequestCount == hitsBefore407,
+                        $"startup pre-flight proxy guard catches HTTP 407 authentication failure, enters fail-closed mode with zero leaked origin requests, and surfaces warning in status bar ({form3.StatusBarTextForTests})");
+                }
+                finally
+                {
+                    await CloseMainFormCleanlyAsync(form3);
+                }
+            }
+        }
+        finally
+        {
+            await DeleteTempDirSafeAsync(profilesRoot);
+        }
+    }
+
+    private sealed class Always407HttpProxyServer : IDisposable
+    {
+        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource cts = new();
+        public int Port { get; }
+
+        public Always407HttpProxyServer()
+        {
+            listener.Start();
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            _ = AcceptLoopAsync();
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    var client = await listener.AcceptTcpClientAsync(cts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        using (client)
+                        {
+                            try
+                            {
+                                var s = client.GetStream();
+                                _ = await ReadHttpHeaderBytesAsync(s, cts.Token);
+                                const string resp = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"AegisTest\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                await s.WriteAsync(Encoding.ASCII.GetBytes(resp), cts.Token);
+                            }
+                            catch { }
+                        }
+                    });
+                }
+            }
+            catch { }
+        }
+
+        public void Dispose()
+        {
+            cts.Cancel();
+            listener.Stop();
+            cts.Dispose();
+        }
+    }
+
     private static WinForms.Button FindButtonByText(WinForms.Control root, string text)
     {
         foreach (WinForms.Control child in root.Controls)
@@ -2137,6 +2586,9 @@ internal static class WebView2HardeningAndRegionalQaTests
                     var secChUaHeader = lines.Skip(1)
                         .FirstOrDefault(l => l.StartsWith("Sec-CH-UA:", StringComparison.OrdinalIgnoreCase))
                         ?["Sec-CH-UA:".Length..].Trim() ?? "";
+                    var secChUaFullHeader = lines.Skip(1)
+                        .FirstOrDefault(l => l.StartsWith("Sec-CH-UA-Full-Version-List:", StringComparison.OrdinalIgnoreCase))
+                        ?["Sec-CH-UA-Full-Version-List:".Length..].Trim() ?? "";
 
                     var contentType = "text/html; charset=utf-8";
                     string body;
@@ -2213,7 +2665,19 @@ internal static class WebView2HardeningAndRegionalQaTests
                     else if (path.StartsWith("/headers-echo", StringComparison.Ordinal))
                     {
                         contentType = "application/json; charset=utf-8";
-                        body = JsonSerializer.Serialize(new { ok = true, ua = uaHeader, secChUa = secChUaHeader, acceptLanguage = acceptLang });
+                        body = JsonSerializer.Serialize(new
+                        {
+                            ok = true,
+                            ua = uaHeader,
+                            secChUa = secChUaHeader,
+                            secChUaFull = secChUaFullHeader,
+                            acceptLanguage = acceptLang
+                        });
+                    }
+                    else if (path.StartsWith("/geo-us-nyc", StringComparison.Ordinal))
+                    {
+                        contentType = "application/json; charset=utf-8";
+                        body = "{\"ip\":\"198.51.100.210\",\"success\":true,\"country_code\":\"US\",\"city\":\"New York\",\"latitude\":40.7128,\"longitude\":-74.0060,\"timezone\":{\"id\":\"America/New_York\"}}";
                     }
                     else if (path.StartsWith("/geo-json", StringComparison.Ordinal))
                     {
@@ -2346,7 +2810,7 @@ internal static class WebView2HardeningAndRegionalQaTests
 
                     var bodyBytes = Encoding.UTF8.GetBytes(body);
                     var header = Encoding.ASCII.GetBytes(
-                        $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
+                        $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nAccept-CH: Sec-CH-UA, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform, Sec-CH-UA-Platform-Version\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
                     await stream.WriteAsync(header, cts.Token);
                     await stream.WriteAsync(bodyBytes, cts.Token);
                 }

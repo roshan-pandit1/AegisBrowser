@@ -55,11 +55,15 @@ public static class QaCdpProtocol
     }
 
     /// <summary>Check effective Intl, navigator language, and optional device fingerprint defaults in the initialized main-frame realm.</summary>
-    public static string PreflightParameters(QaRegionalSettings settings, DeviceFingerprintProfile? deviceFingerprint = null)
+    public static string PreflightParameters(
+        QaRegionalSettings settings,
+        DeviceFingerprintProfile? deviceFingerprint = null,
+        bool sanitizeWebViewBrands = false)
     {
         var cleanTags = ExtractAcceptLanguageTags(settings);
         var primaryLanguage = cleanTags?.Split(',')[0];
         var activeDevice = deviceFingerprint is { Enabled: true } ? deviceFingerprint : null;
+        var checkCleanBrands = sanitizeWebViewBrands || activeDevice is not null;
         var expected = JsonSerializer.Serialize(new
         {
             locale = settings.QaLocale,
@@ -67,11 +71,15 @@ public static class QaCdpProtocol
             language = primaryLanguage,
             hc = activeDevice?.HardwareConcurrency,
             sw = activeDevice?.ScreenWidth,
-            sh = activeDevice?.ScreenHeight
+            sh = activeDevice?.ScreenHeight,
+            cleanBrands = checkCleanBrands
         });
         var expression = "(()=>{const expected=" + expected + ";const actual=Intl.DateTimeFormat().resolvedOptions();" +
             "const langs=Array.isArray(navigator.languages)?navigator.languages:[];" +
-            "return (expected.locale===null||Intl.getCanonicalLocales(actual.locale)[0]===Intl.getCanonicalLocales(expected.locale)[0])" +
+            "const ua=String(navigator.userAgent||'');" +
+            "const brandsOk=!expected.cleanBrands||(!ua.includes('WebView2')&&!ua.includes('AegisBrowser')&&(!navigator.userAgentData||navigator.userAgentData.brands.every(b=>!String(b.brand||'').includes('WebView2')&&!String(b.brand||'').includes('AegisBrowser'))));" +
+            "const localeOk=expected.locale===null||(()=>{const a=Intl.getCanonicalLocales(actual.locale)[0];const e=Intl.getCanonicalLocales(expected.locale)[0];return a===e||a.split('-')[0]===e.split('-')[0];})();" +
+            "return brandsOk&&localeOk" +
             "&&(expected.timezone===null||actual.timeZone===Intl.DateTimeFormat('en',{timeZone:expected.timezone}).resolvedOptions().timeZone)" +
             "&&(expected.language===null||(Intl.getCanonicalLocales(navigator.language)[0]===Intl.getCanonicalLocales(expected.language)[0]&&langs.every(l=>typeof l==='string'&&!l.includes(';'))))" +
             "&&(expected.hc===null||navigator.hardwareConcurrency===expected.hc)" +
@@ -108,7 +116,9 @@ public static class QaCdpProtocol
         QaRegionalSettings settings,
         string? userAgent = null,
         DeviceFingerprintProfile? deviceFingerprint = null,
-        int? majorVersion = null)
+        int? majorVersion = null,
+        bool sanitizeWebViewBrands = false,
+        string? liveBrowserVersion = null)
     {
         var calls = RegionalOverrides(settings).ToList();
         var cleanTags = ExtractAcceptLanguageTags(settings);
@@ -117,19 +127,26 @@ public static class QaCdpProtocol
         if (activeFp is not null)
         {
             activeFp.Validate();
-            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(userAgent);
+            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(liveBrowserVersion ?? userAgent);
             calls.Add(("Emulation.setAutomationOverride", DeviceFingerprintProtocol.BuildAutomationOverrideJson()));
             calls.Add(("Emulation.setDeviceMetricsOverride", DeviceFingerprintProtocol.BuildDeviceMetricsOverrideJson(activeFp)));
             calls.Add(("Emulation.setHardwareConcurrencyOverride", DeviceFingerprintProtocol.BuildHardwareConcurrencyOverrideJson(activeFp)));
             calls.Add(("Emulation.setUserAgentOverride", DeviceFingerprintProtocol.BuildUserAgentOverrideJson(activeFp, major, cleanTags)));
         }
-        else if (!string.IsNullOrWhiteSpace(userAgent) && cleanTags is not null)
+        else if (sanitizeWebViewBrands || (!string.IsNullOrWhiteSpace(userAgent) && cleanTags is not null))
         {
-            calls.Add(("Emulation.setUserAgentOverride", JsonSerializer.Serialize(new { userAgent, acceptLanguage = cleanTags })));
+            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(liveBrowserVersion ?? userAgent);
+            calls.Add(("Emulation.setUserAgentOverride", DeviceFingerprintProtocol.BuildCleanDesktopUserAgentOverrideJson(major, liveBrowserVersion, cleanTags)));
         }
 
         if (settings.QaLatitude is double latitude && settings.QaLongitude is double longitude)
-            calls.Add(("Emulation.setGeolocationOverride", JsonSerializer.Serialize(new { latitude, longitude, accuracy = 1 })));
+        {
+            var accuracy = settings.QaAccuracyMeters is double acc && double.IsFinite(acc) && acc > 0 ? acc : 1.0;
+            object geoParams = accuracy == Math.Truncate(accuracy) && accuracy <= int.MaxValue
+                ? new { latitude, longitude, accuracy = (int)accuracy }
+                : new { latitude, longitude, accuracy };
+            calls.Add(("Emulation.setGeolocationOverride", JsonSerializer.Serialize(geoParams)));
+        }
         var language = settings.QaAcceptLanguage ?? settings.QaLocale;
         if (language is not null)
         {
@@ -139,7 +156,7 @@ public static class QaCdpProtocol
 
         if (activeFp is { UsesJsRealmHooks: true })
         {
-            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(userAgent);
+            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(liveBrowserVersion ?? userAgent);
             var voiceTags = ExtractVoiceLocaleTags(settings);
             calls.Add(("Page.addScriptToExecuteOnDocumentCreated", DeviceFingerprintProtocol.BuildAddScriptParametersJson(activeFp, major, voiceTags)));
             calls.Add(("Fetch.enable", DeviceFingerprintProtocol.FetchEnableWorkerScripts));
@@ -152,7 +169,9 @@ public static class QaCdpProtocol
         QaRegionalSettings settings,
         string? userAgent = null,
         DeviceFingerprintProfile? deviceFingerprint = null,
-        int? majorVersion = null)
+        int? majorVersion = null,
+        bool sanitizeWebViewBrands = false,
+        string? liveBrowserVersion = null)
     {
         var calls = new List<(string, string)>();
         var cleanTags = ExtractAcceptLanguageTags(settings);
@@ -164,13 +183,14 @@ public static class QaCdpProtocol
         if (activeFp is not null)
         {
             activeFp.Validate();
-            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(userAgent);
+            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(liveBrowserVersion ?? userAgent);
             calls.Add(("Emulation.setUserAgentOverride", DeviceFingerprintProtocol.BuildUserAgentOverrideJson(activeFp, major, cleanTags)));
             calls.Add(("Emulation.setHardwareConcurrencyOverride", DeviceFingerprintProtocol.BuildHardwareConcurrencyOverrideJson(activeFp)));
         }
-        else if (!string.IsNullOrWhiteSpace(userAgent) && cleanTags is not null)
+        else if (sanitizeWebViewBrands || (!string.IsNullOrWhiteSpace(userAgent) && cleanTags is not null))
         {
-            calls.Add(("Emulation.setUserAgentOverride", JsonSerializer.Serialize(new { userAgent, acceptLanguage = cleanTags })));
+            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(liveBrowserVersion ?? userAgent);
+            calls.Add(("Emulation.setUserAgentOverride", DeviceFingerprintProtocol.BuildCleanDesktopUserAgentOverrideJson(major, liveBrowserVersion, cleanTags)));
         }
 
         var language = settings.QaAcceptLanguage ?? settings.QaLocale;
@@ -182,7 +202,7 @@ public static class QaCdpProtocol
 
         if (activeFp is { UsesJsRealmHooks: true })
         {
-            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(userAgent);
+            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(liveBrowserVersion ?? userAgent);
             var voiceTags = ExtractVoiceLocaleTags(settings);
             var workerScript = DeviceFingerprintProtocol.BuildWorkerBootstrapScript(activeFp, major, voiceTags);
             calls.Add(("Runtime.evaluate", DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(workerScript)));
@@ -196,14 +216,16 @@ public static class QaCdpProtocol
         Func<string?, string, string, Task> send,
         string? userAgent = null,
         DeviceFingerprintProfile? deviceFingerprint = null,
-        int? majorVersion = null)
+        int? majorVersion = null,
+        bool sanitizeWebViewBrands = false,
+        string? liveBrowserVersion = null)
     {
-        var calls = MainFrameOverrides(settings, userAgent, deviceFingerprint, majorVersion);
+        var calls = MainFrameOverrides(settings, userAgent, deviceFingerprint, majorVersion, sanitizeWebViewBrands, liveBrowserVersion);
         foreach (var (method, parameters) in calls)
             await send(null, method, parameters);
         if (deviceFingerprint is { UsesJsRealmHooks: true })
         {
-            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(userAgent);
+            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(liveBrowserVersion ?? userAgent);
             var voiceTags = ExtractVoiceLocaleTags(settings);
             var currentDocScript = DeviceFingerprintProtocol.BuildWindowBootstrapScript(deviceFingerprint, major, voiceTags);
             await send(null, "Runtime.evaluate", DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(currentDocScript));
@@ -220,7 +242,9 @@ public static class QaCdpProtocol
         Func<string?, string, string, Task> send,
         string? userAgent = null,
         DeviceFingerprintProfile? deviceFingerprint = null,
-        int? majorVersion = null)
+        int? majorVersion = null,
+        bool sanitizeWebViewBrands = false,
+        string? liveBrowserVersion = null)
     {
         if (string.IsNullOrWhiteSpace(sessionId)) throw new InvalidDataException("Missing attached target session.");
         // A pre-existing worker has already executed and cannot satisfy the
@@ -243,15 +267,15 @@ public static class QaCdpProtocol
 
         var isWorker = targetType is "worker" or "shared_worker";
         var overrides = isWorker
-            ? WorkerOverrides(settings, userAgent, deviceFingerprint, majorVersion)
-            : MainFrameOverrides(settings, userAgent, deviceFingerprint, majorVersion);
+            ? WorkerOverrides(settings, userAgent, deviceFingerprint, majorVersion, sanitizeWebViewBrands, liveBrowserVersion)
+            : MainFrameOverrides(settings, userAgent, deviceFingerprint, majorVersion, sanitizeWebViewBrands, liveBrowserVersion);
 
         foreach (var (method, parameters) in overrides)
             await send(sessionId, method, parameters);
 
         if (!isWorker && deviceFingerprint is { UsesJsRealmHooks: true })
         {
-            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(userAgent);
+            var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(liveBrowserVersion ?? userAgent);
             var voiceTags = ExtractVoiceLocaleTags(settings);
             var frameScript = DeviceFingerprintProtocol.BuildWindowBootstrapScript(deviceFingerprint, major, voiceTags);
             await send(sessionId, "Runtime.evaluate", DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(frameScript));

@@ -28,8 +28,14 @@ public sealed partial class MainForm
     private readonly bool standardDeveloperCliOverride;
     private ProfileProxyStatus standardProxyStatus = ProfileProxyStatus.BrowserDefaults();
     private ProxySettingsForm? proxyWindow;
-    private readonly QaRegionalSettings standardQaSettings = new();
+    private QaRegionalSettings standardQaSettings = new();
     private readonly DeviceFingerprintProfile? standardDeviceFingerprint;
+    private readonly IProxyGeoResolver? standardStartupGeoResolver;
+    private readonly string? standardStartupGeoEndpoint;
+    private CancellationTokenSource? startupProxyPreflightCts;
+    private Task? startupProxyPreflightTask;
+    private string? lastSyncedRegionStatusNote;
+    private string? lastSyncedRegionShortBadge;
     private static readonly SemaphoreSlim StandardEnvironmentCreationGate = new(1, 1);
 
     private WebView2StandardTab? StandardWebViewCurrent =>
@@ -43,22 +49,30 @@ public sealed partial class MainForm
 
     private async Task<CoreWebView2Environment> CreateStandardEnvironmentCoreAsync()
     {
+        if (startupProxyPreflightTask is { IsCompleted: false } preflight)
+        {
+            try { await Task.WhenAny(preflight, Task.Delay(TimeSpan.FromSeconds(4))); }
+            catch { }
+        }
+
+        var currentQa = Volatile.Read(ref standardQaSettings);
         var liveRuntimeVersion = DeviceFingerprintProfile.TryParseMajorVersion(standardWebViewVersion, out _)
             ? standardWebViewVersion
             : WebView2RuntimeProbe.CheckInstalledEvergreenRuntime().Version;
         var languageArgs = QaCdpProtocol.AppendBrowserLanguageArguments(
             WebView2ParityPolicy.BuildBrowserArguments(standardStartupConfiguration, standardDeveloperGateway?.Endpoint.Port),
-            standardQaSettings);
+            currentQa);
         var arguments = DeviceFingerprintProtocol.AppendBrowserArguments(
             languageArgs,
             standardDeviceFingerprint,
-            liveRuntimeVersion);
+            liveRuntimeVersion,
+            sanitizeWebViewBrands: true);
         var options = new CoreWebView2EnvironmentOptions
         {
             AdditionalBrowserArguments = arguments,
             EnableTrackingPrevention = WebView2ParityPolicy.TrackingPreventionEnabled(standardStartupConfiguration)
         };
-        if (standardQaSettings.QaLocale is { } language) options.Language = language;
+        if (currentQa.QaLocale is { } language) options.Language = language;
         var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         standardBrowserExited = exited;
         // TZ is process-wide. Serialize our environment creations and restore
@@ -69,7 +83,7 @@ public sealed partial class MainForm
         var previousTimeZone = Environment.GetEnvironmentVariable("TZ");
         try
         {
-            if (standardQaSettings.QaTimezoneId is { } zone)
+            if (currentQa.QaTimezoneId is { } zone)
                 Environment.SetEnvironmentVariable("TZ", zone);
             environment = await CoreWebView2Environment.CreateAsync(null, standardWebViewFolder!, options);
         }
@@ -100,7 +114,7 @@ public sealed partial class MainForm
         {
             if (page.IsDisposed) return;
             page.Tag = message;
-            if (tabs.SelectedTab == page) status.Text = message;
+            if (tabs.SelectedTab == page) UpdateNavigation();
         });
 
         var tab = new WebView2StandardTab(
@@ -117,7 +131,7 @@ public sealed partial class MainForm
             disableRemoteFonts: disableRemoteFontsAtStartup,
             getProxyStatus: () => Volatile.Read(ref standardProxyStatus),
             startupConfiguration: standardStartupConfiguration,
-            qaSettings: standardQaSettings,
+            qaSettings: Volatile.Read(ref standardQaSettings),
             deviceFingerprint: standardDeviceFingerprint,
             reportStatus: Report,
             onCommittedUrl: committedUrl => Post(() =>
@@ -145,7 +159,9 @@ public sealed partial class MainForm
             onNavigationCompletedProxyRefresh: () => Post(UpdateStandardProxyStatusBar),
             openNewWindowAsTabAsync: (environment, targetUri) => OpenNewWindowAsStandardTabAsync(page, environment, targetUri),
             requestCloseTab: () => Post(() => CloseStandardWebView2Tab(page)),
-            adoptedTargetUri: adoptedTargetUri);
+            adoptedTargetUri: adoptedTargetUri,
+            awaitBeforeExternalNavigationAsync: () => startupProxyPreflightTask ?? Task.CompletedTask,
+            getLatestQaSettings: () => Volatile.Read(ref standardQaSettings));
 
         standardWebViewTabs[page] = tab;
         if (openerPage is not null && !openerPage.IsDisposed)
@@ -221,6 +237,7 @@ public sealed partial class MainForm
         }
         catch (Exception ex)
         {
+            LastTabInitializationExceptionForTests = ex;
             if (!closing && !IsDisposed && !page.IsDisposed)
             {
                 var failure = "WebView2 initialization failed: " + ex.GetType().Name + ". Verify Microsoft Edge WebView2 Runtime is healthy.";
@@ -533,11 +550,236 @@ public sealed partial class MainForm
     }
 
     internal ProfileProxyStatus CurrentStandardProxyStatusForTests => Volatile.Read(ref standardProxyStatus);
+    internal QaRegionalSettings CurrentStandardQaSettingsForTests => Volatile.Read(ref standardQaSettings);
+    internal string StatusBarTextForTests => status.Text ?? "";
+    internal string ProxyStatusBarLabelForTests => proxyStatusLabel.Text ?? "";
+    internal Exception? LastTabInitializationExceptionForTests { get; private set; }
+    internal Task WaitForStartupProxyPreflightForTestsAsync() => startupProxyPreflightTask ?? Task.CompletedTask;
+
+    private void StartStartupProxyPreflightIfNeeded()
+    {
+        if (closing || IsDisposed || standardDeveloperCliOverride)
+            return;
+        if (Volatile.Read(ref standardProxyStatus).IsFailClosed)
+        {
+            UpdateStandardProxyStatusBar();
+            UpdateNavigation();
+            return;
+        }
+        if (standardProfilesRoot is null || standardProfileLease is null || standardProfileName is null)
+            return;
+
+        ProxyConfiguration? savedProxy;
+        ProfileDefinition definition;
+        try
+        {
+            var profileRepo = new ProfileRepository(standardProfilesRoot);
+            definition = profileRepo.GetOrMigrate(standardProfileName, standardProfileLease);
+            var proxyRepo = new ProxyRepository(standardProfilesRoot);
+            savedProxy = proxyRepo.Get(definition, standardProfileLease);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (savedProxy is null || savedProxy.Settings.Protocol == ProxyProtocol.Direct)
+            return;
+
+        startupProxyPreflightCts?.Cancel();
+        startupProxyPreflightCts?.Dispose();
+        startupProxyPreflightCts = new CancellationTokenSource();
+        startupProxyPreflightTask = RunStartupProxyPreflightAndGeoSyncAsync(definition.Id, savedProxy, startupProxyPreflightCts.Token);
+    }
+
+    private async Task RunStartupProxyPreflightAndGeoSyncAsync(
+        Guid profileId,
+        ProxyConfiguration savedProxy,
+        CancellationToken cancellation)
+    {
+        var draft = savedProxy.Settings;
+        ProxyCredentials? credentials = null;
+        if (draft.AuthenticationRequired)
+        {
+            if (standardProfilesRoot is null || draft.CredentialId is not Guid credId || credId == Guid.Empty)
+            {
+                ActivateProxyPreflightFailure(draft.Protocol, ProxyTransportOutcome.MissingCredentials, "Saved proxy credentials are missing.");
+                return;
+            }
+            try
+            {
+                var vault = new ProxyCredentialVault(standardProfilesRoot);
+                credentials = vault.Read(profileId, credId);
+                ProxyValidation.ValidateCredentialsForProtocol(draft.Protocol, credentials);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                ActivateProxyPreflightFailure(draft.Protocol, ProxyTransportOutcome.MissingCredentials, ex.Message);
+                return;
+            }
+        }
+
+        var resolver = standardStartupGeoResolver ?? new ProxyTransportTester(TimeSpan.FromSeconds(5));
+        ProxyGeoLocationResult geoResult;
+        try
+        {
+            geoResult = await Task.Run(
+                () => resolver.ResolveGeoAsync(draft, credentials, standardStartupGeoEndpoint, cancellation),
+                cancellation).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException)
+        {
+            ActivateProxyPreflightFailure(draft.Protocol, ProxyTransportOutcome.ConnectionFailed, ex.Message);
+            return;
+        }
+
+        if (cancellation.IsCancellationRequested || closing || IsDisposed)
+            return;
+
+        if (geoResult.Outcome == ProxyTransportOutcome.Connected && geoResult.RegionalSettings is { } synced)
+        {
+            var currentQa = Volatile.Read(ref standardQaSettings);
+            var changed = ProxyGeoMapper.NeedsRegionalSyncUpdate(currentQa, synced, geoResult.CountryCode);
+            var effectiveQa = changed ? synced : currentQa;
+            if (changed)
+            {
+                Volatile.Write(ref standardQaSettings, synced);
+                if (!string.IsNullOrWhiteSpace(standardProfileDirectory))
+                {
+                    try { new QaRegionalSettingsStore(standardProfileDirectory).Save(synced); }
+                    catch (IOException) { }
+                }
+            }
+
+            var ipSuffix = !string.IsNullOrWhiteSpace(geoResult.ReportedIp) ? $" \u2022 IP {geoResult.ReportedIp}" : "";
+            var coordsSuffix = effectiveQa.QaLatitude is double lat && effectiveQa.QaLongitude is double lon
+                ? string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $" \u2022 {lat:0.####}, {lon:0.####} (\u00b1{effectiveQa.QaAccuracyMeters ?? QaRegionalSettings.DefaultSyncedAccuracyMeters:0}m)")
+                : "";
+            var note = changed
+                ? $"Synced region from proxy: {effectiveQa.QaTimezoneId} \u2022 {effectiveQa.QaLocale}{coordsSuffix}{ipSuffix}"
+                : $"Proxy region verified: {effectiveQa.QaTimezoneId} \u2022 {effectiveQa.QaLocale}{ipSuffix}";
+            var badge = $"{effectiveQa.QaTimezoneId} ({effectiveQa.QaLocale})";
+
+            Volatile.Write(ref lastSyncedRegionStatusNote, note);
+            Volatile.Write(ref lastSyncedRegionShortBadge, badge);
+
+            await ApplyLiveRegionalSettingsOnUiAsync(effectiveQa, changed).ConfigureAwait(false);
+            return;
+        }
+
+        if (geoResult.Outcome is ProxyTransportOutcome.AuthenticationFailed or
+            ProxyTransportOutcome.MissingCredentials or
+            ProxyTransportOutcome.ConnectionFailed or
+            ProxyTransportOutcome.NameResolutionFailed)
+        {
+            ActivateProxyPreflightFailure(draft.Protocol, geoResult.Outcome, geoResult.Detail);
+            return;
+        }
+
+        // If default external geolocation lookup failed (e.g. air-gapped or restricted sandbox proxy),
+        // run a direct proxy handshake check to distinguish a broken/407 proxy from an offline geo host.
+        if (resolver is ProxyTransportTester directTester && string.IsNullOrWhiteSpace(standardStartupGeoEndpoint))
+        {
+            try
+            {
+                var handshake = await Task.Run(
+                    () => directTester.TestProxyHandshakeAsync(draft, credentials, cancellation),
+                    cancellation).ConfigureAwait(false);
+                if (cancellation.IsCancellationRequested || closing || IsDisposed)
+                    return;
+                if (handshake.Outcome != ProxyTransportOutcome.Connected)
+                    ActivateProxyPreflightFailure(draft.Protocol, handshake.Outcome, handshake.Detail);
+            }
+            catch (OperationCanceledException) { }
+            return;
+        }
+
+        if (geoResult.Outcome is ProxyTransportOutcome.TimedOut or ProxyTransportOutcome.TlsFailed or ProxyTransportOutcome.EndpointOrProxyFailed)
+        {
+            ActivateProxyPreflightFailure(draft.Protocol, geoResult.Outcome, geoResult.Detail);
+        }
+    }
+
+    private void ActivateProxyPreflightFailure(ProxyProtocol protocol, ProxyTransportOutcome outcome, string detail)
+    {
+        if (closing || IsDisposed) return;
+        var cleanDetail = string.IsNullOrWhiteSpace(detail) ? outcome.ToString() : detail.Trim().TrimEnd('.');
+        var warning = outcome == ProxyTransportOutcome.AuthenticationFailed
+            ? $"Proxy authentication failed ({cleanDetail}) — check proxy credentials"
+            : $"Cannot connect to proxy ({cleanDetail}) — check proxy host/port";
+
+        try { standardDeveloperGateway?.FailClose(); }
+        catch { }
+
+        var failedStatus = ProfileProxyStatus.FailClosedError(protocol, warning);
+        Volatile.Write(ref standardProxyStatus, failedStatus);
+        Volatile.Write(ref lastSyncedRegionStatusNote, null);
+        Volatile.Write(ref lastSyncedRegionShortBadge, null);
+
+        void ApplyWarningUi()
+        {
+            if (closing || IsDisposed) return;
+            UpdateStandardProxyStatusBar();
+            UpdateNavigation();
+            RefreshStandardWebView2ProxyDiagnostics();
+        }
+        if (InvokeRequired) Post(ApplyWarningUi);
+        else ApplyWarningUi();
+    }
+
+    private async Task ApplyLiveRegionalSettingsOnUiAsync(QaRegionalSettings updatedQa, bool reapplyToOpenTabs)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task ApplyCoreAsync()
+        {
+            try
+            {
+                if (closing || IsDisposed)
+                {
+                    tcs.TrySetResult();
+                    return;
+                }
+                if (reapplyToOpenTabs)
+                {
+                    foreach (var tab in standardWebViewTabs.Values.ToArray())
+                    {
+                        if (closing || IsDisposed) break;
+                        await tab.UpdateRegionalSettingsAsync(updatedQa);
+                    }
+                }
+                UpdateStandardProxyStatusBar();
+                UpdateNavigation();
+                tcs.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }
+
+        if (InvokeRequired)
+        {
+            if (!IsHandleCreated || closing || IsDisposed) return;
+            Post(() => _ = ApplyCoreAsync());
+            await tcs.Task.ConfigureAwait(false);
+        }
+        else
+        {
+            await ApplyCoreAsync().ConfigureAwait(false);
+        }
+    }
 
     private void UpdateStandardProxyStatusBar()
     {
         var current = Volatile.Read(ref standardProxyStatus);
         var upstreamErr = standardDeveloperGateway?.LastUpstreamError;
+        var regionBadge = Volatile.Read(ref lastSyncedRegionShortBadge);
         if (current.IsFailClosed && current.ErrorMessage is { } error)
         {
             proxyStatusLabel.Text = $"Standard application proxy — fail-closed ({error}) |";
@@ -547,6 +789,12 @@ public sealed partial class MainForm
         {
             proxyStatusLabel.Text = $"Standard application proxy — upstream error ({upstreamErr}) |";
             proxyStatusLabel.ToolTipText = $"{current.ProxyModeText}: {upstreamErr}";
+        }
+        else if (current.IsActiveProxy && !string.IsNullOrWhiteSpace(regionBadge))
+        {
+            var baseLabel = current.StatusBarLabel.TrimEnd().TrimEnd('|').TrimEnd();
+            proxyStatusLabel.Text = $"{baseLabel} \u00b7 Region: {regionBadge} |";
+            proxyStatusLabel.ToolTipText = $"{current.ProxyModeText} \u2022 Synced region: {regionBadge}";
         }
         else
         {
@@ -635,9 +883,18 @@ public sealed partial class MainForm
                     var existingQa = store.Load();
                     var mergedQa = synced.QaLatitude.HasValue
                         ? synced
-                        : synced with { QaLatitude = existingQa.QaLatitude, QaLongitude = existingQa.QaLongitude };
+                        : synced with
+                        {
+                            QaLatitude = existingQa.QaLatitude,
+                            QaLongitude = existingQa.QaLongitude,
+                            QaAccuracyMeters = existingQa.QaAccuracyMeters
+                        };
                     mergedQa.Validate();
                     store.Save(mergedQa);
+                    Volatile.Write(ref standardQaSettings, mergedQa);
+                    Volatile.Write(ref lastSyncedRegionShortBadge, $"{mergedQa.QaTimezoneId} ({mergedQa.QaLocale})");
+                    Volatile.Write(ref lastSyncedRegionStatusNote, $"Synced region from proxy: {mergedQa.QaTimezoneId} \u2022 {mergedQa.QaLocale}");
+                    _ = ApplyLiveRegionalSettingsOnUiAsync(mergedQa, reapplyToOpenTabs: true);
                 },
                 lastUpstreamError: standardDeveloperGateway?.LastUpstreamError);
             proxyWindow = dialog;
@@ -734,6 +991,10 @@ public sealed partial class MainForm
         if (closing) return;
         SaveUiSessionState();
         closing = true;
+        try { startupProxyPreflightCts?.Cancel(); }
+        catch { }
+        startupProxyPreflightCts?.Dispose();
+        startupProxyPreflightCts = null;
         closedTabHistory.Clear();
         historyWindow?.Close();
         bookmarksWindow?.Close();

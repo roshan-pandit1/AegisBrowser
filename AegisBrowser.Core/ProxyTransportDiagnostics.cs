@@ -65,13 +65,45 @@ public static class ProxyGeoMapper
     private static readonly Dictionary<string, string> FallbackCountryByTimezone = new(StringComparer.OrdinalIgnoreCase)
     {
         ["Europe/Belgrade"] = "RS", ["America/New_York"] = "US", ["America/Chicago"] = "US",
-        ["America/Denver"] = "US", ["America/Los_Angeles"] = "US", ["Europe/London"] = "GB",
+        ["America/Denver"] = "US", ["America/Los_Angeles"] = "US", ["America/Phoenix"] = "US",
+        ["America/Anchorage"] = "US", ["Pacific/Honolulu"] = "US", ["Europe/London"] = "GB",
         ["Europe/Berlin"] = "DE", ["Europe/Paris"] = "FR", ["Europe/Amsterdam"] = "NL",
         ["Europe/Madrid"] = "ES", ["Europe/Rome"] = "IT", ["Europe/Warsaw"] = "PL",
         ["Europe/Prague"] = "CZ", ["Europe/Bucharest"] = "RO", ["Europe/Zurich"] = "CH",
         ["Europe/Vienna"] = "AT", ["Europe/Stockholm"] = "SE", ["Asia/Tokyo"] = "JP",
         ["Asia/Seoul"] = "KR", ["Asia/Singapore"] = "SG", ["Asia/Kolkata"] = "IN",
         ["Australia/Sydney"] = "AU", ["America/Toronto"] = "CA", ["America/Sao_Paulo"] = "BR"
+    };
+
+    private static readonly Dictionary<string, (double Latitude, double Longitude)> FallbackCoordinatesByTimezone = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["America/New_York"] = (40.7128, -74.0060),
+        ["America/Chicago"] = (41.8781, -87.6298),
+        ["America/Denver"] = (39.7392, -104.9903),
+        ["America/Phoenix"] = (33.4484, -112.0740),
+        ["America/Los_Angeles"] = (34.0522, -118.2437),
+        ["America/Anchorage"] = (61.2181, -149.9003),
+        ["Pacific/Honolulu"] = (21.3069, -157.8583),
+        ["Europe/Belgrade"] = (44.7866, 20.4489),
+        ["Europe/London"] = (51.5074, -0.1278),
+        ["Europe/Berlin"] = (52.5200, 13.4050),
+        ["Europe/Paris"] = (48.8566, 2.3522),
+        ["Europe/Amsterdam"] = (52.3676, 4.9041),
+        ["Europe/Madrid"] = (40.4168, -3.7038),
+        ["Europe/Rome"] = (41.9028, 12.4964),
+        ["Europe/Warsaw"] = (52.2297, 21.0122),
+        ["Europe/Prague"] = (50.0755, 14.4378),
+        ["Europe/Bucharest"] = (44.4268, 26.1025),
+        ["Europe/Zurich"] = (47.3769, 8.5417),
+        ["Europe/Vienna"] = (48.2082, 16.3738),
+        ["Europe/Stockholm"] = (59.3293, 18.0686),
+        ["Asia/Tokyo"] = (35.6762, 139.6503),
+        ["Asia/Seoul"] = (37.5665, 126.9780),
+        ["Asia/Singapore"] = (1.3521, 103.8198),
+        ["Asia/Kolkata"] = (28.6139, 77.2090),
+        ["Australia/Sydney"] = (-33.8688, 151.2093),
+        ["America/Toronto"] = (43.6532, -79.3832),
+        ["America/Sao_Paulo"] = (-23.5505, -46.6333)
     };
 
     public static bool TryParseGeoResponse(
@@ -131,7 +163,29 @@ public static class ProxyGeoMapper
             double? lat = TryGetDouble(root, "latitude") ?? TryGetDouble(root, "lat");
             double? lon = TryGetDouble(root, "longitude") ?? TryGetDouble(root, "lon") ?? TryGetDouble(root, "lng");
 
-            regionalSettings = BuildRegionalSettings(tz, countryCode, rawLangs, lat, lon);
+            if ((!lat.HasValue || !lon.HasValue) &&
+                TryGetPropertyIgnoreCase(root, "location", out var locObj) &&
+                locObj.ValueKind == JsonValueKind.Object)
+            {
+                lat ??= TryGetDouble(locObj, "latitude") ?? TryGetDouble(locObj, "lat");
+                lon ??= TryGetDouble(locObj, "longitude") ?? TryGetDouble(locObj, "lon") ?? TryGetDouble(locObj, "lng");
+                tz ??= TryGetString(locObj, "time_zone") ?? TryGetString(locObj, "timezone") ?? TryGetString(locObj, "timeZone");
+            }
+
+            if ((!lat.HasValue || !lon.HasValue) && TryGetString(root, "loc") is { } locCsv)
+            {
+                var locParts = locCsv.Split(',', StringSplitOptions.TrimEntries);
+                if (locParts.Length == 2 &&
+                    double.TryParse(locParts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedLat) &&
+                    double.TryParse(locParts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedLon))
+                {
+                    lat = parsedLat;
+                    lon = parsedLon;
+                }
+            }
+
+            var accuracyMeters = ExtractAccuracyMeters(root);
+            regionalSettings = BuildRegionalSettings(tz, countryCode, rawLangs, lat, lon, accuracyMeters);
             countryCode ??= ExtractCountryFromLocale(regionalSettings.QaLocale);
             return true;
         }
@@ -152,7 +206,8 @@ public static class ProxyGeoMapper
         string? countryCode,
         string? rawLocaleOrLanguages = null,
         double? latitude = null,
-        double? longitude = null)
+        double? longitude = null,
+        double? accuracyMeters = null)
     {
         var tz = timezoneId?.Trim();
         if (string.IsNullOrWhiteSpace(tz) || tz.Length > 128 || !TimeZoneInfo.TryConvertIanaIdToWindowsId(tz, out _))
@@ -177,6 +232,21 @@ public static class ProxyGeoMapper
             validLat = Math.Round(la, 4);
             validLon = Math.Round(lo, 4);
         }
+        else if (!latitude.HasValue && !longitude.HasValue &&
+                 FallbackCoordinatesByTimezone.TryGetValue(tz, out var fallbackCoords))
+        {
+            validLat = fallbackCoords.Latitude;
+            validLon = fallbackCoords.Longitude;
+        }
+
+        double? validAccuracy = null;
+        if (validLat.HasValue && validLon.HasValue)
+        {
+            var rawAcc = accuracyMeters is double acc && double.IsFinite(acc) && acc > 0
+                ? Math.Clamp(acc, 10.0, 250_000.0)
+                : QaRegionalSettings.DefaultSyncedAccuracyMeters;
+            validAccuracy = Math.Round(rawAcc, 1);
+        }
 
         var settings = new QaRegionalSettings
         {
@@ -184,10 +254,48 @@ public static class ProxyGeoMapper
             QaLocale = locale,
             QaAcceptLanguage = acceptLang,
             QaLatitude = validLat,
-            QaLongitude = validLon
+            QaLongitude = validLon,
+            QaAccuracyMeters = validAccuracy
         };
         settings.Validate();
         return settings;
+    }
+
+    public static bool NeedsRegionalSyncUpdate(
+        QaRegionalSettings current,
+        QaRegionalSettings synced,
+        string? syncedCountryCode = null)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        ArgumentNullException.ThrowIfNull(synced);
+
+        if (!string.Equals(current.QaTimezoneId, synced.QaTimezoneId, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var currentCountry = ExtractCountryFromLocale(current.QaLocale);
+        var targetCountry = !string.IsNullOrWhiteSpace(syncedCountryCode)
+            ? syncedCountryCode.Trim().ToUpperInvariant()
+            : ExtractCountryFromLocale(synced.QaLocale);
+        if (string.IsNullOrEmpty(currentCountry) ||
+            (!string.IsNullOrEmpty(targetCountry) && !string.Equals(currentCountry, targetCountry, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(current.QaLocale) || string.IsNullOrWhiteSpace(current.QaAcceptLanguage))
+            return true;
+
+        if (synced.QaLatitude is double sLat && synced.QaLongitude is double sLon)
+        {
+            if (current.QaLatitude is not double cLat || current.QaLongitude is not double cLon)
+                return true;
+            if (Math.Abs(cLat - sLat) > 0.25 || Math.Abs(cLon - sLon) > 0.25)
+                return true;
+            if (!current.QaAccuracyMeters.HasValue)
+                return true;
+        }
+
+        return false;
     }
 
     private static string ResolveLocale(string? countryCode, string? rawLocaleOrLanguages)
@@ -247,7 +355,7 @@ public static class ProxyGeoMapper
         }
     }
 
-    private static string? ExtractCountryFromLocale(string? locale)
+    public static string? ExtractCountryFromLocale(string? locale)
     {
         if (string.IsNullOrWhiteSpace(locale)) return null;
         var parts = locale.Split('-');
@@ -256,6 +364,29 @@ public static class ProxyGeoMapper
             if (parts[i].Length == 2 && parts[i].All(char.IsAsciiLetter))
                 return parts[i].ToUpperInvariant();
         }
+        return null;
+    }
+
+    private static double? ExtractAccuracyMeters(JsonElement root)
+    {
+        var directMeters = TryGetDouble(root, "accuracy_meters") ?? TryGetDouble(root, "accuracyMeters") ?? TryGetDouble(root, "accuracy");
+        if (directMeters is double dm && double.IsFinite(dm) && dm > 0)
+            return dm;
+
+        var radiusKm = TryGetDouble(root, "accuracy_radius") ?? TryGetDouble(root, "accuracyRadius");
+        if (radiusKm is double rk && double.IsFinite(rk) && rk > 0)
+            return rk <= 500 ? rk * 1000.0 : rk;
+
+        if (TryGetPropertyIgnoreCase(root, "location", out var locObj) && locObj.ValueKind == JsonValueKind.Object)
+        {
+            var locMeters = TryGetDouble(locObj, "accuracy_meters") ?? TryGetDouble(locObj, "accuracyMeters") ?? TryGetDouble(locObj, "accuracy");
+            if (locMeters is double lm && double.IsFinite(lm) && lm > 0)
+                return lm;
+            var locRadiusKm = TryGetDouble(locObj, "accuracy_radius") ?? TryGetDouble(locObj, "accuracyRadius");
+            if (locRadiusKm is double lrk && double.IsFinite(lrk) && lrk > 0)
+                return lrk <= 500 ? lrk * 1000.0 : lrk;
+        }
+
         return null;
     }
 
@@ -557,6 +688,9 @@ public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResol
             }
             Stream proxyStream = proxyTls is null ? tcp.GetStream() : proxyTls;
 
+            var cleanDesktopUa = DeviceFingerprintProtocol.BuildDefaultDesktopEdgeUserAgent(
+                DeviceFingerprintProfile.ResolveMajorVersion(null));
+
             if (draft.Protocol == ProxyProtocol.Socks5)
             {
                 var socksHandshake = await NegotiateSocks5ConnectAsync(proxyStream, destinationHost, destination.Port, credentials, bounded.Token).ConfigureAwait(false);
@@ -575,14 +709,14 @@ public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResol
                 }
                 Stream targetStream = targetTls is null ? proxyStream : targetTls;
                 var originRequest = Encoding.ASCII.GetBytes(
-                    $"GET {destination.PathAndQuery} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: AegisBrowser/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+                    $"GET {destination.PathAndQuery} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: {cleanDesktopUa}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
                 await targetStream.WriteAsync(originRequest, bounded.Token).ConfigureAwait(false);
                 return await ReadGeoHttpResponseAsync(targetStream, "SOCKS5h 0x00 Succeeded; ", allow407AsProxyAuth: false, FinishGeo, bounded.Token).ConfigureAwait(false);
             }
 
             if (destination.Scheme == Uri.UriSchemeHttp)
             {
-                var baseRequest = $"GET {destination.AbsoluteUri} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: AegisBrowser/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+                var baseRequest = $"GET {destination.AbsoluteUri} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: {cleanDesktopUa}\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
                 var requestBytes = BuildHttpProxyRequest(baseRequest, credentials);
                 try { await proxyStream.WriteAsync(requestBytes, bounded.Token).ConfigureAwait(false); }
                 finally { CryptographicOperations.ZeroMemory(requestBytes); }
@@ -610,7 +744,7 @@ public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResol
                 }, bounded.Token).ConfigureAwait(false);
 
                 var originRequest = Encoding.ASCII.GetBytes(
-                    $"GET {destination.PathAndQuery} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: AegisBrowser/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+                    $"GET {destination.PathAndQuery} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: {cleanDesktopUa}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
                 await targetTls.WriteAsync(originRequest, bounded.Token).ConfigureAwait(false);
                 return await ReadGeoHttpResponseAsync(targetTls, $"CONNECT {connectStatusText}; ", allow407AsProxyAuth: false, FinishGeo, bounded.Token).ConfigureAwait(false);
             }
