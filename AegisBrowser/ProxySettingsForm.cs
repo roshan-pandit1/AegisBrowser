@@ -24,12 +24,24 @@ internal sealed class ProxySettingsForm : Form
     private readonly Action<QaRegionalSettings>? onRegionalSettingsSynced;
     private readonly Func<string?> chooseExportPath, chooseImportPath;
 
-    private readonly Panel bodyScrollPanel = new()
+    private sealed class TopAlignedScrollPanel : Panel
+    {
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public bool SuppressAutoScrollOnFocus { get; set; }
+
+        protected override Point ScrollToControl(Control activeControl) =>
+            SuppressAutoScrollOnFocus ? DisplayRectangle.Location : base.ScrollToControl(activeControl);
+    }
+
+    private readonly TopAlignedScrollPanel bodyScrollPanel = new()
     {
         Name = "ProxyBodyScroll",
         Dock = DockStyle.Fill,
         AutoScroll = true,
-        Padding = new Padding(16, 12, 16, 6)
+        AutoScrollMargin = Size.Empty,
+        AutoScrollMinSize = Size.Empty,
+        Padding = new Padding(16, 10, 16, 4),
+        TabIndex = 0
     };
     private readonly TableLayoutPanel bodyLayout = new()
     {
@@ -38,7 +50,9 @@ internal sealed class ProxySettingsForm : Form
         AutoSize = true,
         AutoSizeMode = AutoSizeMode.GrowAndShrink,
         ColumnCount = 2,
-        RowCount = 13
+        RowCount = 13,
+        Margin = Padding.Empty,
+        TabIndex = 0
     };
     private readonly Panel footerPanel = new()
     {
@@ -46,7 +60,8 @@ internal sealed class ProxySettingsForm : Form
         Dock = DockStyle.Bottom,
         AutoSize = true,
         AutoSizeMode = AutoSizeMode.GrowAndShrink,
-        Padding = new Padding(16, 10, 16, 12)
+        Padding = new Padding(16, 10, 16, 12),
+        TabIndex = 1
     };
 
     private readonly Label availabilityBanner = new()
@@ -293,11 +308,13 @@ internal sealed class ProxySettingsForm : Form
     };
 
     private CancellationTokenSource? testCancellation;
+    private bool isInitializing = true;
     private bool saving, testing, transferring;
     private bool importedConfiguration, importedRequiresAuthentication;
     private bool pendingClearSavedCredentials;
     private bool applyingQuickPaste;
     private bool advancedExpanded;
+    private Label? quickPasteRowLabel;
 
     public string? SavedMessage { get; private set; }
     public QaRegionalSettings? SyncedRegionalSettings { get; private set; }
@@ -343,10 +360,15 @@ internal sealed class ProxySettingsForm : Form
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(750, 410);
-        MinimumSize = new Size(650, 370);
+        ClientSize = new Size(750, 400);
+        MinimumSize = new Size(650, 250);
 
+        bodyScrollPanel.SuppressAutoScrollOnFocus = true;
         SuspendLayout();
+        bodyScrollPanel.SuspendLayout();
+        bodyLayout.SuspendLayout();
+        advancedPanel.SuspendLayout();
+        footerPanel.SuspendLayout();
 
         // AutoSize column 0 guarantees labels never wrap mid-word at any Windows DPI scale.
         bodyLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -380,7 +402,9 @@ internal sealed class ProxySettingsForm : Form
         bodyLayout.SetColumnSpan(defaultProfileHint, 2);
 
         // Row 2 & 3: Quick paste input + inline confirmation/validation hint.
-        AddFieldRow(FieldLabel("Quick paste", "ProxyQuickPasteLabel"), quickPaste, 2);
+        quickPasteRowLabel = FieldLabel("Quick paste", "ProxyQuickPasteLabel");
+        quickPaste.TabIndex = 0;
+        AddFieldRow(quickPasteRowLabel, quickPaste, 2);
         bodyLayout.Controls.Add(quickPasteHint, 1, 3);
 
         // Row 4: Simple Mode selector.
@@ -390,6 +414,7 @@ internal sealed class ProxySettingsForm : Form
             "HTTPS",
             "SOCKS5h"
         ]);
+        protocol.TabIndex = 1;
         AddFieldRow(FieldLabel("Mode", "ProxyModeLabel"), protocol, 4);
 
         // Row 5: Host (75%) + Port (25%) on a single row.
@@ -417,12 +442,16 @@ internal sealed class ProxySettingsForm : Form
             Anchor = AnchorStyles.Left,
             Margin = new Padding(12, 6, 8, 4)
         };
+        hostPortRow.TabIndex = 2;
+        host.TabIndex = 0;
+        port.TabIndex = 1;
         hostPortRow.Controls.Add(host, 0, 0);
         hostPortRow.Controls.Add(portLabel, 1, 0);
         hostPortRow.Controls.Add(port, 2, 0);
         AddFieldRow(FieldLabel("Host", "ProxyHostLabel"), hostPortRow, 5);
 
         // Row 6: Optional Username directly usable when a proxy mode is selected.
+        username.TabIndex = 3;
         AddFieldRow(FieldLabel("Username", "ProxyUsernameLabel"), username, 6);
 
         // Row 7 & 8: Optional Password + Show/Hide toggle + conditional Clear saved credentials.
@@ -440,6 +469,10 @@ internal sealed class ProxySettingsForm : Form
         passwordRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         passwordRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         passwordRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        passwordRow.TabIndex = 4;
+        password.TabIndex = 0;
+        togglePassword.TabIndex = 1;
+        clearCredentials.TabIndex = 2;
         password.Margin = Padding.Empty;
         passwordRow.Controls.Add(password, 0, 0);
         passwordRow.Controls.Add(togglePassword, 1, 0);
@@ -456,13 +489,17 @@ internal sealed class ProxySettingsForm : Form
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 4,
             RowCount = 1,
-            Margin = new Padding(0, 6, 0, 2)
+            Margin = new Padding(0, 6, 0, 2),
+            TabIndex = 5
         };
         testRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         testRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         testRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         testRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
         testRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        test.TabIndex = 0;
+        syncRegion.TabIndex = 1;
+        cancelTest.TabIndex = 2;
         testRow.Controls.Add(test, 0, 0);
         testRow.Controls.Add(syncRegion, 1, 0);
         testRow.Controls.Add(cancelTest, 2, 0);
@@ -470,6 +507,8 @@ internal sealed class ProxySettingsForm : Form
         bodyLayout.Controls.Add(testRow, 1, 9);
 
         // Row 10 & 11: Collapsible "Advanced ▸" section (collapsed by default).
+        advancedToggle.TabIndex = 6;
+        advancedPanel.TabIndex = 7;
         advancedToggle.FlatAppearance.BorderSize = 0;
         bodyLayout.Controls.Add(advancedToggle, 0, 10);
         bodyLayout.SetColumnSpan(advancedToggle, 2);
@@ -613,7 +652,6 @@ internal sealed class ProxySettingsForm : Form
         test.Click += async (_, _) => await TestEnteredProxyAsync();
         syncRegion.Click += async (_, _) => await SyncRegionFromEnteredProxyAsync();
         cancelTest.Click += (_, _) => testCancellation?.Cancel();
-        Shown += (_, _) => FitDialogToContent();
         FormClosing += (_, e) =>
         {
             if (saving || testing || transferring)
@@ -623,14 +661,97 @@ internal sealed class ProxySettingsForm : Form
             }
         };
 
-        ResumeLayout(true);
-        FitDialogToContent();
+        ActiveControl = quickPaste;
+        advancedPanel.ResumeLayout(false);
+        bodyLayout.ResumeLayout(false);
+        bodyScrollPanel.ResumeLayout(false);
+        footerPanel.ResumeLayout(false);
+        ResumeLayout(false);
+
+        isInitializing = false;
+        FitDialogToContent(resetScrollToTop: true);
+        bodyScrollPanel.SuppressAutoScrollOnFocus = false;
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        bodyScrollPanel.SuppressAutoScrollOnFocus = true;
+        try
+        {
+            base.OnLoad(e);
+            FitDialogToContent(resetScrollToTop: true);
+            FocusFirstPrimaryControlWithoutScrolling();
+        }
+        finally
+        {
+            bodyScrollPanel.SuppressAutoScrollOnFocus = false;
+        }
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        bodyScrollPanel.SuppressAutoScrollOnFocus = true;
+        try
+        {
+            base.OnShown(e);
+            FitDialogToContent(resetScrollToTop: true);
+            FocusFirstPrimaryControlWithoutScrolling();
+        }
+        finally
+        {
+            bodyScrollPanel.SuppressAutoScrollOnFocus = false;
+        }
+    }
+
+    private void FocusFirstPrimaryControlWithoutScrolling()
+    {
+        var primaryTarget = quickPaste.Enabled ? (Control)quickPaste : protocol;
+        if (ActiveControl != primaryTarget)
+            ActiveControl = primaryTarget;
+        if (primaryTarget.CanFocus && !primaryTarget.Focused)
+            primaryTarget.Select();
+        ResetScrollToTop();
+    }
+
+    private void ResetScrollToTop()
+    {
+        bodyScrollPanel.AutoScrollMargin = Size.Empty;
+        bodyScrollPanel.AutoScrollMinSize = Size.Empty;
+        if (bodyScrollPanel.VerticalScroll.Value != 0)
+            bodyScrollPanel.VerticalScroll.Value = 0;
+        if (bodyScrollPanel.HorizontalScroll.Value != 0)
+            bodyScrollPanel.HorizontalScroll.Value = 0;
+        bodyScrollPanel.AutoScrollPosition = Point.Empty;
+    }
+
+    private void UpdateWrappingLabelConstraints(int contentWidth)
+    {
+        var fullSpanWidth = Math.Max(320, contentWidth);
+        availabilityBanner.MaximumSize = new Size(fullSpanWidth, 0);
+        defaultProfileHint.MaximumSize = new Size(fullSpanWidth, 0);
+        feedback.MaximumSize = new Size(fullSpanWidth, 0);
+        diagnosticWarning.MaximumSize = new Size(Math.Max(260, fullSpanWidth - advancedPanel.Padding.Horizontal), 0);
+
+        var col0Width = quickPasteRowLabel is not null
+            ? quickPasteRowLabel.PreferredWidth + quickPasteRowLabel.Margin.Horizontal
+            : 100;
+        var col1Width = Math.Max(220, fullSpanWidth - col0Width);
+        quickPasteHint.MaximumSize = new Size(col1Width, 0);
+        credentialHint.MaximumSize = new Size(col1Width, 0);
+
+        var actionButtonsWidth =
+            test.PreferredSize.Width + test.Margin.Horizontal +
+            syncRegion.PreferredSize.Width + syncRegion.Margin.Horizontal +
+            (cancelTest.Visible ? cancelTest.PreferredSize.Width + cancelTest.Margin.Horizontal : 0);
+        testResult.MaximumSize = new Size(Math.Max(140, col1Width - actionButtonsWidth - 4), 0);
     }
 
     private void SetDynamicLabelVisibility(Label target)
     {
-        target.Visible = target.Text.Length > 0;
-        FitDialogToContent();
+        var shouldShow = target.Text.Length > 0;
+        target.Visible = shouldShow;
+        if (!isInitializing)
+            FitDialogToContent();
     }
 
     private void SetAdvancedExpanded(bool expanded)
@@ -638,23 +759,71 @@ internal sealed class ProxySettingsForm : Form
         advancedExpanded = expanded;
         advancedPanel.Visible = expanded;
         advancedToggle.Text = expanded ? "Advanced \u25be" : "Advanced \u25b8";
-        FitDialogToContent();
+        FitDialogToContent(resetScrollToTop: !expanded);
     }
 
-    private void FitDialogToContent()
+    private void FitDialogToContent(bool resetScrollToTop = false)
     {
-        if (IsDisposed || WindowState != FormWindowState.Normal) return;
-        PerformLayout();
-        var availableWidth = Math.Max(bodyScrollPanel.ClientSize.Width - bodyScrollPanel.Padding.Horizontal, 360);
-        var preferredBody = bodyLayout.GetPreferredSize(new Size(availableWidth, 0));
-        var neededClientHeight = preferredBody.Height + bodyScrollPanel.Padding.Vertical + footerPanel.Height + 6;
-        var screenHeight = (IsHandleCreated ? Screen.FromControl(this) : Screen.PrimaryScreen)?.WorkingArea.Height ?? 900;
-        var frameHeight = Height - ClientSize.Height;
-        var minClientHeight = Math.Max(310, MinimumSize.Height - frameHeight);
-        var maxClientHeight = Math.Max(minClientHeight, screenHeight - 80 - frameHeight);
-        var targetHeight = Math.Clamp(neededClientHeight, minClientHeight, maxClientHeight);
-        if (ClientSize.Height != targetHeight)
-            ClientSize = new Size(ClientSize.Width, targetHeight);
+        if (isInitializing || IsDisposed || WindowState != FormWindowState.Normal) return;
+
+        var previousSuppress = bodyScrollPanel.SuppressAutoScrollOnFocus;
+        bodyScrollPanel.SuppressAutoScrollOnFocus = true;
+        try
+        {
+            if (resetScrollToTop)
+                ResetScrollToTop();
+
+            var contentWidth = Math.Max(360, ClientSize.Width - bodyScrollPanel.Padding.Horizontal);
+            UpdateWrappingLabelConstraints(contentWidth);
+
+            if (advancedExpanded)
+                advancedPanel.PerformLayout();
+            bodyLayout.PerformLayout();
+            footerPanel.PerformLayout();
+            bodyScrollPanel.PerformLayout();
+            PerformLayout();
+
+            var preferredBody = bodyLayout.GetPreferredSize(new Size(contentWidth, 0));
+            var neededWithoutScrollbar = preferredBody.Height + bodyScrollPanel.Padding.Vertical + footerPanel.Height + 2;
+
+            var screenHeight = (IsHandleCreated ? Screen.FromControl(this) : Screen.PrimaryScreen)?.WorkingArea.Height ?? 900;
+            var frameHeight = Math.Max(0, Height - ClientSize.Height);
+            var dpiScale = DeviceDpi > 0 ? DeviceDpi / 96.0 : 1.0;
+            var minClientHeight = Math.Max((int)Math.Round(210 * dpiScale), MinimumSize.Height - frameHeight);
+            var maxClientHeight = Math.Max(minClientHeight, screenHeight - 48 - frameHeight);
+
+            var targetHeight = Math.Clamp(neededWithoutScrollbar, minClientHeight, maxClientHeight);
+            if (ClientSize.Height != targetHeight)
+                ClientSize = new Size(ClientSize.Width, targetHeight);
+
+            var settledInnerWidth = Math.Max(360, bodyScrollPanel.ClientSize.Width - bodyScrollPanel.Padding.Horizontal);
+            if (settledInnerWidth != contentWidth)
+                UpdateWrappingLabelConstraints(settledInnerWidth);
+
+            if (advancedExpanded)
+                advancedPanel.PerformLayout();
+            bodyLayout.PerformLayout();
+            footerPanel.PerformLayout();
+            bodyScrollPanel.PerformLayout();
+            PerformLayout();
+
+            var settledNeeded = bodyLayout.Height + bodyScrollPanel.Padding.Vertical + footerPanel.Height + 2;
+            var settledTarget = Math.Clamp(settledNeeded, minClientHeight, maxClientHeight);
+            if (ClientSize.Height != settledTarget)
+            {
+                ClientSize = new Size(ClientSize.Width, settledTarget);
+                bodyLayout.PerformLayout();
+                bodyScrollPanel.PerformLayout();
+                PerformLayout();
+            }
+
+            if (resetScrollToTop || !bodyScrollPanel.VerticalScroll.Visible)
+                ResetScrollToTop();
+        }
+        finally
+        {
+            bodyScrollPanel.SuppressAutoScrollOnFocus = previousSuppress;
+        }
     }
 
     private void ClearQuickPasteSilently()
@@ -822,7 +991,7 @@ internal sealed class ProxySettingsForm : Form
         var hasProxyConfiguredOrSelected = protocol.SelectedIndex > 0 ||
             (currentSaved is not null && currentSaved.Settings.Protocol != ProxyProtocol.Direct);
         defaultProfileHint.Text = IsDefaultProfile && hasProxyConfiguredOrSelected
-            ? "Tip: Configuring a proxy on the 'default' profile shares existing cookies and storage. Use a dedicated profile (or Clone as Fresh Profile in Profiles) for clean cookie isolation."
+            ? "Tip: Using a proxy on 'default' shares existing cookies and storage \u2014 use a dedicated or cloned fresh profile for clean cookie isolation."
             : "";
     }
 

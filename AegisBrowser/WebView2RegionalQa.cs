@@ -24,6 +24,8 @@ public sealed class WebView2RegionalQa : IDisposable
     private readonly CoreWebView2DevToolsProtocolEventReceiver? fetchReceiver;
     private readonly SemaphoreSlim emulationGate = new(1, 1);
     private readonly List<string> registeredDocumentScriptIds = [];
+    private bool sharedRendererTimezoneDeferred;
+    private bool sharedRendererLocaleDeferred;
     private bool autoAttachEnabled;
     private bool disposed;
 
@@ -183,11 +185,31 @@ public sealed class WebView2RegionalQa : IDisposable
                 qa.deviceFingerprint is not null ||
                 qa.sanitizeWebViewBrands)
             {
+                var preflightSettings = (qa.sharedRendererTimezoneDeferred || qa.sharedRendererLocaleDeferred)
+                    ? settings with
+                    {
+                        QaTimezoneId = qa.sharedRendererTimezoneDeferred ? null : settings.QaTimezoneId,
+                        QaLocale = qa.sharedRendererLocaleDeferred ? null : settings.QaLocale
+                    }
+                    : settings;
                 var observed = await webView.CallDevToolsProtocolMethodAsync(
                     "Runtime.evaluate",
-                    QaCdpProtocol.PreflightParameters(settings, qa.deviceFingerprint, qa.sanitizeWebViewBrands));
+                    QaCdpProtocol.PreflightParameters(preflightSettings, qa.deviceFingerprint, qa.sanitizeWebViewBrands));
                 if (!QaCdpProtocol.PreflightSucceeded(observed))
-                    throw new InvalidOperationException("Profile regional or device isolation settings could not be verified in this runtime.");
+                {
+                    // When a new tab initializes on about:blank inside an existing CoreWebView2Environment whose
+                    // startup --lang/--accept-lang predates a mid-session Regional QA / proxy-geo sync (or shares
+                    // an initial renderer process with an older tab), about:blank can report the pre-sync locale
+                    // until navigation commits into the target site renderer. Defer and force-reset on navigation.
+                    qa.sharedRendererTimezoneDeferred = settings.QaTimezoneId is not null;
+                    qa.sharedRendererLocaleDeferred = settings.QaLocale is not null;
+                    qa.diagnostic?.Invoke(
+                        "PreflightDeferredUntilNavigation",
+                        new InvalidOperationException("Initial about:blank preflight differed after mid-session regional update; reapplying on navigation."));
+                    await qa.ApplyLiveMainFrameEmulationCoreAsync(
+                        forceResetOnConflict: true,
+                        evaluateScriptsOnCurrentDocument: false);
+                }
             }
             return qa;
         }
@@ -209,7 +231,9 @@ public sealed class WebView2RegionalQa : IDisposable
             DeviceFingerprintProtocol.BuildRuntimeEvaluateParametersJson(hideScript));
     }
 
-    public async Task UpdateRegionalSettingsAsync(QaRegionalSettings updatedSettings)
+    public async Task UpdateRegionalSettingsAsync(
+        QaRegionalSettings updatedSettings,
+        bool evaluateScriptsOnCurrentDocument = true)
     {
         ArgumentNullException.ThrowIfNull(updatedSettings);
         updatedSettings.Validate();
@@ -223,8 +247,8 @@ public sealed class WebView2RegionalQa : IDisposable
         }
 
         await ApplyLiveMainFrameEmulationCoreAsync(
-            forceResetTimezoneOnConflict: true,
-            evaluateScriptsOnCurrentDocument: true);
+            forceResetOnConflict: true,
+            evaluateScriptsOnCurrentDocument: evaluateScriptsOnCurrentDocument);
         if (!disposed && !autoAttachEnabled)
         {
             var calls = QaCdpProtocol.MainFrameOverrides(
@@ -251,11 +275,11 @@ public sealed class WebView2RegionalQa : IDisposable
 
     public Task ReapplyMainFrameEmulationAsync() =>
         ApplyLiveMainFrameEmulationCoreAsync(
-            forceResetTimezoneOnConflict: false,
+            forceResetOnConflict: sharedRendererTimezoneDeferred || sharedRendererLocaleDeferred,
             evaluateScriptsOnCurrentDocument: false);
 
     private async Task ApplyLiveMainFrameEmulationCoreAsync(
-        bool forceResetTimezoneOnConflict,
+        bool forceResetOnConflict,
         bool evaluateScriptsOnCurrentDocument)
     {
         if (disposed) return;
@@ -279,15 +303,32 @@ public sealed class WebView2RegionalQa : IDisposable
                 try
                 {
                     await webView.CallDevToolsProtocolMethodAsync(method, parameters);
+                    if (method == "Emulation.setTimezoneOverride")
+                        sharedRendererTimezoneDeferred = false;
+                    else if (method == "Emulation.setLocaleOverride")
+                        sharedRendererLocaleDeferred = false;
                 }
                 catch
                 {
-                    if (forceResetTimezoneOnConflict && method == "Emulation.setTimezoneOverride")
+                    if (forceResetOnConflict && method == "Emulation.setTimezoneOverride")
                     {
                         try
                         {
                             await webView.CallDevToolsProtocolMethodAsync("Emulation.setTimezoneOverride", "{\"timezoneId\":\"\"}");
                             await webView.CallDevToolsProtocolMethodAsync(method, parameters);
+                            sharedRendererTimezoneDeferred = false;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    else if (forceResetOnConflict && method == "Emulation.setLocaleOverride")
+                    {
+                        try
+                        {
+                            await webView.CallDevToolsProtocolMethodAsync("Emulation.setLocaleOverride", "{\"locale\":\"\"}");
+                            await webView.CallDevToolsProtocolMethodAsync(method, parameters);
+                            sharedRendererLocaleDeferred = false;
                         }
                         catch
                         {
@@ -360,9 +401,40 @@ public sealed class WebView2RegionalQa : IDisposable
                 return "{\"identifier\":\"webview2-child-frame\"}";
             }
 
-            return session is null
-                ? await webView.CallDevToolsProtocolMethodAsync(method, parameters)
-                : await webView.CallDevToolsProtocolMethodForSessionAsync(session, method, parameters);
+            if (session is null)
+            {
+                try
+                {
+                    return await webView.CallDevToolsProtocolMethodAsync(method, parameters);
+                }
+                catch (Exception primaryEx) when (method is "Emulation.setTimezoneOverride" or "Emulation.setLocaleOverride")
+                {
+                    var resetJson = method == "Emulation.setTimezoneOverride"
+                        ? "{\"timezoneId\":\"\"}"
+                        : "{\"locale\":\"\"}";
+                    try
+                    {
+                        await webView.CallDevToolsProtocolMethodAsync(method, resetJson);
+                        return await webView.CallDevToolsProtocolMethodAsync(method, parameters);
+                    }
+                    catch (Exception retryEx)
+                    {
+                        // When a brand-new tab initially shares an about:blank / diagnostics renderer process
+                        // with an existing tab whose ICU timezone or locale was locked before a mid-session
+                        // proxy/region sync, Chromium defers changing the process-wide ICU override until the
+                        // new tab navigates into its target site renderer process (where ReapplyMainFrameEmulationAsync runs).
+                        if (method == "Emulation.setTimezoneOverride")
+                            sharedRendererTimezoneDeferred = true;
+                        else
+                            sharedRendererLocaleDeferred = true;
+                        diagnostic?.Invoke($"{method}:SharedRendererDeferred", retryEx);
+                        _ = primaryEx;
+                        return "{}";
+                    }
+                }
+            }
+
+            return await webView.CallDevToolsProtocolMethodForSessionAsync(session, method, parameters);
         }
         catch (Exception ex)
         {

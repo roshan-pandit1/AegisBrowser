@@ -33,6 +33,7 @@ public sealed partial class MainForm
     private readonly IProxyGeoResolver? standardStartupGeoResolver;
     private readonly string? standardStartupGeoEndpoint;
     private CancellationTokenSource? startupProxyPreflightCts;
+    private readonly CancellationTokenSource lifecycleProxyVerifyCts = new();
     private Task? startupProxyPreflightTask;
     private string? lastSyncedRegionStatusNote;
     private string? lastSyncedRegionShortBadge;
@@ -41,8 +42,10 @@ public sealed partial class MainForm
     private string? lastObservedProxyExitIp;
     private string? lastObservedProxyCountryCode;
     private long lastProxyGeoVerifiedUtcTicks;
+    private int backgroundProxyVerifyQueued;
     private readonly SemaphoreSlim proxyVerifyGate = new(1, 1);
     internal static readonly TimeSpan AutoNewTabProxyVerifyInterval = TimeSpan.FromMinutes(5);
+    internal static readonly TimeSpan BackgroundProxyVerifyTimeout = TimeSpan.FromSeconds(5);
     internal Func<DateTimeOffset>? UtcNowProviderForTests;
     private DateTimeOffset CurrentUtcNow => UtcNowProviderForTests?.Invoke() ?? DateTimeOffset.UtcNow;
     private static readonly SemaphoreSlim StandardEnvironmentCreationGate = new(1, 1);
@@ -235,9 +238,26 @@ public sealed partial class MainForm
         var lastTicks = Interlocked.Read(ref lastProxyGeoVerifiedUtcTicks);
         if (lastTicks <= 0)
             return;
+        var now = CurrentUtcNow;
         var lastVerified = new DateTimeOffset(lastTicks, TimeSpan.Zero);
-        if ((CurrentUtcNow - lastVerified) >= AutoNewTabProxyVerifyInterval)
-            _ = VerifyActiveProxyAndDetectDriftAsync(isUserInitiated: false);
+        if ((now - lastVerified) < AutoNewTabProxyVerifyInterval)
+            return;
+        if (Interlocked.CompareExchange(ref backgroundProxyVerifyQueued, 1, 0) != 0)
+            return;
+
+        // Dispatch strictly off the UI thread so background IP/region verification never blocks,
+        // cancels, or contends with EnsureCoreWebView2Async or CoreWebView2.Navigate on the new tab.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await VerifyActiveProxyAndDetectDriftAsync(isUserInitiated: false).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref backgroundProxyVerifyQueued, 0);
+            }
+        });
     }
 
     private async Task<WebView2StandardTab?> OpenNewWindowAsStandardTabAsync(
@@ -283,6 +303,7 @@ public sealed partial class MainForm
             if (!closing && !IsDisposed && !page.IsDisposed)
             {
                 var failure = "WebView2 initialization failed: " + ex.GetType().Name + ". Verify Microsoft Edge WebView2 Runtime is healthy.";
+                tab.MarkInitializationFailed(failure);
                 page.Tag = failure;
                 if (tabs.SelectedTab == page) status.Text = failure;
             }
@@ -721,7 +742,8 @@ public sealed partial class MainForm
 
         startupProxyPreflightCts?.Cancel();
         startupProxyPreflightCts?.Dispose();
-        startupProxyPreflightCts = new CancellationTokenSource();
+        startupProxyPreflightCts = CancellationTokenSource.CreateLinkedTokenSource(lifecycleProxyVerifyCts.Token);
+        startupProxyPreflightCts.CancelAfter(BackgroundProxyVerifyTimeout);
         startupProxyPreflightTask = RunStartupProxyPreflightAndGeoSyncAsync(definition.Id, savedProxy, startupProxyPreflightCts.Token);
     }
 
@@ -741,9 +763,18 @@ public sealed partial class MainForm
             }
             try
             {
-                var vault = new ProxyCredentialVault(standardProfilesRoot);
-                credentials = vault.Read(profileId, credId);
-                ProxyValidation.ValidateCredentialsForProtocol(draft.Protocol, credentials);
+                var profilesRootSnapshot = standardProfilesRoot;
+                credentials = await Task.Run(() =>
+                {
+                    var vault = new ProxyCredentialVault(profilesRootSnapshot);
+                    var read = vault.Read(profileId, credId);
+                    ProxyValidation.ValidateCredentialsForProtocol(draft.Protocol, read);
+                    return read;
+                }, cancellation).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
             {
@@ -752,7 +783,7 @@ public sealed partial class MainForm
             }
         }
 
-        var resolver = standardStartupGeoResolver ?? new ProxyTransportTester(TimeSpan.FromSeconds(5));
+        var resolver = standardStartupGeoResolver ?? new ProxyTransportTester(TimeSpan.FromSeconds(4));
         ProxyGeoLocationResult geoResult;
         try
         {
@@ -857,7 +888,7 @@ public sealed partial class MainForm
 
         if (!isUserInitiated)
         {
-            if (!await proxyVerifyGate.WaitAsync(0).ConfigureAwait(false))
+            if (!await proxyVerifyGate.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false))
                 return null;
         }
         else
@@ -870,21 +901,49 @@ public sealed partial class MainForm
             if (closing || IsDisposed)
                 return null;
 
-            if (standardProfilesRoot is null || standardProfileLease is null || standardProfileName is null)
+            if (!isUserInitiated && !resetBaseline)
+            {
+                var lastTicks = Interlocked.Read(ref lastProxyGeoVerifiedUtcTicks);
+                if (lastTicks > 0 && (CurrentUtcNow - new DateTimeOffset(lastTicks, TimeSpan.Zero)) < AutoNewTabProxyVerifyInterval)
+                    return null;
+            }
+            if (!isUserInitiated)
+                Interlocked.Exchange(ref lastProxyGeoVerifiedUtcTicks, CurrentUtcNow.UtcTicks);
+
+            var profilesRootSnapshot = standardProfilesRoot;
+            var profileLeaseSnapshot = standardProfileLease;
+            var profileNameSnapshot = standardProfileName;
+            if (profilesRootSnapshot is null || profileLeaseSnapshot is null || profileNameSnapshot is null)
             {
                 if (isUserInitiated)
                     PostStatusMessage("Direct networking active (no saved profile proxy configured).");
                 return null;
             }
 
+            if (isUserInitiated)
+                PostStatusMessage("Verifying proxy exit IP & region\u2026");
+
+            using var verifyCts = CancellationTokenSource.CreateLinkedTokenSource(lifecycleProxyVerifyCts.Token);
+            verifyCts.CancelAfter(BackgroundProxyVerifyTimeout);
+
             ProfileDefinition definition;
             ProxyConfiguration? savedProxy;
             try
             {
-                var profileRepo = new ProfileRepository(standardProfilesRoot);
-                definition = profileRepo.GetOrMigrate(standardProfileName, standardProfileLease);
-                var proxyRepo = new ProxyRepository(standardProfilesRoot);
-                savedProxy = proxyRepo.Get(definition, standardProfileLease);
+                (definition, savedProxy) = await Task.Run(() =>
+                {
+                    var profileRepo = new ProfileRepository(profilesRootSnapshot);
+                    var def = profileRepo.GetOrMigrate(profileNameSnapshot, profileLeaseSnapshot);
+                    var proxyRepo = new ProxyRepository(profilesRootSnapshot);
+                    var cfg = proxyRepo.Get(def, profileLeaseSnapshot);
+                    return (def, cfg);
+                }, verifyCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                if (isUserInitiated && !closing && !IsDisposed)
+                    PostStatusMessage("Proxy verification timed out.");
+                return null;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
             {
@@ -900,36 +959,41 @@ public sealed partial class MainForm
                 return null;
             }
 
-            if (isUserInitiated)
-                PostStatusMessage("Verifying proxy exit IP & region\u2026");
-
             var draft = savedProxy.Settings;
             ProxyCredentials? credentials = null;
             if (draft.AuthenticationRequired)
             {
                 if (draft.CredentialId is not Guid credId || credId == Guid.Empty)
                 {
-                    ActivateProxyPreflightFailure(draft.Protocol, ProxyTransportOutcome.MissingCredentials, "Saved proxy credentials are missing.");
+                    if (isUserInitiated)
+                        ActivateProxyPreflightFailure(draft.Protocol, ProxyTransportOutcome.MissingCredentials, "Saved proxy credentials are missing.");
                     return null;
                 }
                 try
                 {
-                    var vault = new ProxyCredentialVault(standardProfilesRoot);
-                    credentials = vault.Read(definition.Id, credId);
-                    ProxyValidation.ValidateCredentialsForProtocol(draft.Protocol, credentials);
+                    credentials = await Task.Run(() =>
+                    {
+                        var vault = new ProxyCredentialVault(profilesRootSnapshot);
+                        var read = vault.Read(definition.Id, credId);
+                        ProxyValidation.ValidateCredentialsForProtocol(draft.Protocol, read);
+                        return read;
+                    }, verifyCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    if (isUserInitiated && !closing && !IsDisposed)
+                        PostStatusMessage("Proxy verification timed out.");
+                    return null;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
                 {
-                    ActivateProxyPreflightFailure(draft.Protocol, ProxyTransportOutcome.MissingCredentials, ex.Message);
+                    if (isUserInitiated)
+                        ActivateProxyPreflightFailure(draft.Protocol, ProxyTransportOutcome.MissingCredentials, ex.Message);
                     return null;
                 }
             }
 
-            using var verifyCts = CancellationTokenSource.CreateLinkedTokenSource(
-                startupProxyPreflightCts is { IsCancellationRequested: false } existingCts ? existingCts.Token : CancellationToken.None);
-            verifyCts.CancelAfter(TimeSpan.FromSeconds(10));
-
-            var resolver = standardStartupGeoResolver ?? new ProxyTransportTester(TimeSpan.FromSeconds(6));
+            var resolver = standardStartupGeoResolver ?? new ProxyTransportTester(BackgroundProxyVerifyTimeout);
             ProxyGeoLocationResult geoResult;
             try
             {
@@ -945,7 +1009,10 @@ public sealed partial class MainForm
             }
             catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException)
             {
-                ActivateProxyPreflightFailure(draft.Protocol, ProxyTransportOutcome.ConnectionFailed, ex.Message);
+                if (isUserInitiated)
+                    ActivateProxyPreflightFailure(draft.Protocol, ProxyTransportOutcome.ConnectionFailed, ex.Message);
+                else
+                    diagnosticsLogger.LogCdpOrIsolationWarning("BackgroundProxyVerify", $"{ex.GetType().Name}: {ex.Message}");
                 return null;
             }
 
@@ -958,7 +1025,7 @@ public sealed partial class MainForm
 
                 if (Volatile.Read(ref standardProxyStatus).IsFailClosed && !standardDeveloperCliOverride && standardDeveloperGateway is not null)
                 {
-                    var vault = new ProxyCredentialVault(standardProfilesRoot);
+                    var vault = new ProxyCredentialVault(profilesRootSnapshot);
                     var restoredStatus = await standardDeveloperGateway.ApplyProfileProxyAsync(savedProxy, definition.Id, vault).ConfigureAwait(false);
                     Volatile.Write(ref standardProxyStatus, restoredStatus);
                 }
@@ -1049,17 +1116,55 @@ public sealed partial class MainForm
                 return geoResult;
             }
 
+            if (!isUserInitiated)
+            {
+                // Background periodic new-tab checks must never fail-close or sever an active proxy tunnel
+                // when an external geo service is slow, rate-limited, or unreachable.
+                diagnosticsLogger.LogCdpOrIsolationWarning(
+                    "BackgroundProxyVerify",
+                    $"Non-fatal background proxy geo check outcome={geoResult.Outcome}: {geoResult.Detail}");
+                return geoResult;
+            }
+
             if (geoResult.Outcome is ProxyTransportOutcome.AuthenticationFailed or
                 ProxyTransportOutcome.MissingCredentials or
                 ProxyTransportOutcome.ConnectionFailed or
-                ProxyTransportOutcome.NameResolutionFailed or
-                ProxyTransportOutcome.TimedOut or
+                ProxyTransportOutcome.NameResolutionFailed)
+            {
+                ActivateProxyPreflightFailure(draft.Protocol, geoResult.Outcome, geoResult.Detail);
+                return geoResult;
+            }
+
+            if (geoResult.Outcome is ProxyTransportOutcome.TimedOut or
                 ProxyTransportOutcome.TlsFailed or
                 ProxyTransportOutcome.EndpointOrProxyFailed)
             {
+                if (resolver is ProxyTransportTester directTester && string.IsNullOrWhiteSpace(standardStartupGeoEndpoint))
+                {
+                    try
+                    {
+                        using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(lifecycleProxyVerifyCts.Token);
+                        handshakeCts.CancelAfter(TimeSpan.FromSeconds(3));
+                        var handshake = await Task.Run(
+                            () => directTester.TestProxyHandshakeAsync(draft, credentials, handshakeCts.Token),
+                            handshakeCts.Token).ConfigureAwait(false);
+                        if (handshake.Outcome == ProxyTransportOutcome.Connected)
+                        {
+                            PostStatusMessage("Proxy tunnel reachable; external IP geolocation lookup timed out or was rate-limited.");
+                            return geoResult;
+                        }
+                        ActivateProxyPreflightFailure(draft.Protocol, handshake.Outcome, handshake.Detail);
+                        return geoResult;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        PostStatusMessage("Proxy verification timed out.");
+                        return geoResult;
+                    }
+                }
                 ActivateProxyPreflightFailure(draft.Protocol, geoResult.Outcome, geoResult.Detail);
             }
-            else if (isUserInitiated)
+            else
             {
                 PostStatusMessage($"Proxy check inconclusive: {geoResult.Detail}");
             }
@@ -1134,6 +1239,20 @@ public sealed partial class MainForm
         bool reapplyToOpenTabs,
         string? explicitStatusOverride = null)
     {
+        if (!reapplyToOpenTabs && string.IsNullOrWhiteSpace(explicitStatusOverride))
+        {
+            if (closing || IsDisposed) return;
+            if (InvokeRequired)
+            {
+                if (IsHandleCreated) Post(UpdateStandardProxyStatusBar);
+            }
+            else
+            {
+                UpdateStandardProxyStatusBar();
+            }
+            return;
+        }
+
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         async Task ApplyCoreAsync()
         {
@@ -1156,6 +1275,7 @@ public sealed partial class MainForm
                     foreach (var tab in standardWebViewTabs.Values.ToArray())
                     {
                         if (closing || IsDisposed) break;
+                        if (tab.CoreWebView2 is null) continue;
                         await tab.UpdateRegionalSettingsAsync(updatedQa);
                     }
                 }
@@ -1424,10 +1544,13 @@ public sealed partial class MainForm
         if (closing) return;
         SaveUiSessionState();
         closing = true;
+        try { lifecycleProxyVerifyCts.Cancel(); }
+        catch { }
         try { startupProxyPreflightCts?.Cancel(); }
         catch { }
         startupProxyPreflightCts?.Dispose();
         startupProxyPreflightCts = null;
+        lifecycleProxyVerifyCts.Dispose();
         closedTabHistory.Clear();
         historyWindow?.Close();
         bookmarksWindow?.Close();

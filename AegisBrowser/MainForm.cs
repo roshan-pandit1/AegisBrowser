@@ -444,6 +444,7 @@ public sealed partial class MainForm : Form
         };
         tabs.SelectedIndexChanged += (_, _) =>
         {
+            StandardWebViewCurrent?.EnsureViewBoundsAndVisibility();
             address.Text = StandardWebViewCurrent?.Address ?? "";
             UpdateNavigation();
             UpdateBookmarkStar();

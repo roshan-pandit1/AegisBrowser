@@ -43,6 +43,7 @@ internal sealed class WebView2StandardTab : IDisposable
 
     private static readonly FieldInfo? ControllerField =
         typeof(WebView2).GetField("_coreWebView2Controller", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly TimeSpan MaxPreflightNavigationWait = TimeSpan.FromSeconds(5);
 
     private CoreWebView2? core;
     private CoreWebView2Controller? controller;
@@ -57,6 +58,9 @@ internal sealed class WebView2StandardTab : IDisposable
     private string? pendingMainFrameUrl;
     private bool pendingDiagnosticsMainFrame;
     private bool adoptedMainDocumentPending;
+    private bool mainFrameDocumentUncommitted;
+    private readonly HashSet<string> activeSubframeNavigationUrls = new(StringComparer.Ordinal);
+    private long navigationRequestVersion;
     private bool nextNavigationIsReload;
     private bool recoveryNavigationInFlight;
     private string? stickyWarningNotice;
@@ -148,6 +152,7 @@ internal sealed class WebView2StandardTab : IDisposable
         else if (!string.IsNullOrEmpty(initialUrl))
         {
             displayedAddress = initialUrl;
+            isLoading = true;
         }
 
         if (letterboxing)
@@ -334,23 +339,89 @@ internal sealed class WebView2StandardTab : IDisposable
             return;
         }
         core = webView;
-        if (letterboxing) ResizeLetterbox();
+        if (getLatestQaSettings is not null)
+        {
+            var latestQa = getLatestQaSettings();
+            if (latestQa != qaSettings)
+                await UpdateRegionalSettingsAsync(latestQa);
+        }
+        if (closing || disposed || control.IsDisposed)
+        {
+            regionalQa?.Dispose();
+            regionalQa = null;
+            core = null;
+            return;
+        }
+        EnsureViewBoundsAndVisibility();
 
         var initial = pendingInitialUrl;
         pendingInitialUrl = "";
         if (!string.IsNullOrEmpty(initial))
+        {
             Navigate(initial);
+        }
+        else if (!adoptedMainDocumentPending)
+        {
+            isLoading = false;
+            onNavigationStateChanged();
+        }
+    }
+
+    internal void EnsureViewBoundsAndVisibility()
+    {
+        if (closing || disposed || control.IsDisposed || page.IsDisposed)
+            return;
+
+        if (letterboxing)
+        {
+            ResizeLetterbox();
+        }
+        else if (control.Dock != DockStyle.Fill)
+        {
+            control.Dock = DockStyle.Fill;
+        }
+
+        var isSelectedPage = page.Parent is TabControl parentTabs && parentTabs.SelectedTab == page;
+        if (isSelectedPage && controller is not null)
+        {
+            try
+            {
+                if (!controller.IsVisible)
+                    controller.IsVisible = true;
+                if (!letterboxing &&
+                    control.ClientSize.Width > 0 &&
+                    control.ClientSize.Height > 0 &&
+                    controller.Bounds.Size != control.ClientSize)
+                {
+                    controller.Bounds = control.ClientRectangle;
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
+    }
+
+    internal void MarkInitializationFailed(string failureMessage)
+    {
+        isLoading = false;
+        pendingInitialUrl = "";
+        reportStatus(failureMessage);
+        onNavigationStateChanged();
     }
 
     internal async Task UpdateRegionalSettingsAsync(QaRegionalSettings updatedSettings)
     {
         ArgumentNullException.ThrowIfNull(updatedSettings);
+        qaSettings = updatedSettings;
+        if (closing || disposed || core is null)
+            return;
         await regionalQaGate.WaitAsync();
         try
         {
             qaSettings = updatedSettings;
             if (!closing && !disposed && regionalQa is not null)
-                await regionalQa.UpdateRegionalSettingsAsync(updatedSettings);
+                await regionalQa.UpdateRegionalSettingsAsync(updatedSettings, evaluateScriptsOnCurrentDocument: !isLoading);
         }
         finally
         {
@@ -378,16 +449,22 @@ internal sealed class WebView2StandardTab : IDisposable
         if (closing || disposed) return;
         if (!WebView2ParityPolicy.IsAllowedNavigation(url))
         {
+            isLoading = false;
             reportStatus("Navigation blocked: unsupported scheme or embedded credentials.");
+            onNavigationStateChanged();
             return;
         }
+        var requestVersion = ++navigationRequestVersion;
         if (core is null)
         {
             pendingInitialUrl = url;
             displayedAddress = url;
+            isLoading = true;
+            reportStatus("Loading…");
             onNavigationStateChanged();
             return;
         }
+        pendingInitialUrl = "";
         if (!WebView2ParityPolicy.IsDiagnosticsUrl(url) &&
             !string.Equals(url, "about:blank", StringComparison.OrdinalIgnoreCase) &&
             awaitBeforeExternalNavigationAsync is { } preflightGate)
@@ -397,34 +474,40 @@ internal sealed class WebView2StandardTab : IDisposable
             {
                 displayedAddress = url;
                 isLoading = true;
+                reportStatus("Loading…");
                 onNavigationStateChanged();
-                _ = NavigateAfterPreflightAsync(url, gateTask);
+                _ = NavigateAfterPreflightAsync(url, gateTask, requestVersion);
                 return;
             }
         }
         NavigateCore(url);
     }
 
-    private async Task NavigateAfterPreflightAsync(string url, Task gateTask)
+    private async Task NavigateAfterPreflightAsync(string url, Task gateTask, long requestVersion)
     {
-        try { await gateTask; }
+        try { await Task.WhenAny(gateTask, Task.Delay(MaxPreflightNavigationWait)); }
         catch { }
-        if (closing || disposed || core is null) return;
+        if (closing || disposed || core is null || requestVersion != navigationRequestVersion)
+            return;
         NavigateCore(url);
     }
 
     private void NavigateCore(string url)
     {
         if (closing || disposed || core is null) return;
+        EnsureViewBoundsAndVisibility();
         if (!recoveryNavigationInFlight)
         {
             stickyWarningNotice = null;
             consecutiveProcessFailures = 0;
         }
         nextNavigationIsReload = false;
-        if (WebView2ParityPolicy.IsDiagnosticsUrl(url))
-            pendingDiagnosticsMainFrame = true;
+        activeSubframeNavigationUrls.Clear();
+        pendingDiagnosticsMainFrame = WebView2ParityPolicy.IsDiagnosticsUrl(url);
+        mainFrameDocumentUncommitted = !pendingDiagnosticsMainFrame;
         pendingMainFrameUrl = url;
+        displayedAddress = url;
+        isLoading = true;
         core.Navigate(url);
     }
 
@@ -432,6 +515,7 @@ internal sealed class WebView2StandardTab : IDisposable
     {
         if (CanGoBack)
         {
+            navigationRequestVersion++;
             stickyWarningNotice = null;
             consecutiveProcessFailures = 0;
             nextNavigationIsReload = false;
@@ -443,6 +527,7 @@ internal sealed class WebView2StandardTab : IDisposable
     {
         if (CanGoForward)
         {
+            navigationRequestVersion++;
             stickyWarningNotice = null;
             consecutiveProcessFailures = 0;
             nextNavigationIsReload = false;
@@ -453,14 +538,16 @@ internal sealed class WebView2StandardTab : IDisposable
     internal void Reload()
     {
         if (closing || disposed || core is null) return;
+        navigationRequestVersion++;
         if (!recoveryNavigationInFlight)
         {
             stickyWarningNotice = null;
             consecutiveProcessFailures = 0;
         }
         nextNavigationIsReload = true;
-        if (WebView2ParityPolicy.IsDiagnosticsUrl(displayedAddress))
-            pendingDiagnosticsMainFrame = true;
+        activeSubframeNavigationUrls.Clear();
+        pendingDiagnosticsMainFrame = WebView2ParityPolicy.IsDiagnosticsUrl(displayedAddress);
+        mainFrameDocumentUncommitted = !pendingDiagnosticsMainFrame;
         pendingMainFrameUrl = displayedAddress;
         core.Reload();
     }
@@ -468,16 +555,21 @@ internal sealed class WebView2StandardTab : IDisposable
     internal void HardReload()
     {
         if (closing || disposed || core is null) return;
+        navigationRequestVersion++;
         stickyWarningNotice = null;
         consecutiveProcessFailures = 0;
         nextNavigationIsReload = true;
+        activeSubframeNavigationUrls.Clear();
         if (WebView2ParityPolicy.IsDiagnosticsUrl(displayedAddress))
         {
             pendingDiagnosticsMainFrame = true;
+            mainFrameDocumentUncommitted = false;
             pendingMainFrameUrl = displayedAddress;
             core.Reload();
             return;
         }
+        pendingDiagnosticsMainFrame = false;
+        mainFrameDocumentUncommitted = true;
         pendingMainFrameUrl = displayedAddress;
         _ = HardReloadCoreAsync(core);
     }
@@ -585,12 +677,17 @@ internal sealed class WebView2StandardTab : IDisposable
             {
                 e.Cancel = true;
                 pendingDiagnosticsMainFrame = false;
+                mainFrameDocumentUncommitted = false;
+                activeSubframeNavigationUrls.Clear();
                 adoptedMainDocumentPending = false;
+                isLoading = false;
                 reportStatus("Navigation blocked: unsupported scheme or embedded credentials.");
+                onNavigationStateChanged();
                 return;
             }
-            if (WebView2ParityPolicy.IsDiagnosticsUrl(e.Uri))
-                pendingDiagnosticsMainFrame = true;
+            activeSubframeNavigationUrls.Clear();
+            pendingDiagnosticsMainFrame = WebView2ParityPolicy.IsDiagnosticsUrl(e.Uri);
+            mainFrameDocumentUncommitted = !pendingDiagnosticsMainFrame;
             pendingMainFrameUrl = e.Uri;
             activeNavigationId = e.NavigationId;
             activeHistoryGeneration = sessionHistory.BeginNavigation(historyTabId, reload);
@@ -608,6 +705,7 @@ internal sealed class WebView2StandardTab : IDisposable
         EventHandler<CoreWebView2ContentLoadingEventArgs> onContentLoading = (_, _) =>
         {
             if (closing || disposed) return;
+            mainFrameDocumentUncommitted = false;
         };
 
         EventHandler<CoreWebView2SourceChangedEventArgs> onSourceChanged = (_, _) =>
@@ -633,6 +731,8 @@ internal sealed class WebView2StandardTab : IDisposable
             }
             isLoading = false;
             pendingDiagnosticsMainFrame = false;
+            mainFrameDocumentUncommitted = false;
+            activeSubframeNavigationUrls.Clear();
             adoptedMainDocumentPending = false;
             var currentUrl = webView.Source;
             if (!string.IsNullOrEmpty(currentUrl))
@@ -726,7 +826,13 @@ internal sealed class WebView2StandardTab : IDisposable
         EventHandler<CoreWebView2NavigationStartingEventArgs> onFrameNavigationStarting = (_, e) =>
         {
             if (WebView2ParityPolicy.IsDiagnosticsUrl(e.Uri) || !WebView2ParityPolicy.IsAllowedSubframeNavigation(e.Uri))
+            {
                 e.Cancel = true;
+            }
+            else if (!string.IsNullOrEmpty(e.Uri))
+            {
+                activeSubframeNavigationUrls.Add(e.Uri);
+            }
         };
 
         EventHandler<CoreWebView2PermissionRequestedEventArgs> onPermissionRequested = (_, e) =>
@@ -752,9 +858,15 @@ internal sealed class WebView2StandardTab : IDisposable
             frame.NavigationStarting += (_, navArgs) =>
             {
                 if (WebView2ParityPolicy.IsDiagnosticsUrl(navArgs.Uri) || !WebView2ParityPolicy.IsAllowedSubframeNavigation(navArgs.Uri))
+                {
                     navArgs.Cancel = true;
+                }
                 else
+                {
                     frameUri = navArgs.Uri;
+                    if (!string.IsNullOrEmpty(navArgs.Uri))
+                        activeSubframeNavigationUrls.Add(navArgs.Uri);
+                }
             };
             frame.PermissionRequested += (_, permArgs) =>
             {
@@ -1304,11 +1416,18 @@ internal sealed class WebView2StandardTab : IDisposable
 
     private void HandleResourceRequest(CoreWebView2 webView, CoreWebView2WebResourceRequestedEventArgs e)
     {
+        var isDiagnosticsReq = WebView2ParityPolicy.IsDiagnosticsUrl(e.Request.Uri);
+        var isUncommittedRedirectMainFrame = !isDiagnosticsReq &&
+            mainFrameDocumentUncommitted &&
+            !activeSubframeNavigationUrls.Contains(e.Request.Uri);
         bool isMainFrame = e.ResourceContext == CoreWebView2WebResourceContext.Document &&
-            ((pendingDiagnosticsMainFrame && WebView2ParityPolicy.IsDiagnosticsUrl(e.Request.Uri)) ||
-             (!WebView2ParityPolicy.IsDiagnosticsUrl(e.Request.Uri) &&
+            ((pendingDiagnosticsMainFrame && isDiagnosticsReq) ||
+             (!isDiagnosticsReq &&
               (adoptedMainDocumentPending ||
+               isUncommittedRedirectMainFrame ||
                (!string.IsNullOrEmpty(pendingMainFrameUrl) && string.Equals(e.Request.Uri, pendingMainFrameUrl, StringComparison.Ordinal)))));
+        if (isMainFrame && !isDiagnosticsReq)
+            pendingMainFrameUrl = e.Request.Uri;
 
         var topUrl = isMainFrame ? e.Request.Uri : (string.IsNullOrEmpty(webView.Source) ? pendingMainFrameUrl : webView.Source);
         var initiator = ExtractInitiatorHeader(e.Request.Headers);

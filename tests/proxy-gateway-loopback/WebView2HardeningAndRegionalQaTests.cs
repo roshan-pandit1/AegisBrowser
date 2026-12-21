@@ -2356,6 +2356,64 @@ internal static class WebView2HardeningAndRegionalQaTests
                     "ProxySettingsForm shows a subtle non-blocking cookie-isolation hint when configuring a proxy on 'default' and hides it on dedicated profiles");
             }
 
+            var savedDefaultProxy = proxyEditor.Save(
+                defaultDef,
+                new ProxyDraft(ProxyProtocol.Http, "127.0.0.1", transientProxy.Endpoint.Port, true, Guid.NewGuid(), "Default Proxy", true),
+                0,
+                new ProxyCredentials("def_user", "def_pass")).Configuration;
+            using (var savedDefaultDialog = new ProxySettingsForm(
+                proxyEditor,
+                defaultDef,
+                savedDefaultProxy,
+                _ => false,
+                credentialVault: vault))
+            {
+                savedDefaultDialog.ShowInTaskbar = false;
+                savedDefaultDialog.StartPosition = WinForms.FormStartPosition.Manual;
+                savedDefaultDialog.Location = new System.Drawing.Point(-32000, -32000);
+                savedDefaultDialog.Show();
+
+                var defBodyScroll = savedDefaultDialog.Controls.Find("ProxyBodyScroll", true).OfType<WinForms.Panel>().Single();
+                var defBodyLayout = savedDefaultDialog.Controls.Find("ProxyMainLayout", true).OfType<WinForms.TableLayoutPanel>().Single();
+                var defSavedHint = savedDefaultDialog.Controls.Find("DefaultProfileProxyHint", true).OfType<WinForms.Label>().Single();
+                var defQuickPaste = savedDefaultDialog.Controls.Find("ProxyQuickPaste", true).OfType<WinForms.TextBox>().Single();
+                var defHost = savedDefaultDialog.Controls.Find("ProxyHost", true).OfType<WinForms.TextBox>().Single();
+                var defPort = savedDefaultDialog.Controls.Find("ProxyPort", true).OfType<WinForms.NumericUpDown>().Single();
+                var defTestBtn = savedDefaultDialog.Controls.Find("TestSavedProxy", true).OfType<WinForms.Button>().Single();
+                var defSyncBtn = savedDefaultDialog.Controls.Find("SyncRegionFromProxy", true).OfType<WinForms.Button>().Single();
+                var defAdvToggle = savedDefaultDialog.Controls.Find("ToggleProxyAdvanced", true).OfType<WinForms.Button>().Single();
+                var defAdvPanel = savedDefaultDialog.Controls.Find("ProxyAdvancedPanel", true).OfType<WinForms.TableLayoutPanel>().Single();
+
+                static bool IsVisibleInScrollViewport(WinForms.Panel scroll, WinForms.Control target)
+                {
+                    if (!target.Visible || target.Parent is null) return false;
+                    var screenRect = target.Parent.RectangleToScreen(target.Bounds);
+                    var clientRect = scroll.RectangleToClient(screenRect);
+                    return clientRect.Top >= 0 && clientRect.Bottom <= scroll.ClientSize.Height;
+                }
+
+                var bottomEmptySpace = defBodyScroll.ClientSize.Height - defBodyLayout.Bottom;
+                var activeLeaf = savedDefaultDialog.ActiveControl;
+                while (activeLeaf is WinForms.ContainerControl cc && cc.ActiveControl is not null)
+                    activeLeaf = cc.ActiveControl;
+                var qpVis = IsVisibleInScrollViewport(defBodyScroll, defQuickPaste);
+                var hostVis = IsVisibleInScrollViewport(defBodyScroll, defHost);
+                var portVis = IsVisibleInScrollViewport(defBodyScroll, defPort);
+                var testVis = IsVisibleInScrollViewport(defBodyScroll, defTestBtn);
+                var syncVis = IsVisibleInScrollViewport(defBodyScroll, defSyncBtn);
+                check(defSavedHint.Visible &&
+                      !defAdvPanel.Visible &&
+                      defAdvToggle.Text == "Advanced \u25b8" &&
+                      !defBodyScroll.VerticalScroll.Visible &&
+                      defBodyScroll.AutoScrollPosition == System.Drawing.Point.Empty &&
+                      defBodyScroll.DisplayRectangle.Y == defBodyScroll.Padding.Top &&
+                      ReferenceEquals(activeLeaf, defQuickPaste) &&
+                      bottomEmptySpace >= 0 &&
+                      bottomEmptySpace <= defBodyScroll.Padding.Bottom + 12 &&
+                      qpVis && hostVis && portVis && testVis && syncVis,
+                    $"ProxySettingsForm on 'default' opens at top (AutoScrollPosition={defBodyScroll.AutoScrollPosition}, displayY={defBodyScroll.DisplayRectangle.Y}, bottomGap={bottomEmptySpace}px, vScroll={defBodyScroll.VerticalScroll.Visible}, active={activeLeaf?.Name}, hint={defSavedHint.Visible}, adv={!defAdvPanel.Visible}, vis=[{qpVis},{hostVis},{portVis},{testVis},{syncVis}], scrollH={defBodyScroll.ClientSize.Height}, layoutBottom={defBodyLayout.Bottom})");
+            }
+
             // 2. Live MainForm:
             //    (a) Startup pre-flight records verified proxy exit IP & country (198.51.100.210, US).
             //    (b) "Verify Proxy / IP" in More ▾ detects mid-session proxy IP/country rotation (198.51.100.210 -> 203.0.113.77 DE),
@@ -2495,16 +2553,64 @@ internal static class WebView2HardeningAndRegionalQaTests
                     const string expectedGbWarning = "Proxy IP changed: 203.0.113.77 \u2192 198.51.100.99 (GB) \u2014 re-syncing region";
                     await WaitForConditionAsync(
                         () => form.StandardTabCountForTests == 2 &&
+                              form.GetStandardTabCoreForTests(1) is not null &&
+                              form.GetStandardTabTitleForTests(1).Contains("Local diagnostics", StringComparison.OrdinalIgnoreCase) &&
                               form.StatusBarTextForTests.Contains(expectedGbWarning, StringComparison.Ordinal) &&
                               form.ProxyStatusBarLabelForTests.Contains("Europe/London", StringComparison.Ordinal) &&
                               form.CurrentStandardQaSettingsForTests.QaTimezoneId == "Europe/London",
                         TimeSpan.FromSeconds(12),
-                        "automatic >5-minute New Tab proxy drift detection");
+                        "automatic >5-minute New Tab proxy drift detection and clean Tab 1 initialization");
                     check(form.StatusBarTextForTests.Contains(expectedGbWarning, StringComparison.Ordinal) &&
                           form.ProxyStatusBarLabelForTests.Contains("Europe/London", StringComparison.Ordinal),
                         $"opening a new tab after >5 minutes automatically re-verifies proxy IP and re-syncs Regional QA on drift (status={form.StatusBarTextForTests}, proxy={form.ProxyStatusBarLabelForTests})");
 
-                    // Close Tab 1 so Tab 0 (session-storage-fixture) is active again.
+                    // Regression check: open another new tab after >5 minutes while background proxy check hangs (15s > 5s timeout)
+                    // AND immediately submit a URL while CoreWebView2 is still initializing (CoreWebView2 == null).
+                    // Verify background check runs off UI thread, never blocks EnsureCoreWebView2Async/Navigate, honors 5s timeout,
+                    // and never fail-closes the active proxy!
+                    var uiThreadId = Environment.CurrentManagedThreadId;
+                    simulatedNow = simulatedNow.AddMinutes(6);
+                    rotatingGeo.ResetCallTracking();
+                    rotatingGeo.ArtificialDelay = TimeSpan.FromSeconds(15);
+                    try
+                    {
+                        var navSw = System.Diagnostics.Stopwatch.StartNew();
+                        form.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.T);
+                        check(form.StandardTabCountForTests == 3 &&
+                              form.SubmitAddress($"http://session-hygiene.qa.invalid:{origin.Port}/session-storage-fixture"),
+                            "immediate URL submission on brand-new uninitialized tab queues cleanly while background >5-min proxy check starts");
+
+                        await WaitForConditionAsync(
+                            () => form.GetStandardTabCoreForTests(2) is not null &&
+                                  form.GetStandardTabTitleForTests(2) == "Session Fixture Ready",
+                            TimeSpan.FromSeconds(4.5),
+                            "new-tab initialization and queued URL navigation without waiting on slow background proxy verification");
+                        navSw.Stop();
+
+                        var tab2Core = form.GetStandardTabCoreForTests(2)!;
+                        var tab2Tz = await EvalStringAsync(tab2Core, "Intl.DateTimeFormat().resolvedOptions().timeZone")
+                            .WaitAsync(TimeSpan.FromSeconds(5));
+
+                        await WaitForConditionAsync(
+                            () => rotatingGeo.CallCount >= 1 && rotatingGeo.LastCallWasCanceled,
+                            TimeSpan.FromSeconds(8),
+                            "5s timeout cancellation on slow background >5-min proxy check");
+
+                        check(tab2Tz == "Europe/London" &&
+                              rotatingGeo.LastResolverThreadId != uiThreadId &&
+                              rotatingGeo.LastCallWasCanceled &&
+                              !form.CurrentStandardProxyStatusForTests.IsFailClosed &&
+                              gateway.CurrentMode == GatewayRoutingMode.Upstream,
+                            $"new-tab queued navigation completes in {navSw.ElapsedMilliseconds}ms with Europe/London timezone while slow background proxy check runs off UI thread (thread={rotatingGeo.LastResolverThreadId} vs ui={uiThreadId}), times out cleanly at ~5s, and keeps proxy active");
+                    }
+                    finally
+                    {
+                        rotatingGeo.ArtificialDelay = TimeSpan.Zero;
+                    }
+
+                    // Close Tab 2 and Tab 1 so Tab 0 (session-storage-fixture) is active again.
+                    form.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.W);
+                    await WaitForConditionAsync(() => form.StandardTabCountForTests == 2, TimeSpan.FromSeconds(5), "close tab 2");
                     form.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.W);
                     await WaitForConditionAsync(() => form.StandardTabCountForTests == 1, TimeSpan.FromSeconds(5), "close tab 1");
 
@@ -2632,18 +2738,57 @@ internal static class WebView2HardeningAndRegionalQaTests
     private sealed class MutableGeoResolver(ProxyGeoLocationResult initial) : IProxyGeoResolver
     {
         private ProxyGeoLocationResult current = initial;
+        private long artificialDelayTicks;
+        private int callCount;
+        private int lastResolverThreadId;
+        private int lastCallWasCanceled;
+
         public ProxyGeoLocationResult CurrentResult
         {
             get => Volatile.Read(ref current);
             set => Volatile.Write(ref current, value);
         }
 
-        public Task<ProxyGeoLocationResult> ResolveGeoAsync(
+        public TimeSpan ArtificialDelay
+        {
+            get => TimeSpan.FromTicks(Interlocked.Read(ref artificialDelayTicks));
+            set => Interlocked.Exchange(ref artificialDelayTicks, value.Ticks);
+        }
+
+        public int CallCount => Volatile.Read(ref callCount);
+        public int LastResolverThreadId => Volatile.Read(ref lastResolverThreadId);
+        public bool LastCallWasCanceled => Volatile.Read(ref lastCallWasCanceled) == 1;
+
+        public void ResetCallTracking()
+        {
+            Interlocked.Exchange(ref callCount, 0);
+            Interlocked.Exchange(ref lastResolverThreadId, 0);
+            Interlocked.Exchange(ref lastCallWasCanceled, 0);
+        }
+
+        public async Task<ProxyGeoLocationResult> ResolveGeoAsync(
             ProxyDraft draft,
             ProxyCredentials? credentials,
             string? customEndpoint,
-            CancellationToken cancellation) =>
-            Task.FromResult(Volatile.Read(ref current));
+            CancellationToken cancellation)
+        {
+            Interlocked.Exchange(ref lastResolverThreadId, Environment.CurrentManagedThreadId);
+            Interlocked.Increment(ref callCount);
+            var delay = ArtificialDelay;
+            if (delay > TimeSpan.Zero)
+            {
+                try
+                {
+                    await Task.Delay(delay, cancellation).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Exchange(ref lastCallWasCanceled, 1);
+                    throw;
+                }
+            }
+            return Volatile.Read(ref current);
+        }
     }
 
     private sealed class ScriptableHttpProxyServer : IDisposable
