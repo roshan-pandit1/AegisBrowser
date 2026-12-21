@@ -15,19 +15,29 @@ internal sealed class ProfileCopyForm : Form
     private readonly Button cancel = new() { Text = "Cancel", DialogResult = DialogResult.Cancel, AutoSize = true };
     public string? CreatedSlug { get; private set; }
 
-    public ProfileCopyForm(string title, string suggestedName, bool options, Func<string, string, bool, bool, bool, ProfileDefinition> create)
+    public ProfileCopyForm(
+        string title,
+        string suggestedName,
+        bool options,
+        Func<string, string, bool, bool, bool, ProfileDefinition> create,
+        string? suggestedSlug = null,
+        string? customDescription = null)
     {
         this.create = create; Text = title; AutoScaleMode = AutoScaleMode.Dpi; StartPosition = FormStartPosition.CenterParent;
-        Width = 580; Height = options ? 420 : 300; MinimumSize = new Size(460, 280);
+        Width = 580; Height = options ? 420 : 320; MinimumSize = new Size(460, 280);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 6, Padding = new Padding(16) };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130)); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (var i = 0; i < 4; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.Controls.Add(new Label { Text = "Storage slug", AutoSize = true }, 0, 0); layout.Controls.Add(slug, 1, 0);
+        if (!string.IsNullOrWhiteSpace(suggestedSlug)) slug.Text = suggestedSlug;
         layout.Controls.Add(new Label { Text = "Display name", AutoSize = true }, 0, 1); layout.Controls.Add(display, 1, 1); display.Text = suggestedName;
         var flags = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
         if (options) { flags.Controls.AddRange([notes, privacy, search]); }
-        flags.Controls.Add(new Label { Text = options ? "Clean copy only. Cookies, sessions and browser storage are not copied. Full duplication is unavailable." : "Creates fresh browser storage. Existing profiles are never replaced.", AutoSize = true, MaximumSize = new Size(380, 0) });
+        var noteText = customDescription ?? (options
+            ? "Clean copy only. Cookies, sessions and browser storage are not copied. Full duplication is unavailable."
+            : "Creates fresh browser storage. Existing profiles are never replaced.");
+        flags.Controls.Add(new Label { Text = noteText, AutoSize = true, MaximumSize = new Size(380, 0) });
         layout.Controls.Add(flags, 1, 2); layout.Controls.Add(message, 0, 4); layout.SetColumnSpan(message, 2);
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft };
         buttons.Controls.AddRange([cancel, save]); layout.Controls.Add(buttons, 0, 5); layout.SetColumnSpan(buttons, 2); Controls.Add(layout);

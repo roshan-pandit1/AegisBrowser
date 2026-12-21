@@ -38,7 +38,7 @@ internal sealed class ProxySettingsForm : Form
         AutoSize = true,
         AutoSizeMode = AutoSizeMode.GrowAndShrink,
         ColumnCount = 2,
-        RowCount = 12
+        RowCount = 13
     };
     private readonly Panel footerPanel = new()
     {
@@ -58,6 +58,18 @@ internal sealed class ProxySettingsForm : Form
         BackColor = SystemColors.ControlLight,
         Padding = new Padding(10, 6, 10, 6),
         Margin = new Padding(0, 0, 0, 8)
+    };
+    private readonly Label defaultProfileHint = new()
+    {
+        Name = "DefaultProfileProxyHint",
+        AccessibleName = "Default profile cookie isolation recommendation",
+        Dock = DockStyle.Fill,
+        AutoSize = true,
+        BackColor = Color.FromArgb(244, 248, 254),
+        ForeColor = Color.FromArgb(38, 72, 115),
+        Padding = new Padding(10, 5, 10, 5),
+        Margin = new Padding(0, 0, 0, 6),
+        Visible = false
     };
     private readonly TextBox quickPaste = new()
     {
@@ -339,7 +351,7 @@ internal sealed class ProxySettingsForm : Form
         // AutoSize column 0 guarantees labels never wrap mid-word at any Windows DPI scale.
         bodyLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         bodyLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        for (var i = 0; i < 12; i++)
+        for (var i = 0; i < 13; i++)
             bodyLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         static Label FieldLabel(string text, string? name = null) => new()
@@ -363,20 +375,24 @@ internal sealed class ProxySettingsForm : Form
         bodyLayout.Controls.Add(availabilityBanner, 0, 0);
         bodyLayout.SetColumnSpan(availabilityBanner, 2);
 
-        // Row 1 & 2: Quick paste input + inline confirmation/validation hint.
-        AddFieldRow(FieldLabel("Quick paste", "ProxyQuickPasteLabel"), quickPaste, 1);
-        bodyLayout.Controls.Add(quickPasteHint, 1, 2);
+        // Row 1: Subtle non-blocking recommendation when configuring a proxy on the shared 'default' profile.
+        bodyLayout.Controls.Add(defaultProfileHint, 0, 1);
+        bodyLayout.SetColumnSpan(defaultProfileHint, 2);
 
-        // Row 3: Simple Mode selector.
+        // Row 2 & 3: Quick paste input + inline confirmation/validation hint.
+        AddFieldRow(FieldLabel("Quick paste", "ProxyQuickPasteLabel"), quickPaste, 2);
+        bodyLayout.Controls.Add(quickPasteHint, 1, 3);
+
+        // Row 4: Simple Mode selector.
         protocol.Items.AddRange([
             "No proxy (direct)",
             "HTTP",
             "HTTPS",
             "SOCKS5h"
         ]);
-        AddFieldRow(FieldLabel("Mode", "ProxyModeLabel"), protocol, 3);
+        AddFieldRow(FieldLabel("Mode", "ProxyModeLabel"), protocol, 4);
 
-        // Row 4: Host (75%) + Port (25%) on a single row.
+        // Row 5: Host (75%) + Port (25%) on a single row.
         var hostPortRow = new TableLayoutPanel
         {
             Name = "ProxyHostPortRow",
@@ -404,12 +420,12 @@ internal sealed class ProxySettingsForm : Form
         hostPortRow.Controls.Add(host, 0, 0);
         hostPortRow.Controls.Add(portLabel, 1, 0);
         hostPortRow.Controls.Add(port, 2, 0);
-        AddFieldRow(FieldLabel("Host", "ProxyHostLabel"), hostPortRow, 4);
+        AddFieldRow(FieldLabel("Host", "ProxyHostLabel"), hostPortRow, 5);
 
-        // Row 5: Optional Username directly usable when a proxy mode is selected.
-        AddFieldRow(FieldLabel("Username", "ProxyUsernameLabel"), username, 5);
+        // Row 6: Optional Username directly usable when a proxy mode is selected.
+        AddFieldRow(FieldLabel("Username", "ProxyUsernameLabel"), username, 6);
 
-        // Row 6 & 7: Optional Password + Show/Hide toggle + conditional Clear saved credentials.
+        // Row 7 & 8: Optional Password + Show/Hide toggle + conditional Clear saved credentials.
         var passwordRow = new TableLayoutPanel
         {
             Name = "ProxyPasswordRow",
@@ -428,10 +444,10 @@ internal sealed class ProxySettingsForm : Form
         passwordRow.Controls.Add(password, 0, 0);
         passwordRow.Controls.Add(togglePassword, 1, 0);
         passwordRow.Controls.Add(clearCredentials, 2, 0);
-        AddFieldRow(FieldLabel("Password", "ProxyPasswordLabel"), passwordRow, 6);
-        bodyLayout.Controls.Add(credentialHint, 1, 7);
+        AddFieldRow(FieldLabel("Password", "ProxyPasswordLabel"), passwordRow, 7);
+        bodyLayout.Controls.Add(credentialHint, 1, 8);
 
-        // Row 8: Prominent Test connection + Sync Region from Proxy + Cancel test (while running) + inline plain-language result.
+        // Row 9: Prominent Test connection + Sync Region from Proxy + Cancel test (while running) + inline plain-language result.
         var testRow = new TableLayoutPanel
         {
             Name = "ProxyTestRow",
@@ -451,11 +467,11 @@ internal sealed class ProxySettingsForm : Form
         testRow.Controls.Add(syncRegion, 1, 0);
         testRow.Controls.Add(cancelTest, 2, 0);
         testRow.Controls.Add(testResult, 3, 0);
-        bodyLayout.Controls.Add(testRow, 1, 8);
+        bodyLayout.Controls.Add(testRow, 1, 9);
 
-        // Row 9 & 10: Collapsible "Advanced ▸" section (collapsed by default).
+        // Row 10 & 11: Collapsible "Advanced ▸" section (collapsed by default).
         advancedToggle.FlatAppearance.BorderSize = 0;
-        bodyLayout.Controls.Add(advancedToggle, 0, 9);
+        bodyLayout.Controls.Add(advancedToggle, 0, 10);
         bodyLayout.SetColumnSpan(advancedToggle, 2);
 
         advancedPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -494,11 +510,11 @@ internal sealed class ProxySettingsForm : Form
         advancedPanel.Controls.Add(diagnosticWarning, 0, 3);
         advancedPanel.SetColumnSpan(diagnosticWarning, 2);
 
-        bodyLayout.Controls.Add(advancedPanel, 0, 10);
+        bodyLayout.Controls.Add(advancedPanel, 0, 11);
         bodyLayout.SetColumnSpan(advancedPanel, 2);
 
-        // Row 11: Validation / save / transfer feedback banner.
-        bodyLayout.Controls.Add(feedback, 0, 11);
+        // Row 12: Validation / save / transfer feedback banner.
+        bodyLayout.Controls.Add(feedback, 0, 12);
         bodyLayout.SetColumnSpan(feedback, 2);
 
         bodyScrollPanel.Controls.Add(bodyLayout);
@@ -525,6 +541,7 @@ internal sealed class ProxySettingsForm : Form
         Controls.Add(footerPanel);
 
         // Auto-toggle visibility of dynamic hint labels whenever their text changes.
+        defaultProfileHint.TextChanged += (_, _) => SetDynamicLabelVisibility(defaultProfileHint);
         quickPasteHint.TextChanged += (_, _) => SetDynamicLabelVisibility(quickPasteHint);
         credentialHint.TextChanged += (_, _) => SetDynamicLabelVisibility(credentialHint);
         feedback.TextChanged += (_, _) => SetDynamicLabelVisibility(feedback);
@@ -795,6 +812,18 @@ internal sealed class ProxySettingsForm : Form
         import.Enabled = transfer is not null && !busy;
         diagnosticEndpoint.Enabled = !busy;
         save.Enabled = cancel.Enabled = !busy;
+        UpdateDefaultProfileHint();
+    }
+
+    private bool IsDefaultProfile => string.Equals(profile.Slug, "default", StringComparison.OrdinalIgnoreCase);
+
+    private void UpdateDefaultProfileHint()
+    {
+        var hasProxyConfiguredOrSelected = protocol.SelectedIndex > 0 ||
+            (currentSaved is not null && currentSaved.Settings.Protocol != ProxyProtocol.Direct);
+        defaultProfileHint.Text = IsDefaultProfile && hasProxyConfiguredOrSelected
+            ? "Tip: Configuring a proxy on the 'default' profile shares existing cookies and storage. Use a dedicated profile (or Clone as Fresh Profile in Profiles) for clean cookie isolation."
+            : "";
     }
 
     private (ProxyDraft Draft, ProxyCredentials? Replacement) BuildDraftFromEditor()

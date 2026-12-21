@@ -306,6 +306,17 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     // does not authorize browsing or identify a particular request.
     public Failure LastFailure => (Failure)Volatile.Read(ref lastFailure);
     public string? LastUpstreamError => Volatile.Read(ref lastUpstreamError);
+    public event Action? UpstreamErrorStateChanged;
+
+    private void SetLastUpstreamError(string? value)
+    {
+        var previous = Interlocked.Exchange(ref lastUpstreamError, value);
+        if (!string.Equals(previous, value, StringComparison.Ordinal))
+        {
+            try { UpstreamErrorStateChanged?.Invoke(); }
+            catch { }
+        }
+    }
 
     public GatewayRoutingMode CurrentMode
     {
@@ -491,6 +502,8 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     private void SwapRoute(GatewayRoute nextRoute)
     {
         GatewayRoute? previous;
+        string? previousError;
+        var nextError = nextRoute.Mode == GatewayRoutingMode.FailClosed ? "502 Bad Gateway (proxy fail-closed)" : null;
         lock (routeGate)
         {
             if (Volatile.Read(ref disposed) != 0)
@@ -500,9 +513,14 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
             }
             previous = currentRoute;
             currentRoute = nextRoute;
-            Volatile.Write(ref lastUpstreamError, nextRoute.Mode == GatewayRoutingMode.FailClosed ? "502 Bad Gateway (proxy fail-closed)" : null);
+            previousError = Interlocked.Exchange(ref lastUpstreamError, nextError);
         }
         previous?.RetireAndRelease();
+        if (!string.Equals(previousError, nextError, StringComparison.Ordinal))
+        {
+            try { UpstreamErrorStateChanged?.Invoke(); }
+            catch { }
+        }
     }
 
     private GatewayRoute AcquireCurrentRoute()
@@ -890,10 +908,10 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                                 var request = new Request(targetIsIp ? new IPEndPoint(targetIp!, target.Port) : null, targetIsIp ? null : targetHost,
                                     target.Port, connect, "", "");
                                 await ConnectSocksAsync(upstreamStream, request, routeCredentials, deadline.Token).ConfigureAwait(false);
+                                SetLastUpstreamError(null);
                                 if (connect)
                                 {
                                     responseStarted = true;
-                                    Volatile.Write(ref lastUpstreamError, null);
                                     await stream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), deadline.Token).ConfigureAwait(false);
                                 }
                                 else
@@ -933,7 +951,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                                 // not forward them to the browser (or expose their contents).
                                 if (route.Mode == GatewayRoutingMode.Upstream && routeProtocol != ProxyProtocol.Socks5 && status == 407)
                                 {
-                                    Volatile.Write(ref lastUpstreamError, "HTTP 407 Proxy Authentication Required (invalid-credentials)");
+                                    SetLastUpstreamError("HTTP 407 Proxy Authentication Required (invalid-credentials)");
                                     throw new Http407ObservedException();
                                 }
                                 var interim = status is >= 100 and < 200 && status != 101;
@@ -943,9 +961,9 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                                     if (route.Mode == GatewayRoutingMode.Upstream)
                                     {
                                         if ((connect && status >= 400) || (!connect && status is 502 or 503 or 504))
-                                            Volatile.Write(ref lastUpstreamError, FormatUpstreamHttpStatus(status, responseParts));
-                                        else if (status is >= 200 and < 400)
-                                            Volatile.Write(ref lastUpstreamError, null);
+                                            SetLastUpstreamError(FormatUpstreamHttpStatus(status, responseParts));
+                                        else if (connect ? (status is >= 200 and < 300) : (status is >= 200 and < 500 && status != 407))
+                                            SetLastUpstreamError(null);
                                     }
                                 }
                                 await stream.WriteAsync(Encoding.Latin1.GetBytes(response), deadline.Token).ConfigureAwait(false);
@@ -983,13 +1001,13 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                     if (!stopping.IsCancellationRequested && !route.IsRetired)
                     {
                         if (ex is Http407ObservedException)
-                            Volatile.Write(ref lastUpstreamError, "HTTP 407 Proxy Authentication Required (invalid-credentials)");
+                            SetLastUpstreamError("HTTP 407 Proxy Authentication Required (invalid-credentials)");
                         else if (ex is ProxyAuthenticationRejectedException authEx)
-                            Volatile.Write(ref lastUpstreamError, authEx.Detail);
+                            SetLastUpstreamError(authEx.Detail);
                         else if (ex is UpstreamProxyStatusException upstreamEx)
-                            Volatile.Write(ref lastUpstreamError, upstreamEx.Detail);
+                            SetLastUpstreamError(upstreamEx.Detail);
                         else if (route.Mode == GatewayRoutingMode.FailClosed)
-                            Volatile.Write(ref lastUpstreamError, "502 Bad Gateway (proxy fail-closed)");
+                            SetLastUpstreamError("502 Bad Gateway (proxy fail-closed)");
                         else if (route.Mode == GatewayRoutingMode.Upstream)
                         {
                             var detail = ex switch
@@ -999,7 +1017,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                                 SocketException sockEx => $"Upstream proxy unreachable ({sockEx.SocketErrorCode}) — 502 Bad Gateway",
                                 _ => "502 Bad Gateway (upstream proxy error)"
                             };
-                            Volatile.Write(ref lastUpstreamError, detail);
+                            SetLastUpstreamError(detail);
                         }
                     }
                     if (!responseStarted && !stopping.IsCancellationRequested)

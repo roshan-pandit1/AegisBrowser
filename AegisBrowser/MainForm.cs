@@ -309,6 +309,18 @@ public sealed partial class MainForm : Form
         proxyMenu.Name = "OpenProxySettings";
         proxyMenu.AccessibleName = "Proxy settings";
         proxyMenu.Visible = standardProfilesRoot is not null && standardProfileLease is not null;
+        var verifyProxyMenu = new ToolStripMenuItem("Verify Proxy / IP", null, async (_, _) => await VerifyActiveProxyAndDetectDriftAsync(isUserInitiated: true))
+        {
+            Name = "VerifyProxyIp",
+            AccessibleName = "Verify Proxy / IP"
+        };
+        menu.Items.Add(verifyProxyMenu);
+        var clearSessionMenu = new ToolStripMenuItem("Clear session data (Ctrl+Shift+Delete)", null, async (_, _) => await ClearStandardSessionDataAsync())
+        {
+            Name = "ClearSessionData",
+            AccessibleName = "Clear session data"
+        };
+        menu.Items.Add(clearSessionMenu);
         var bookmarkMenu = menu.Items.Add("Bookmarks (Ctrl+Shift+O)", null, (_, _) => OpenBookmarks());
         bookmarkMenu.Name = "OpenBookmarks";
         bookmarkMenu.Visible = bookmarks is not null;
@@ -337,6 +349,8 @@ public sealed partial class MainForm : Form
             pauseHistory.Text = sessionHistory.IsPaused ? "Resume history recording (paused)" : "Pause history recording (active)";
             showBookmarksBarMenu.Checked = bookmarksBar.Visible;
             restoreTabsMenu.Checked = uiSessionState.RestorePreviousTabs;
+            verifyProxyMenu.Enabled = !experimentalWebView;
+            clearSessionMenu.Enabled = !experimentalWebView;
         };
         more.Name = "BrowserMore";
         more.ContextMenuStrip = menu;
@@ -398,6 +412,12 @@ public sealed partial class MainForm : Form
         bottom.Items.Add(proxyStatusLabel);
         bottom.Items.Add(status);
         UpdateStandardProxyStatusBar();
+        if (standardDeveloperGateway is not null)
+        {
+            void OnGatewayUpstreamErrorChanged() => Post(HandleGatewayUpstreamErrorTransition);
+            standardDeveloperGateway.UpstreamErrorStateChanged += OnGatewayUpstreamErrorChanged;
+            Disposed += (_, _) => standardDeveloperGateway.UpstreamErrorStateChanged -= OnGatewayUpstreamErrorChanged;
+        }
         Controls.Add(tabs);
         Controls.Add(shell);
         Controls.Add(bottom);
@@ -871,6 +891,9 @@ public sealed partial class MainForm : Form
             case Keys.Control | Keys.J:
                 OpenDownloads();
                 break;
+            case Keys.Control | Keys.Shift | Keys.Delete:
+                _ = ClearStandardSessionDataAsync();
+                break;
             case Keys.Control | Keys.L:
             case Keys.Alt | Keys.D:
                 FocusAndSelectAddressBar();
@@ -975,6 +998,7 @@ public sealed partial class MainForm : Form
 
     internal ChromeTabStripControl TabStripForTests => chromeTabs;
     internal ContextMenuStrip TabContextMenuForTests => tabContextMenu;
+    internal ContextMenuStrip? MoreMenuForTests => Controls.Find("BrowserMore", true).OfType<Button>().FirstOrDefault()?.ContextMenuStrip;
     internal FlowLayoutPanel BookmarksBarForTests => bookmarksBar;
     internal Button ZoomBadgeForTests => zoomBadge;
     internal DownloadsForm? DownloadsWindowForTests => downloadsWindow is { IsDisposed: false } ? downloadsWindow : null;

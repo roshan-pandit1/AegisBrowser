@@ -10,6 +10,7 @@ public sealed class ProfileManagerForm : Form
     private readonly ProfileProcessSupervisor processes;
     private readonly ProfileDashboard dashboard;
     private readonly IProfileDuplicationService duplication;
+    private readonly ProfileFreshCloner freshCloner;
     private readonly ProfileTemplateRepository templateRepository;
     private readonly ProfileTemplateService templates;
     private readonly ProfileBulkOperations bulk;
@@ -45,6 +46,7 @@ public sealed class ProfileManagerForm : Form
     private readonly Button openDetails = new() { Text = "Launch", AccessibleName = "Launch selected profile", AutoSize = true };
     private readonly Button editDetails = new() { Text = "Edit", AccessibleName = "Edit selected profile", AutoSize = true };
     private readonly Button proxyDetails = new() { Name = "EditProxyDraft", Text = "Proxy settings", AccessibleName = "Edit saved proxy settings", AutoSize = true };
+    private readonly Button cloneFreshDetails = new() { Name = "CloneFreshProfile", Text = "Clone as Fresh Profile", AccessibleName = "Clone selected profile as fresh profile", AutoSize = true };
     private readonly ContextMenuStrip actions = new();
     private IReadOnlyList<DashboardProfile> allProfiles = [];
     private readonly HashSet<Guid> selectedIds = [];
@@ -77,6 +79,7 @@ public sealed class ProfileManagerForm : Form
         proxyPresetTransfer = new ProxyPresetTransfer(root, proxyPresets);
         dashboard = new ProfileDashboard(root, repository, processes, proxyRepository);
         duplication = new ProfileDuplicationService(root, repository);
+        freshCloner = new ProfileFreshCloner(root, repository, proxyRepository, proxyVault, activeProfileSlug, activeProfileProxyEditor);
         bulk = new ProfileBulkOperations(root, repository, duplication);
         templateRepository = new ProfileTemplateRepository(root);
         templates = new ProfileTemplateService(root, repository, templateRepository);
@@ -201,7 +204,8 @@ public sealed class ProfileManagerForm : Form
         DesktopStyle.Button(openDetails, primary: true);
         DesktopStyle.Button(editDetails);
         DesktopStyle.Button(proxyDetails);
-        detailButtons.Controls.AddRange([openDetails, editDetails, proxyDetails]); detailPanel.Controls.Add(detailButtons, 0, 2);
+        DesktopStyle.Button(cloneFreshDetails);
+        detailButtons.Controls.AddRange([openDetails, editDetails, proxyDetails, cloneFreshDetails]); detailPanel.Controls.Add(detailButtons, 0, 2);
         main.Controls.Add(detailPanel, 1, 0); content.Controls.Add(main, 0, 4);
         content.Controls.Add(summary, 0, 5);
         feedback.AutoSize = true;
@@ -210,6 +214,7 @@ public sealed class ProfileManagerForm : Form
         actions.Items.Add("Launch", null, async (_, _) => await LaunchSelected());
         actions.Items.Add("Edit metadata", null, async (_, _) => await EditSelected());
         actions.Items.Add("Proxy settings", null, async (_, _) => await EditProxyDraft());
+        actions.Items.Add("Clone as Fresh Profile", null, async (_, _) => await CloneSelectedAsFreshProfileAsync()).Name = "ActionCloneFreshProfile";
         actions.Items.Add("Duplicate clean profile", null, async (_, _) => await DuplicateSelected());
         actions.Items.Add("Save as template", null, async (_, _) => await SaveTemplate());
         actions.Items.Add("Recover interrupted settings", null, async (_, _) => await RecoverSettings());
@@ -255,6 +260,7 @@ public sealed class ProfileManagerForm : Form
         openDetails.Click += async (_, _) => await LaunchSelected();
         editDetails.Click += async (_, _) => await EditSelected();
         proxyDetails.Click += async (_, _) => await EditProxyDraft();
+        cloneFreshDetails.Click += async (_, _) => await CloneSelectedAsFreshProfileAsync();
         refreshTimer.Tick += async (_, _) => await RefreshProfiles();
         KeyDown += async (_, e) =>
         {
@@ -434,7 +440,7 @@ public sealed class ProfileManagerForm : Form
     private void ShowDetails()
     {
         var p = Selected;
-        openDetails.Enabled = p?.CanLaunch == true; editDetails.Enabled = proxyDetails.Enabled = p is not null;
+        openDetails.Enabled = p?.CanLaunch == true; editDetails.Enabled = proxyDetails.Enabled = cloneFreshDetails.Enabled = p is not null;
         if (p is null) { details.Text = "Select a profile to view its details."; return; }
         var m = p.Metadata;
         var deviceInfo = m is null ? "—" : (repository.GetDeviceFingerprint(m.Id)?.SummaryText ?? "Disabled");
@@ -560,6 +566,35 @@ public sealed class ProfileManagerForm : Form
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or Win32Exception)
         { if (!IsDisposed) { feedback.Text = "Could not launch profile: " + ex.Message; await RefreshProfiles(profile.Slug); } }
+    }
+
+    private async Task CloneSelectedAsFreshProfileAsync()
+    {
+        var selected = Selected; if (selected is null) return;
+        try
+        {
+            var source = await Task.Run(() => dashboard.PrepareEdit(selected.Slug));
+            var suggestedSlug = await Task.Run(() => freshCloner.SuggestFreshSlug(source.Slug));
+            if (IsDisposed) return;
+            var suggestedDisplay = source.DisplayName.Length <= 52 ? $"{source.DisplayName} (Fresh)" : source.DisplayName;
+            using var form = new ProfileCopyForm(
+                "Clone as Fresh Profile",
+                suggestedDisplay,
+                options: false,
+                create: (slug, name, _, _, _) => freshCloner.CloneAsFreshProfile(source, slug, name),
+                suggestedSlug: suggestedSlug,
+                customDescription: "Copies proxy (+ protected credentials), Regional QA, privacy, search, and fingerprint settings into a brand-new profile with a clean user-data directory (zero old cookies or storage).");
+            if (form.ShowDialog(this) == DialogResult.OK && !IsDisposed)
+            {
+                await RefreshProfiles(form.CreatedSlug, manual: false);
+                if (!IsDisposed)
+                    feedback.Text = $"Cloned '{source.DisplayName}' into fresh profile '{form.CreatedSlug}' with clean cookies & storage.";
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+        {
+            if (!IsDisposed) feedback.Text = "Could not clone profile: " + ex.Message;
+        }
     }
 
     private async Task DuplicateSelected()

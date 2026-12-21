@@ -27,11 +27,15 @@ internal static class WebView2HardeningAndRegionalQaTests
             await RunChromeFeaturesAndFocusedWebViewShortcutsTestsAsync(check);
             await RunEmbeddedMarkerHidingAndStartupProxyGeoGuardTestsAsync(check);
             await RunSurveyRouterStabilityAndRecoveryTestsAsync(check);
+            await RunSessionHygieneIpDriftAndProfileCloneTestsAsync(check);
         });
     }
 
     public static Task RunSurveyRouterOnlyAsync(Action<bool, string> check) =>
         RunOnStaAsync(() => RunSurveyRouterStabilityAndRecoveryTestsAsync(check));
+
+    public static Task RunSessionHygieneOnlyAsync(Action<bool, string> check) =>
+        RunOnStaAsync(() => RunSessionHygieneIpDriftAndProfileCloneTestsAsync(check));
 
     private static int CountFlagOccurrences(string arguments, string flagPrefix) =>
         arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries)
@@ -1282,6 +1286,37 @@ internal static class WebView2HardeningAndRegionalQaTests
         if (ctrl) PostMessageW(targetHwnd, WM_KEYUP, new IntPtr(VK_CONTROL), unchecked((IntPtr)0xC01D0001u));
     }
 
+    private static async Task<bool> SubmitAddressAndWaitAsync(MainForm form, CoreWebView2 core, string address, TimeSpan timeout)
+    {
+        ulong? targetNavId = null;
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnStarting(object? s, CoreWebView2NavigationStartingEventArgs e)
+        {
+            targetNavId ??= e.NavigationId;
+        }
+        void OnCompleted(object? s, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (!targetNavId.HasValue || e.NavigationId != targetNavId.Value)
+                return;
+            core.NavigationStarting -= OnStarting;
+            core.NavigationCompleted -= OnCompleted;
+            tcs.TrySetResult(e.IsSuccess);
+        }
+        core.NavigationStarting += OnStarting;
+        core.NavigationCompleted += OnCompleted;
+        try
+        {
+            if (!form.SubmitAddress(address))
+                return false;
+            return await tcs.Task.WaitAsync(timeout);
+        }
+        finally
+        {
+            core.NavigationStarting -= OnStarting;
+            core.NavigationCompleted -= OnCompleted;
+        }
+    }
+
     private static async Task CloseMainFormCleanlyAsync(MainForm form)
     {
         if (form.IsDisposed) return;
@@ -1753,16 +1788,7 @@ internal static class WebView2HardeningAndRegionalQaTests
                         "internal aegis-diagnostics.invalid page continues rendering cleanly with WebView2 marker hiding active");
 
                     // Public HTTP origin check through SOCKS5h proxy:
-                    var pubNavDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    void OnPubNav(object? s, CoreWebView2NavigationCompletedEventArgs e)
-                    {
-                        if (!e.IsSuccess && e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
-                        core1.NavigationCompleted -= OnPubNav;
-                        pubNavDone.TrySetResult(e.IsSuccess);
-                    }
-                    core1.NavigationCompleted += OnPubNav;
-                    form1.SubmitAddress($"http://public-audit.qa.invalid:{origin.Port}/chrome-focus-host");
-                    check(await pubNavDone.Task.WaitAsync(TimeSpan.FromSeconds(12)),
+                    check(await SubmitAddressAndWaitAsync(form1, core1, $"http://public-audit.qa.invalid:{origin.Port}/chrome-focus-host", TimeSpan.FromSeconds(12)),
                         "public HTTP page loads through SOCKS5h proxy for embedded-marker audit");
 
                     var publicMarkerObs = await EvalAsyncScriptAsync(core1, """
@@ -1791,16 +1817,7 @@ internal static class WebView2HardeningAndRegionalQaTests
 
                     // Secure-context [SecureContext] check for Client Hints brands & Sec-CH-UA / Sec-CH-UA-Full-Version-List headers:
                     gateway1.SwitchToDirect();
-                    var secNavDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    void OnSecNav(object? s, CoreWebView2NavigationCompletedEventArgs e)
-                    {
-                        if (!e.IsSuccess && e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
-                        core1.NavigationCompleted -= OnSecNav;
-                        secNavDone.TrySetResult(e.IsSuccess);
-                    }
-                    core1.NavigationCompleted += OnSecNav;
-                    form1.SubmitAddress($"http://127.0.0.1:{origin.Port}/echo-page");
-                    check(await secNavDone.Task.WaitAsync(TimeSpan.FromSeconds(12)),
+                    check(await SubmitAddressAndWaitAsync(form1, core1, $"http://127.0.0.1:{origin.Port}/echo-page", TimeSpan.FromSeconds(12)),
                         "secure-context page loads with Accept-CH for full Client Hints header audit");
 
                     var brandAuditObs = await EvalAsyncScriptAsync(core1, """
@@ -1932,16 +1949,7 @@ internal static class WebView2HardeningAndRegionalQaTests
                     var core2 = form2.GetStandardTabCoreForTests(0)!;
 
                     // Verify proxied public origin navigation first, then [SecureContext] loopback navigation for navigator.geolocation.
-                    var usProxiedNavDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    void OnUsProxiedNav(object? s, CoreWebView2NavigationCompletedEventArgs e)
-                    {
-                        if (!e.IsSuccess && e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
-                        core2.NavigationCompleted -= OnUsProxiedNav;
-                        usProxiedNavDone.TrySetResult(e.IsSuccess);
-                    }
-                    core2.NavigationCompleted += OnUsProxiedNav;
-                    form2.SubmitAddress($"http://us-city.qa.invalid:{origin.Port}/echo-page");
-                    check(await usProxiedNavDone.Task.WaitAsync(TimeSpan.FromSeconds(12)),
+                    check(await SubmitAddressAndWaitAsync(form2, core2, $"http://us-city.qa.invalid:{origin.Port}/echo-page", TimeSpan.FromSeconds(12)),
                         "proxied navigation to us-city.qa.invalid succeeds after automatic startup geo-sync");
                     var proxiedTz = await EvalStringAsync(core2, "Intl.DateTimeFormat().resolvedOptions().timeZone");
                     check(proxiedTz == "America/New_York",
@@ -1966,16 +1974,7 @@ internal static class WebView2HardeningAndRegionalQaTests
                             e.Handled = true;
                         }
                     };
-                    var nyLoopbackNavDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    void OnNyLoopbackNav(object? s, CoreWebView2NavigationCompletedEventArgs e)
-                    {
-                        if (!e.IsSuccess && e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
-                        core2Geo.NavigationCompleted -= OnNyLoopbackNav;
-                        nyLoopbackNavDone.TrySetResult(e.IsSuccess);
-                    }
-                    core2Geo.NavigationCompleted += OnNyLoopbackNav;
-                    form2.SubmitAddress($"http://127.0.0.1:{origin.Port}/echo-page");
-                    check(await nyLoopbackNavDone.Task.WaitAsync(TimeSpan.FromSeconds(12)),
+                    check(await SubmitAddressAndWaitAsync(form2, core2Geo, $"http://127.0.0.1:{origin.Port}/echo-page", TimeSpan.FromSeconds(12)),
                         "top-level user navigation to loopback [SecureContext] test origin succeeds for geolocation verification");
 
                     var nyPageObs = await EvalAsyncScriptAsync(core2Geo, """
@@ -2302,6 +2301,455 @@ internal static class WebView2HardeningAndRegionalQaTests
         finally
         {
             await DeleteTempDirSafeAsync(profilesRoot);
+        }
+    }
+
+    private static async Task RunSessionHygieneIpDriftAndProfileCloneTestsAsync(Action<bool, string> check)
+    {
+        using var origin = new ProbeHttpServer();
+        using var transientProxy = new ScriptableHttpProxyServer(origin.Port);
+        var liveVer = WebView2RegionalQa.TryGetAvailableBrowserVersion() ?? "Evergreen";
+        var profilesRoot = CreateTempDir("aegis-wv2-session-hygiene-");
+
+        try
+        {
+            var profileRepo = new ProfileRepository(profilesRoot);
+            var proxyRepo = new ProxyRepository(profilesRoot);
+            var vault = new ProxyCredentialVault(profilesRoot);
+            var proxyEditor = new ProxyConfigurationEditor(profilesRoot, proxyRepo, vault);
+
+            // 1. Default-profile subtle proxy hint in ProxySettingsForm + non-default clean hiding:
+            var defaultPath = BrowserPolicy.ProfilePath(profilesRoot, "default");
+            Directory.CreateDirectory(defaultPath);
+            ProfileDefinition defaultDef;
+            using (var defaultLease = new ProfileLease(defaultPath))
+            {
+                defaultDef = profileRepo.GetOrMigrate("default", defaultLease);
+            }
+            var dedicatedDef = profileRepo.Create("dedicated-survey");
+
+            using (var defaultProxyDialog = new ProxySettingsForm(proxyEditor, defaultDef, null, _ => false))
+            using (var dedicatedProxyDialog = new ProxySettingsForm(proxyEditor, dedicatedDef, null, _ => false))
+            {
+                defaultProxyDialog.ShowInTaskbar = false;
+                defaultProxyDialog.StartPosition = WinForms.FormStartPosition.Manual;
+                defaultProxyDialog.Location = new System.Drawing.Point(-32000, -32000);
+                defaultProxyDialog.Show();
+
+                dedicatedProxyDialog.ShowInTaskbar = false;
+                dedicatedProxyDialog.StartPosition = WinForms.FormStartPosition.Manual;
+                dedicatedProxyDialog.Location = new System.Drawing.Point(-32000, -32000);
+                dedicatedProxyDialog.Show();
+
+                var defHint = defaultProxyDialog.Controls.Find("DefaultProfileProxyHint", true).OfType<WinForms.Label>().Single();
+                var defProto = defaultProxyDialog.Controls.Find("ProxyProtocol", true).OfType<WinForms.ComboBox>().Single();
+                var dedHint = dedicatedProxyDialog.Controls.Find("DefaultProfileProxyHint", true).OfType<WinForms.Label>().Single();
+                var dedProto = dedicatedProxyDialog.Controls.Find("ProxyProtocol", true).OfType<WinForms.ComboBox>().Single();
+
+                check(!defHint.Visible, "DefaultProfileProxyHint stays hidden when default profile uses No proxy (direct)");
+                defProto.SelectedIndex = (int)ProxyProtocol.Http;
+                dedProto.SelectedIndex = (int)ProxyProtocol.Http;
+                check(defHint.Visible &&
+                      defHint.Text.Contains("default", StringComparison.OrdinalIgnoreCase) &&
+                      defHint.Text.Contains("cookie", StringComparison.OrdinalIgnoreCase) &&
+                      !dedHint.Visible,
+                    "ProxySettingsForm shows a subtle non-blocking cookie-isolation hint when configuring a proxy on 'default' and hides it on dedicated profiles");
+            }
+
+            // 2. Live MainForm:
+            //    (a) Startup pre-flight records verified proxy exit IP & country (198.51.100.210, US).
+            //    (b) "Verify Proxy / IP" in More ▾ detects mid-session proxy IP/country rotation (198.51.100.210 -> 203.0.113.77 DE),
+            //        surfaces "Proxy IP changed: 198.51.100.210 → 203.0.113.77 (DE) — re-syncing region", and updates live WebView2 Regional QA.
+            //    (c) Automatic >5-minute elapsed NewTab check detects rotation to 198.51.100.99 (GB) and re-syncs Europe/London live.
+            //    (d) Transient upstream HTTP 502 error in status bar auto-clears once the next request succeeds.
+            //    (e) One-click "Clear session data" (More ▾ & Ctrl+Shift+Delete) wipes cookies, LocalStorage, IndexedDB, CacheStorage, and disk cache
+            //        while preserving bookmarks, proxy settings, and Regional QA.
+            //    (f) ProfileManagerForm exposes "Clone as Fresh Profile" and clones an active proxied profile with zero old cookies/storage.
+            var hygienePath = BrowserPolicy.ProfilePath(profilesRoot, dedicatedDef.Slug);
+            new QaRegionalSettingsStore(hygienePath).Save(new QaRegionalSettings
+            {
+                QaTimezoneId = "America/New_York",
+                QaLocale = "en-US",
+                QaAcceptLanguage = "en-US,en;q=0.9",
+                QaLatitude = 40.7128,
+                QaLongitude = -74.0060,
+                QaAccuracyMeters = 5000.0
+            });
+            var savedProxy = proxyEditor.Save(
+                dedicatedDef,
+                new ProxyDraft(ProxyProtocol.Http, "127.0.0.1", transientProxy.Endpoint.Port, true, Guid.NewGuid(), "Rotating Exit", true),
+                0,
+                new ProxyCredentials("rot_user", "rot_pass")).Configuration;
+            var cleanFp = profileRepo.SetDeviceFingerprintMode(dedicatedDef, FingerprintIsolationMode.CdpOnlyClean);
+
+            var simulatedNow = DateTimeOffset.UtcNow;
+            var rotatingGeo = new MutableGeoResolver(
+                new ProxyGeoLocationResult(
+                    ProxyProtocol.Http,
+                    ProxyTransportOutcome.Connected,
+                    simulatedNow,
+                    TimeSpan.FromMilliseconds(15),
+                    "198.51.100.210",
+                    "US",
+                    ProxyGeoMapper.BuildRegionalSettings("America/New_York", "US", "en-US", 40.7128, -74.0060, 5000.0),
+                    "Connected"));
+
+            await using (var gateway = LoopbackProxyGateway.StartStandardProfile())
+            {
+                var initialStatus = await gateway.ApplyProfileProxyAsync(savedProxy, dedicatedDef.Id, vault);
+                using var lease = new ProfileLease(hygienePath);
+                var wvFolder = WebView2StandardProfile.PrepareUserDataFolder(profilesRoot, dedicatedDef.Slug, lease);
+
+                var form = new MainForm(
+                    profile: dedicatedDef.Slug,
+                    profilePath: hygienePath,
+                    webView2UserDataFolder: wvFolder,
+                    lease: lease,
+                    webView2RuntimeVersion: liveVer,
+                    compatibilityPreset: true,
+                    developerGateway: gateway,
+                    qaSettings: new QaRegionalSettingsStore(hygienePath).Load(),
+                    profilesRoot: profilesRoot,
+                    initialProxyStatus: initialStatus,
+                    deviceFingerprint: cleanFp,
+                    startupGeoResolver: rotatingGeo)
+                {
+                    ShowInTaskbar = false,
+                    StartPosition = WinForms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-32000, -32000),
+                    UtcNowProviderForTests = () => simulatedNow
+                };
+
+                try
+                {
+                    form.Show();
+                    await WaitForConditionAsync(
+                        () => form.StandardTabCountForTests == 1 &&
+                              form.GetStandardTabCoreForTests(0) is not null &&
+                              form.GetStandardTabTitleForTests(0).Contains("Local diagnostics", StringComparison.OrdinalIgnoreCase),
+                        TimeSpan.FromSeconds(15),
+                        "session hygiene MainForm startup");
+                    await form.WaitForStartupProxyPreflightForTestsAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+                    check(form.BaselineProxyExitIpForTests == "198.51.100.210" &&
+                          form.BaselineProxyCountryCodeForTests == "US",
+                        "startup proxy pre-flight records baseline verified exit IP (198.51.100.210) and country (US)");
+
+                    var moreMenu = form.MoreMenuForTests;
+                    check(moreMenu is not null, "MainForm exposes More ▾ ContextMenuStrip");
+                    var nonNullMenu = moreMenu ?? throw new InvalidOperationException("More menu missing.");
+                    var verifyItem = nonNullMenu.Items.Find("VerifyProxyIp", false).FirstOrDefault();
+                    var clearItem = nonNullMenu.Items.Find("ClearSessionData", false).FirstOrDefault();
+                    check(verifyItem is not null &&
+                          verifyItem.Text == "Verify Proxy / IP" &&
+                          clearItem is not null &&
+                          (clearItem.Text ?? "").Contains("Clear session data", StringComparison.Ordinal),
+                        "More ▾ menu exposes 'Verify Proxy / IP' and 'Clear session data' actions");
+
+                    var core0 = form.GetStandardTabCoreForTests(0)!;
+                    form.SubmitAddress($"http://session-hygiene.qa.invalid:{origin.Port}/session-storage-fixture");
+                    await WaitForConditionAsync(
+                        () => form.GetStandardTabTitleForTests(0) == "Session Fixture Ready",
+                        TimeSpan.FromSeconds(15),
+                        "session fixture load through proxy");
+
+                    // Verify More ▾ -> "Verify Proxy / IP" detects rotating proxy jump to Germany (203.0.113.77, DE) and re-syncs Europe/Berlin live!
+                    rotatingGeo.CurrentResult = new ProxyGeoLocationResult(
+                        ProxyProtocol.Http,
+                        ProxyTransportOutcome.Connected,
+                        simulatedNow.AddMinutes(1),
+                        TimeSpan.FromMilliseconds(18),
+                        "203.0.113.77",
+                        "DE",
+                        ProxyGeoMapper.BuildRegionalSettings("Europe/Berlin", "DE", "de-DE", 52.5200, 13.4050, 5000.0),
+                        "Connected");
+
+                    verifyItem!.PerformClick();
+                    const string expectedDeWarning = "Proxy IP changed: 198.51.100.210 \u2192 203.0.113.77 (DE) \u2014 re-syncing region";
+                    await WaitForConditionAsync(
+                        () => form.StatusBarTextForTests.Contains(expectedDeWarning, StringComparison.Ordinal) &&
+                              form.CurrentStandardQaSettingsForTests.QaTimezoneId == "Europe/Berlin",
+                        TimeSpan.FromSeconds(10),
+                        "Verify Proxy / IP drift warning & Europe/Berlin re-sync");
+
+                    var liveTzAfterDeDrift = await EvalStringAsync(core0, "Intl.DateTimeFormat().resolvedOptions().timeZone")
+                        .WaitAsync(TimeSpan.FromSeconds(10));
+                    check(form.StatusBarTextForTests.Contains(expectedDeWarning, StringComparison.Ordinal) &&
+                          liveTzAfterDeDrift == "Europe/Berlin" &&
+                          new QaRegionalSettingsStore(hygienePath).Load().QaTimezoneId == "Europe/Berlin",
+                        $"Verify Proxy / IP detects exit IP/country drift, shows '{expectedDeWarning}', and live-updates WebView2 timezone to Europe/Berlin");
+
+                    // Verify automatic >5-minute elapsed check on opening a New Tab!
+                    simulatedNow = simulatedNow.AddMinutes(6);
+                    rotatingGeo.CurrentResult = new ProxyGeoLocationResult(
+                        ProxyProtocol.Http,
+                        ProxyTransportOutcome.Connected,
+                        simulatedNow,
+                        TimeSpan.FromMilliseconds(16),
+                        "198.51.100.99",
+                        "GB",
+                        ProxyGeoMapper.BuildRegionalSettings("Europe/London", "GB", "en-GB", 51.5074, -0.1278, 5000.0),
+                        "Connected");
+
+                    form.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.T);
+                    const string expectedGbWarning = "Proxy IP changed: 203.0.113.77 \u2192 198.51.100.99 (GB) \u2014 re-syncing region";
+                    await WaitForConditionAsync(
+                        () => form.StandardTabCountForTests == 2 &&
+                              form.StatusBarTextForTests.Contains(expectedGbWarning, StringComparison.Ordinal) &&
+                              form.ProxyStatusBarLabelForTests.Contains("Europe/London", StringComparison.Ordinal) &&
+                              form.CurrentStandardQaSettingsForTests.QaTimezoneId == "Europe/London",
+                        TimeSpan.FromSeconds(12),
+                        "automatic >5-minute New Tab proxy drift detection");
+                    check(form.StatusBarTextForTests.Contains(expectedGbWarning, StringComparison.Ordinal) &&
+                          form.ProxyStatusBarLabelForTests.Contains("Europe/London", StringComparison.Ordinal),
+                        $"opening a new tab after >5 minutes automatically re-verifies proxy IP and re-syncs Regional QA on drift (status={form.StatusBarTextForTests}, proxy={form.ProxyStatusBarLabelForTests})");
+
+                    // Close Tab 1 so Tab 0 (session-storage-fixture) is active again.
+                    form.TriggerShortcutForTests(WinForms.Keys.Control | WinForms.Keys.W);
+                    await WaitForConditionAsync(() => form.StandardTabCountForTests == 1, TimeSpan.FromSeconds(5), "close tab 1");
+
+                    // Transient upstream HTTP 502 error in status bar auto-clears when a subsequent request succeeds!
+                    transientProxy.FailNextCount = 1;
+                    form.SubmitAddress($"http://session-hygiene.qa.invalid:{origin.Port}/echo-page");
+                    await WaitForConditionAsync(
+                        () => form.ProxyStatusBarLabelForTests.Contains("502", StringComparison.Ordinal) &&
+                              form.StatusBarTextForTests.Contains("502", StringComparison.Ordinal),
+                        TimeSpan.FromSeconds(10),
+                        "transient HTTP 502 surfaced in proxy and main status bar");
+
+                    form.SubmitAddress($"http://session-hygiene.qa.invalid:{origin.Port}/session-storage-fixture");
+                    await WaitForConditionAsync(
+                        () => form.GetStandardTabTitleForTests(0) == "Session Fixture Ready" &&
+                              !form.ProxyStatusBarLabelForTests.Contains("upstream error", StringComparison.OrdinalIgnoreCase) &&
+                              !form.ProxyStatusBarLabelForTests.Contains("502", StringComparison.Ordinal) &&
+                              !form.StatusBarTextForTests.Contains("Proxy error (", StringComparison.Ordinal),
+                        TimeSpan.FromSeconds(12),
+                        "transient HTTP 502 auto-clear on subsequent successful request");
+                    check(!form.ProxyStatusBarLabelForTests.Contains("502", StringComparison.Ordinal) &&
+                          !form.StatusBarTextForTests.Contains("502", StringComparison.Ordinal),
+                        "transient upstream HTTP 502 proxy error in status bar automatically clears back to normal proxy status once a subsequent request succeeds");
+
+                    // Populate loopback [SecureContext] CacheStorage + IndexedDB + LocalStorage + Cookies + HTTP cache + Bookmark,
+                    // then trigger Ctrl+Shift+Delete (VK_DELETE = 0x2E) to test Clear session data!
+                    gateway.SwitchToDirect();
+                    form.SubmitAddress($"http://127.0.0.1:{origin.Port}/session-storage-fixture?seed=1");
+                    await WaitForConditionAsync(
+                        () => form.GetStandardTabTitleForTests(0) == "Session Fixture Seeded",
+                        TimeSpan.FromSeconds(12),
+                        "loopback session storage seed");
+
+                    check(form.ToggleCurrentBookmark(), "bookmark added before Clear session data");
+                    var seededSnapshot = await EvalAsyncScriptAsync(core0, "window.__readSessionState()");
+                    var seededCacheToken = seededSnapshot.GetProperty("diskCacheToken").GetString();
+                    check(seededSnapshot.GetProperty("hasCookie").GetBoolean() &&
+                          seededSnapshot.GetProperty("ls").GetString() == "seeded-val" &&
+                          seededSnapshot.GetProperty("ss").GetString() == "seeded-sess" &&
+                          seededSnapshot.GetProperty("idbCount").GetInt32() > 0 &&
+                          seededSnapshot.GetProperty("cacheCount").GetInt32() > 0 &&
+                          !string.IsNullOrWhiteSpace(seededCacheToken),
+                        "fixture populates cookies, LocalStorage, sessionStorage, IndexedDB, CacheStorage, and disk-cached HTTP resource before reset");
+
+                    // Trigger Ctrl+Shift+Delete via focused WebView2 AcceleratorKeyPressed (VK_DELETE = 0x2E)!
+                    check(form.SimulateWebViewAcceleratorChordForTests(0, 0x2E, ctrl: true, shift: true),
+                        "AcceleratorKeyPressed handles Ctrl+Shift+Delete");
+                    await WaitForConditionAsync(
+                        () => form.StatusBarTextForTests == "Session cookies & storage cleared",
+                        TimeSpan.FromSeconds(10),
+                        "Session cookies & storage cleared status confirmation");
+
+                    var clearedSnapshot = await EvalAsyncScriptAsync(core0, "window.__readSessionState()");
+                    var starButton = form.Controls.Find("BookmarkStar", true).OfType<WinForms.Button>().Single();
+                    var persistedQaAfterClear = new QaRegionalSettingsStore(hygienePath).Load();
+                    check(form.StatusBarTextForTests == "Session cookies & storage cleared" &&
+                          !clearedSnapshot.GetProperty("hasCookie").GetBoolean() &&
+                          clearedSnapshot.GetProperty("httpCookieHeader").GetString() == "" &&
+                          clearedSnapshot.GetProperty("ls").ValueKind == JsonValueKind.Null &&
+                          clearedSnapshot.GetProperty("ss").ValueKind == JsonValueKind.Null &&
+                          clearedSnapshot.GetProperty("idbCount").GetInt32() == 0 &&
+                          clearedSnapshot.GetProperty("cacheCount").GetInt32() == 0 &&
+                          clearedSnapshot.GetProperty("diskCacheToken").GetString() != seededCacheToken &&
+                          starButton.Text == "\u2605" &&
+                          persistedQaAfterClear.QaTimezoneId == "Europe/London",
+                        "Clear session data (Ctrl+Shift+Delete) clears cookies, LocalStorage, sessionStorage, IndexedDB, CacheStorage, and disk cache while keeping bookmarks, proxy settings, and Regional QA intact");
+
+                    // Verify ProfileManagerForm exposes enabled "Clone as Fresh Profile" button and clones the active proxied profile cleanly!
+                    using var manager = new ProfileManagerForm(
+                        profilesRoot,
+                        activeProfileSlug: dedicatedDef.Slug,
+                        openActiveProfileProxySettings: form.OpenStandardProxySettings,
+                        activeProfileProxyEditor: form.CreateActiveStandardProfileProxyEditor(),
+                        onActiveProfileProxyApplied: form.ApplyActiveStandardProfileFromBulk)
+                    {
+                        ShowInTaskbar = false,
+                        StartPosition = WinForms.FormStartPosition.Manual,
+                        Location = new System.Drawing.Point(-32000, -32000)
+                    };
+                    manager.Show();
+                    var mgrGrid = manager.Controls.Find("ProfileGrid", true).OfType<WinForms.DataGridView>().Single();
+                    var cloneBtn = manager.Controls.Find("CloneFreshProfile", true).OfType<WinForms.Button>().Single();
+                    await WaitForConditionAsync(() => mgrGrid.Rows.Count >= 2, TimeSpan.FromSeconds(10), "ProfileManagerForm grid load");
+                    check(cloneBtn.Text == "Clone as Fresh Profile" && cloneBtn.Enabled,
+                        "ProfileManagerForm exposes enabled 'Clone as Fresh Profile' button in Profile details");
+
+                    var activeCloner = new ProfileFreshCloner(
+                        profilesRoot,
+                        profileRepo,
+                        proxyRepo,
+                        vault,
+                        activeProfileSlug: dedicatedDef.Slug,
+                        activeProfileProxyEditor: form.CreateActiveStandardProfileProxyEditor());
+                    var freshCloned = activeCloner.CloneAsFreshProfile(
+                        profileRepo.GetBySlug(dedicatedDef.Slug)!,
+                        "dedicated-survey-fresh",
+                        "Dedicated Survey (Fresh)");
+                    var freshClonedPath = BrowserPolicy.ProfilePath(profilesRoot, freshCloned.Slug);
+                    var freshClonedProxy = proxyEditor.Load(freshCloned);
+                    var freshClonedQa = new QaRegionalSettingsStore(freshClonedPath).Load();
+                    var freshClonedFp = profileRepo.GetDeviceFingerprint(freshCloned.Id);
+                    check(freshClonedProxy is not null &&
+                          freshClonedProxy.Settings.Host == "127.0.0.1" &&
+                          freshClonedProxy.Settings.Port == transientProxy.Endpoint.Port &&
+                          freshClonedProxy.Settings.AuthenticationRequired &&
+                          vault.Read(freshCloned.Id, freshClonedProxy.Settings.CredentialId!.Value).Username == "rot_user" &&
+                          freshClonedQa.QaTimezoneId == "Europe/London" &&
+                          freshClonedFp is not null &&
+                          DeviceFingerprintGenerator.Serialize(freshClonedFp) == DeviceFingerprintGenerator.Serialize(cleanFp) &&
+                          !Directory.Exists(Path.Combine(freshClonedPath, WebView2ProfilePaths.ProfileSubdirectoryName)),
+                        "Clone as Fresh Profile copies active profile's proxy (+ independent DPAPI credentials), Regional QA, Privacy, and Fingerprint settings into a clean user-data directory with zero old cookies/storage");
+                }
+                finally
+                {
+                    await CloseMainFormCleanlyAsync(form);
+                }
+            }
+        }
+        finally
+        {
+            await DeleteTempDirSafeAsync(profilesRoot);
+        }
+    }
+
+    private sealed class MutableGeoResolver(ProxyGeoLocationResult initial) : IProxyGeoResolver
+    {
+        private ProxyGeoLocationResult current = initial;
+        public ProxyGeoLocationResult CurrentResult
+        {
+            get => Volatile.Read(ref current);
+            set => Volatile.Write(ref current, value);
+        }
+
+        public Task<ProxyGeoLocationResult> ResolveGeoAsync(
+            ProxyDraft draft,
+            ProxyCredentials? credentials,
+            string? customEndpoint,
+            CancellationToken cancellation) =>
+            Task.FromResult(Volatile.Read(ref current));
+    }
+
+    private sealed class ScriptableHttpProxyServer : IDisposable
+    {
+        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource cts = new();
+        private readonly int destinationPort;
+        private int failNextCount;
+        public IPEndPoint Endpoint { get; }
+        public int FailNextCount
+        {
+            get => Volatile.Read(ref failNextCount);
+            set => Volatile.Write(ref failNextCount, value);
+        }
+
+        public ScriptableHttpProxyServer(int destinationPort)
+        {
+            this.destinationPort = destinationPort;
+            listener.Start();
+            Endpoint = (IPEndPoint)listener.LocalEndpoint;
+            _ = AcceptLoopAsync();
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    var client = await listener.AcceptTcpClientAsync(cts.Token);
+                    _ = HandleClientAsync(client);
+                }
+            }
+            catch { }
+        }
+
+        private async Task HandleClientAsync(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    var s = client.GetStream();
+                    var headerBytes = await ReadHttpHeaderBytesAsync(s, cts.Token);
+                    if (headerBytes.Length == 0) return;
+
+                    while (true)
+                    {
+                        var remaining = Volatile.Read(ref failNextCount);
+                        if (remaining <= 0) break;
+                        if (Interlocked.CompareExchange(ref failNextCount, remaining - 1, remaining) == remaining)
+                        {
+                            await s.WriteAsync("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), cts.Token);
+                            await s.FlushAsync(cts.Token);
+                            return;
+                        }
+                    }
+
+                    var headerText = Encoding.ASCII.GetString(headerBytes);
+                    var firstLine = headerText.Split("\r\n")[0];
+                    var parts = firstLine.Split(' ');
+                    if (parts.Length >= 2 && parts[0].Equals("CONNECT", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var host = parts[1].Split(':')[0];
+                        if (!host.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await s.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), cts.Token);
+                            await s.FlushAsync(cts.Token);
+                            return;
+                        }
+                        using var upstream = new TcpClient();
+                        await upstream.ConnectAsync(IPAddress.Loopback, destinationPort, cts.Token);
+                        await s.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), cts.Token);
+                        var up = upstream.GetStream();
+                        _ = Task.Run(async () => { try { await s.CopyToAsync(up, cts.Token); } catch { } });
+                        await up.CopyToAsync(s, cts.Token);
+                        return;
+                    }
+                    if (parts.Length >= 3 && Uri.TryCreate(parts[1], UriKind.Absolute, out var targetUri))
+                    {
+                        if (!targetUri.Host.EndsWith(".invalid", StringComparison.OrdinalIgnoreCase) && targetUri.Host != "127.0.0.1")
+                        {
+                            await s.WriteAsync("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), cts.Token);
+                            await s.FlushAsync(cts.Token);
+                            return;
+                        }
+                        using var upstream = new TcpClient();
+                        await upstream.ConnectAsync(IPAddress.Loopback, destinationPort, cts.Token);
+                        var up = upstream.GetStream();
+                        var rewritten = $"{parts[0]} {targetUri.PathAndQuery} {parts[2]}\r\n" +
+                            string.Join("\r\n", headerText.Split("\r\n").Skip(1).Where(l => !l.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase)));
+                        await up.WriteAsync(Encoding.ASCII.GetBytes(rewritten), cts.Token);
+                        await up.CopyToAsync(s, cts.Token);
+                        await s.FlushAsync(cts.Token);
+                        try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            cts.Cancel();
+            listener.Stop();
+            cts.Dispose();
         }
     }
 
@@ -2823,12 +3271,80 @@ internal static class WebView2HardeningAndRegionalQaTests
                     var secChUaFullHeader = lines.Skip(1)
                         .FirstOrDefault(l => l.StartsWith("Sec-CH-UA-Full-Version-List:", StringComparison.OrdinalIgnoreCase))
                         ?["Sec-CH-UA-Full-Version-List:".Length..].Trim() ?? "";
+                    var cookieReqHeader = lines.Skip(1)
+                        .FirstOrDefault(l => l.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase))
+                        ?["Cookie:".Length..].Trim() ?? "";
 
                     var contentType = "text/html; charset=utf-8";
+                    var extraResponseHeaders = "";
                     string body;
                     if (path.StartsWith("/echo-page", StringComparison.Ordinal))
                     {
                         body = "<!doctype html><body>{\"ok\":true}</body>";
+                    }
+                    else if (path.StartsWith("/session-cacheable-token", StringComparison.Ordinal))
+                    {
+                        contentType = "application/json; charset=utf-8";
+                        extraResponseHeaders = "Cache-Control: public, max-age=3600\r\n";
+                        body = JsonSerializer.Serialize(new { token = Guid.NewGuid().ToString("N") });
+                    }
+                    else if (path.StartsWith("/session-cookie-echo", StringComparison.Ordinal))
+                    {
+                        contentType = "application/json; charset=utf-8";
+                        extraResponseHeaders = "Cache-Control: no-store\r\n";
+                        body = JsonSerializer.Serialize(new { cookie = cookieReqHeader });
+                    }
+                    else if (path.StartsWith("/session-storage-fixture", StringComparison.Ordinal))
+                    {
+                        var shouldSeed = path.Contains("seed=1", StringComparison.Ordinal);
+                        if (shouldSeed)
+                            extraResponseHeaders = "Set-Cookie: aegis_http_sess=http-seeded; Path=/; HttpOnly\r\n";
+                        body = shouldSeed
+                            ? """
+                              <!doctype html><html><head><title>Session Fixture Loading</title></head><body><script>
+                              window.__readSessionState = async () => {
+                                  const cookieEcho = await fetch('/session-cookie-echo').then(r => r.json());
+                                  const cached = await fetch('/session-cacheable-token').then(r => r.json());
+                                  const dbs = window.indexedDB && indexedDB.databases ? await indexedDB.databases() : [];
+                                  const cacheNames = window.caches ? await caches.keys() : [];
+                                  return {
+                                      hasCookie: document.cookie.includes('aegis_js_sess=') || (cookieEcho.cookie || '').includes('aegis_http_sess='),
+                                      httpCookieHeader: cookieEcho.cookie || '',
+                                      ls: localStorage.getItem('hygiene_key'),
+                                      ss: sessionStorage.getItem('hygiene_sess'),
+                                      idbCount: dbs.filter(d => d && d.name === 'AegisHygieneDb').length,
+                                      cacheCount: cacheNames.filter(n => n === 'aegis-hygiene-cache').length,
+                                      diskCacheToken: cached.token
+                                  };
+                              };
+                              (async () => {
+                                  document.cookie = 'aegis_js_sess=js-seeded; path=/';
+                                  localStorage.setItem('hygiene_key', 'seeded-val');
+                                  sessionStorage.setItem('hygiene_sess', 'seeded-sess');
+                                  await new Promise((resolve, reject) => {
+                                      const req = indexedDB.open('AegisHygieneDb', 1);
+                                      req.onupgradeneeded = () => req.result.createObjectStore('kv');
+                                      req.onsuccess = () => {
+                                          const db = req.result;
+                                          const tx = db.transaction('kv', 'readwrite');
+                                          tx.objectStore('kv').put('val1', 'k1');
+                                          tx.oncomplete = () => { db.close(); resolve(); };
+                                          tx.onerror = () => reject(tx.error);
+                                      };
+                                      req.onerror = () => reject(req.error);
+                                  });
+                                  if (window.caches) {
+                                      const c = await caches.open('aegis-hygiene-cache');
+                                      await c.put('/synthetic-item', new Response('cached-payload'));
+                                  }
+                                  await fetch('/session-cacheable-token');
+                                  document.title = 'Session Fixture Seeded';
+                              })();
+                              </script></body></html>
+                              """
+                            : """
+                              <!doctype html><html><head><title>Session Fixture Ready</title></head><body><div>session-ok</div></body></html>
+                              """;
                     }
                     else if (path.StartsWith("/survey-router", StringComparison.Ordinal))
                     {
@@ -3154,7 +3670,7 @@ internal static class WebView2HardeningAndRegionalQaTests
 
                     var bodyBytes = Encoding.UTF8.GetBytes(body);
                     var header = Encoding.ASCII.GetBytes(
-                        $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nAccept-CH: Sec-CH-UA, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform, Sec-CH-UA-Platform-Version\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
+                        $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\n{extraResponseHeaders}Accept-CH: Sec-CH-UA, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform, Sec-CH-UA-Platform-Version\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
                     var combinedResponse = new byte[header.Length + bodyBytes.Length];
                     Buffer.BlockCopy(header, 0, combinedResponse, 0, header.Length);
                     Buffer.BlockCopy(bodyBytes, 0, combinedResponse, header.Length, bodyBytes.Length);

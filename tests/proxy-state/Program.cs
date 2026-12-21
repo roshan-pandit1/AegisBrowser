@@ -723,4 +723,132 @@ finally
         Directory.Delete(diagLogDir, true);
 }
 
+// ProfileFreshCloner: clones Proxy (+ re-encrypted DPAPI credentials), Regional QA, Privacy, Search, and Fingerprint
+// into a brand-new profile with zero cookies/storage or stale user-data files.
+var cloneRoot = Path.Combine(Path.GetTempPath(), "aegis-fresh-clone-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(cloneRoot);
+try
+{
+    var cloneProfileRepo = new ProfileRepository(cloneRoot);
+    var cloneProxyRepo = new ProxyRepository(cloneRoot);
+    var cloneVault = new ProxyCredentialVault(cloneRoot);
+    var cloneProxyEditor = new ProxyConfigurationEditor(cloneRoot, cloneProxyRepo, cloneVault);
+    var cloner = new ProfileFreshCloner(cloneRoot, cloneProfileRepo, cloneProxyRepo, cloneVault);
+
+    var srcDef = cloneProfileRepo.Create(new ProfileDraft("us-east-1", "US East 1", "Survey profile", ["us", "tier1"], ["Surveys"]));
+    var srcPath = BrowserPolicy.ProfilePath(cloneRoot, srcDef.Slug);
+    var srcPrivacy = new PrivacyConfiguration { Mode = PrivacyMode.WebCompatibility }.Effective();
+    var srcSearch = new SearchSettings("brave");
+    var srcQa = new QaRegionalSettings
+    {
+        QaTimezoneId = "America/New_York",
+        QaLocale = "en-US",
+        QaAcceptLanguage = "en-US,en;q=0.9",
+        QaLatitude = 40.7128,
+        QaLongitude = -74.0060,
+        QaAccuracyMeters = 5000.0
+    };
+    new PrivacySettingsStore(srcPath).Save(srcPrivacy);
+    new SearchSettingsStore(srcPath).Save(srcSearch);
+    new QaRegionalSettingsStore(srcPath).Save(srcQa);
+    var srcFp = cloneProfileRepo.SetDeviceFingerprintMode(srcDef, FingerprintIsolationMode.CdpOnlyClean);
+    var savedSrcProxy = cloneProxyEditor.Save(
+        srcDef,
+        new ProxyDraft(ProxyProtocol.Socks5, "198.51.100.40", 1080, true, Guid.NewGuid(), "US Socks", true),
+        0,
+        new ProxyCredentials("survey_user", "survey_secret_pw")).Configuration;
+
+    // Seed fake browser cookies/webview2-data in source profile to prove fresh clone gets zero old storage.
+    var srcWvDir = Path.Combine(srcPath, WebView2ProfilePaths.ProfileSubdirectoryName, "Default", "Network");
+    Directory.CreateDirectory(srcWvDir);
+    File.WriteAllText(Path.Combine(srcWvDir, "Cookies"), "stale-cookie-db");
+
+    var suggested1 = cloner.SuggestFreshSlug(srcDef.Slug);
+    Check(suggested1 == "us-east-1-fresh");
+    var clonedDef = cloner.CloneAsFreshProfile(srcDef, suggested1, "US East 1 (Fresh)");
+    var suggested2 = cloner.SuggestFreshSlug(srcDef.Slug);
+    Check(suggested2 == "us-east-1-fresh-2");
+
+    var clonedPath = BrowserPolicy.ProfilePath(cloneRoot, clonedDef.Slug);
+    Check(clonedDef.Id != srcDef.Id &&
+          clonedDef.Slug == "us-east-1-fresh" &&
+          clonedDef.Tags.SequenceEqual(srcDef.Tags) &&
+          clonedDef.Folders.SequenceEqual(srcDef.Folders) &&
+          !Directory.Exists(Path.Combine(clonedPath, WebView2ProfilePaths.ProfileSubdirectoryName)));
+
+    var clonedPrivacy = new PrivacySettingsStore(clonedPath).Load();
+    var clonedSearch = new SearchSettingsStore(clonedPath).Load();
+    var clonedQa = new QaRegionalSettingsStore(clonedPath).Load();
+    var clonedFp = cloneProfileRepo.GetDeviceFingerprint(clonedDef.Id);
+    var clonedProxy = cloneProxyEditor.Load(clonedDef);
+    Check(clonedPrivacy.Mode == PrivacyMode.WebCompatibility &&
+          clonedSearch.EngineId == "brave" &&
+          clonedQa == srcQa &&
+          clonedFp is not null &&
+          DeviceFingerprintGenerator.Serialize(clonedFp) == DeviceFingerprintGenerator.Serialize(srcFp) &&
+          clonedProxy is not null &&
+          clonedProxy.Settings.Protocol == ProxyProtocol.Socks5 &&
+          clonedProxy.Settings.Host == "198.51.100.40" &&
+          clonedProxy.Settings.Port == 1080 &&
+          clonedProxy.Settings.AuthenticationRequired &&
+          clonedProxy.Settings.CredentialId != savedSrcProxy.Settings.CredentialId);
+
+    var clonedCreds = cloneVault.Read(clonedDef.Id, clonedProxy!.Settings.CredentialId!.Value);
+    Check(clonedCreds.Username == "survey_user" && clonedCreds.Password == "survey_secret_pw");
+}
+finally
+{
+    if (Directory.Exists(cloneRoot))
+        Directory.Delete(cloneRoot, true);
+}
+
+// Transient upstream HTTP 502 / 407 proxy error auto-clears on LoopbackProxyGateway once a subsequent request succeeds.
+using (var transientUpstream = new TcpListener(IPAddress.Loopback, 0))
+{
+    transientUpstream.Start();
+    var upPort = ((IPEndPoint)transientUpstream.LocalEndpoint).Port;
+    var reqIndex = 0;
+    var upstreamServeTask = Task.Run(async () =>
+    {
+        for (var turn = 0; turn < 2; turn++)
+        {
+            using var peer = await transientUpstream.AcceptTcpClientAsync();
+            var ps = peer.GetStream();
+            var buf = new byte[1024];
+            _ = await ps.ReadAsync(buf);
+            if (Interlocked.Increment(ref reqIndex) == 1)
+                await ps.WriteAsync("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray());
+            else
+                await ps.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"u8.ToArray());
+        }
+    });
+
+    await using var transGw = LoopbackProxyGateway.StartStandardProfile();
+    var transitions = 0;
+    transGw.UpstreamErrorStateChanged += () => Interlocked.Increment(ref transitions);
+    transGw.SwitchToUpstream(ProxyProtocol.Http, new IPEndPoint(IPAddress.Loopback, upPort));
+
+    using (var c1 = new TcpClient())
+    {
+        await c1.ConnectAsync(IPAddress.Loopback, transGw.Endpoint.Port);
+        var s1 = c1.GetStream();
+        await s1.WriteAsync("GET http://probe.invalid/first HTTP/1.1\r\nHost: probe.invalid\r\nConnection: close\r\n\r\n"u8.ToArray());
+        var r1 = new byte[256];
+        _ = await s1.ReadAsync(r1);
+    }
+    Check(!string.IsNullOrWhiteSpace(transGw.LastUpstreamError) &&
+          transGw.LastUpstreamError!.Contains("502", StringComparison.Ordinal));
+
+    using (var c2 = new TcpClient())
+    {
+        await c2.ConnectAsync(IPAddress.Loopback, transGw.Endpoint.Port);
+        var s2 = c2.GetStream();
+        await s2.WriteAsync("GET http://probe.invalid/second HTTP/1.1\r\nHost: probe.invalid\r\nConnection: close\r\n\r\n"u8.ToArray());
+        var r2 = new byte[256];
+        _ = await s2.ReadAsync(r2);
+    }
+    await upstreamServeTask;
+    Check(transGw.LastUpstreamError is null && transitions >= 2);
+}
+
 Console.WriteLine($"PROXY_STATE_CHECKS={count}");
