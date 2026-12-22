@@ -77,7 +77,7 @@ public static class QaCdpProtocol
         var expression = "(()=>{const expected=" + expected + ";const actual=Intl.DateTimeFormat().resolvedOptions();" +
             "const langs=Array.isArray(navigator.languages)?navigator.languages:[];" +
             "const ua=String(navigator.userAgent||'');" +
-            "const brandsOk=!expected.cleanBrands||(!ua.includes('WebView2')&&!ua.includes('AegisBrowser')&&(!navigator.userAgentData||navigator.userAgentData.brands.every(b=>!String(b.brand||'').includes('WebView2')&&!String(b.brand||'').includes('AegisBrowser'))));" +
+            "const brandsOk=!expected.cleanBrands||(!ua.includes('WebView')&&!ua.includes('Headless')&&!ua.includes('AegisBrowser')&&navigator.webdriver===false&&(!navigator.userAgentData||navigator.userAgentData.brands.every(b=>!String(b.brand||'').includes('WebView')&&!String(b.brand||'').includes('Headless')&&!String(b.brand||'').includes('AegisBrowser'))));" +
             "const localeOk=expected.locale===null||(()=>{const a=Intl.getCanonicalLocales(actual.locale)[0];const e=Intl.getCanonicalLocales(expected.locale)[0];return a===e||a.split('-')[0]===e.split('-')[0];})();" +
             "return brandsOk&&localeOk" +
             "&&(expected.timezone===null||actual.timeZone===Intl.DateTimeFormat('en',{timeZone:expected.timezone}).resolvedOptions().timeZone)" +
@@ -174,6 +174,8 @@ public static class QaCdpProtocol
         else if (sanitizeWebViewBrands || (!string.IsNullOrWhiteSpace(userAgent) && cleanTags is not null))
         {
             var major = majorVersion ?? DeviceFingerprintProfile.ResolveMajorVersion(liveBrowserVersion ?? userAgent);
+            if (sanitizeWebViewBrands && isTopLevelMainFrame)
+                calls.Add(("Emulation.setAutomationOverride", DeviceFingerprintProtocol.BuildAutomationOverrideJson()));
             calls.Add(("Emulation.setUserAgentOverride", DeviceFingerprintProtocol.BuildCleanDesktopUserAgentOverrideJson(major, liveBrowserVersion, cleanTags)));
         }
 

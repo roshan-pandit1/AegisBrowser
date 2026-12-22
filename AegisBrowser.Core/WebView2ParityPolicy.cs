@@ -41,6 +41,8 @@ public static class WebView2ParityPolicy
             arguments += $" --proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --disable-quic --dns-prefetch-disable --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"";
             if (!arguments.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal))
                 arguments += " --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+            if (!arguments.Contains("--enforce-webrtc-ip-permission-check", StringComparison.Ordinal))
+                arguments += " --enforce-webrtc-ip-permission-check";
             disabledFeatures.AddRange(ProxiedDnsContainmentDisabledFeatures);
         }
         if (additionalDisabledFeatures is not null)

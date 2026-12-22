@@ -30,6 +30,12 @@ public sealed partial class MainForm : Form
         Padding = new Padding(8, 2, 8, 3)
     };
     private readonly ToolStripStatusLabel proxyStatusLabel = new() { Name = "StandardProxyStatus", AccessibleName = "Proxy mode status" };
+    private readonly ToolStripStatusLabel preflightStatusBadge = new()
+    {
+        Name = "PreflightLeakStatusBadge",
+        AccessibleName = "Pre-flight leak check status",
+        Visible = false
+    };
     private readonly ToolStripStatusLabel status = new() { Text = "Ready", Spring = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Button back = null!;
     private readonly Button forward = null!;
@@ -315,6 +321,12 @@ public sealed partial class MainForm : Form
             AccessibleName = "Verify Proxy / IP"
         };
         menu.Items.Add(verifyProxyMenu);
+        var leakCheckMenu = new ToolStripMenuItem("Run Leak & Latency Check", null, async (_, _) => await RunPreflightLeakAndLatencyCheckAsync(showDialog: true))
+        {
+            Name = "RunLeakLatencyCheck",
+            AccessibleName = "Run Leak & Latency Check"
+        };
+        menu.Items.Add(leakCheckMenu);
         var clearSessionMenu = new ToolStripMenuItem("Clear session data (Ctrl+Shift+Delete)", null, async (_, _) => await ClearStandardSessionDataAsync())
         {
             Name = "ClearSessionData",
@@ -350,6 +362,7 @@ public sealed partial class MainForm : Form
             showBookmarksBarMenu.Checked = bookmarksBar.Visible;
             restoreTabsMenu.Checked = uiSessionState.RestorePreviousTabs;
             verifyProxyMenu.Enabled = !experimentalWebView;
+            leakCheckMenu.Enabled = !experimentalWebView;
             clearSessionMenu.Enabled = !experimentalWebView;
         };
         more.Name = "BrowserMore";
@@ -410,6 +423,7 @@ public sealed partial class MainForm : Form
         });
         bottom.Items.Add(new ToolStripStatusLabel($"Profile: {profile} | WebView2 ({standardWebViewVersion}) · Sandboxed | Permissions: ask by origin |"));
         bottom.Items.Add(proxyStatusLabel);
+        bottom.Items.Add(preflightStatusBadge);
         bottom.Items.Add(status);
         UpdateStandardProxyStatusBar();
         if (standardDeveloperGateway is not null)

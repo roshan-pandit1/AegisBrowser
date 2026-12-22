@@ -851,4 +851,206 @@ using (var transientUpstream = new TcpListener(IPAddress.Loopback, 0))
     Check(transGw.LastUpstreamError is null && transitions >= 2);
 }
 
+// 1. LoopbackProxyGateway Header Hygiene & Native Chromium Header-Order Preservation:
+{
+    const string rawChromiumGet =
+        "GET http://survey.example.com/entry HTTP/1.1\r\n" +
+        "Host: survey.example.com\r\n" +
+        "Proxy-Connection: keep-alive\r\n" +
+        "Connection: keep-alive\r\n" +
+        "Proxy-Authorization: Basic c2VjcmV0\r\n" +
+        "Sec-CH-UA: \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\", \"Microsoft Edge\";v=\"159\"\r\n" +
+        "Sec-CH-UA-Mobile: ?0\r\n" +
+        "Sec-CH-UA-Platform: \"Windows\"\r\n" +
+        "X-Forwarded-For: 10.0.0.42\r\n" +
+        "Via: 1.1 local-hop\r\n" +
+        "Forwarded: for=10.0.0.42;proto=http\r\n" +
+        "X-Real-IP: 192.168.1.25\r\n" +
+        "Upgrade-Insecure-Requests: 1\r\n" +
+        "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0\r\n" +
+        "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n" +
+        "Accept-Language: en-US,en;q=0.9\r\n\r\n";
+
+    var sanitizedGet = LoopbackProxyGateway.SanitizeOutboundHeaderBlock(rawChromiumGet, isConnect: false, isUpgrade: false);
+    Check(!sanitizedGet.Contains("Proxy-Connection:", StringComparison.OrdinalIgnoreCase) &&
+          !sanitizedGet.Contains("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase) &&
+          !sanitizedGet.Contains("X-Forwarded-For:", StringComparison.OrdinalIgnoreCase) &&
+          !sanitizedGet.Contains("Via:", StringComparison.OrdinalIgnoreCase) &&
+          !sanitizedGet.Contains("Forwarded:", StringComparison.OrdinalIgnoreCase) &&
+          !sanitizedGet.Contains("X-Real-IP:", StringComparison.OrdinalIgnoreCase) &&
+          !sanitizedGet.Contains("AegisBrowser", StringComparison.OrdinalIgnoreCase));
+
+    var sanitizedLines = sanitizedGet.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+    var headerOrder = sanitizedLines.Skip(1).Select(l => l[..l.IndexOf(':')]).ToArray();
+    Check(headerOrder.SequenceEqual([
+        "Host",
+        "Connection",
+        "Sec-CH-UA",
+        "Sec-CH-UA-Mobile",
+        "Sec-CH-UA-Platform",
+        "Upgrade-Insecure-Requests",
+        "User-Agent",
+        "Accept",
+        "Accept-Language"
+    ]));
+
+    const string rawConnect =
+        "CONNECT ups.surveyrouter.com:443 HTTP/1.1\r\n" +
+        "Host: ups.surveyrouter.com:443\r\n" +
+        "Proxy-Connection: keep-alive\r\n" +
+        "X-Forwarded-For: 192.168.1.9\r\n" +
+        "Via: 1.1 hop\r\n" +
+        "Forwarded: for=192.168.1.9\r\n" +
+        "X-Real-IP: 192.168.1.9\r\n" +
+        "User-Agent: Mozilla/5.0 Chrome/159.0.0.0 Edg/159.0.0.0\r\n\r\n";
+    var sanitizedConnect = LoopbackProxyGateway.SanitizeOutboundHeaderBlock(rawConnect, isConnect: true, isUpgrade: false);
+    Check(!sanitizedConnect.Contains("Proxy-Connection:", StringComparison.OrdinalIgnoreCase) &&
+          !sanitizedConnect.Contains("X-Forwarded-For:", StringComparison.OrdinalIgnoreCase) &&
+          !sanitizedConnect.Contains("Via:", StringComparison.OrdinalIgnoreCase) &&
+          !sanitizedConnect.Contains("Forwarded:", StringComparison.OrdinalIgnoreCase) &&
+          !sanitizedConnect.Contains("X-Real-IP:", StringComparison.OrdinalIgnoreCase) &&
+          !sanitizedConnect.Contains("Connection: close", StringComparison.OrdinalIgnoreCase));
+
+    // Live TCP forwarding audit through LoopbackProxyGateway (both HTTP GET and CONNECT):
+    using var captureUpstream = new TcpListener(IPAddress.Loopback, 0);
+    captureUpstream.Start();
+    var capPort = ((IPEndPoint)captureUpstream.LocalEndpoint).Port;
+    var capturedHeaders = new List<string>();
+    var capServeTask = Task.Run(async () =>
+    {
+        for (var i = 0; i < 2; i++)
+        {
+            using var peer = await captureUpstream.AcceptTcpClientAsync();
+            var ps = peer.GetStream();
+            var buf = new List<byte>();
+            var b = new byte[1];
+            while (await ps.ReadAsync(b) == 1)
+            {
+                buf.Add(b[0]);
+                var n = buf.Count;
+                if (n >= 4 && buf[n - 4] == 13 && buf[n - 3] == 10 && buf[n - 2] == 13 && buf[n - 1] == 10)
+                    break;
+            }
+            var text = System.Text.Encoding.ASCII.GetString(buf.ToArray());
+            lock (capturedHeaders) capturedHeaders.Add(text);
+            if (text.StartsWith("CONNECT ", StringComparison.Ordinal))
+                await ps.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray());
+            else
+                await ps.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"u8.ToArray());
+        }
+    });
+
+    await using var hygieneGw = LoopbackProxyGateway.StartStandardProfile();
+    hygieneGw.SwitchToUpstream(ProxyProtocol.Http, new IPEndPoint(IPAddress.Loopback, capPort));
+    using (var cli1 = new TcpClient())
+    {
+        await cli1.ConnectAsync(IPAddress.Loopback, hygieneGw.Endpoint.Port);
+        await cli1.GetStream().WriteAsync(System.Text.Encoding.ASCII.GetBytes(rawChromiumGet));
+        var rb = new byte[256];
+        _ = await cli1.GetStream().ReadAsync(rb);
+    }
+    using (var cli2 = new TcpClient())
+    {
+        await cli2.ConnectAsync(IPAddress.Loopback, hygieneGw.Endpoint.Port);
+        await cli2.GetStream().WriteAsync(System.Text.Encoding.ASCII.GetBytes(rawConnect));
+        var rb = new byte[256];
+        _ = await cli2.GetStream().ReadAsync(rb);
+    }
+    await capServeTask;
+    Check(capturedHeaders.Count == 2 &&
+          capturedHeaders.All(h =>
+              !h.Contains("Proxy-Connection:", StringComparison.OrdinalIgnoreCase) &&
+              !h.Contains("X-Forwarded-For:", StringComparison.OrdinalIgnoreCase) &&
+              !h.Contains("Via:", StringComparison.OrdinalIgnoreCase) &&
+              !h.Contains("Forwarded:", StringComparison.OrdinalIgnoreCase) &&
+              !h.Contains("X-Real-IP:", StringComparison.OrdinalIgnoreCase) &&
+              !h.Contains("AegisBrowser", StringComparison.OrdinalIgnoreCase)));
+}
+
+// 2. Strict WebRTC IP-Leak Lockdown & CDP Stealth (no Runtime.enable, Emulation.setAutomationOverride in Off mode):
+{
+    var webrtcArgs = WebView2ParityPolicy.BuildBrowserArguments(compatCfg, 34567) ?? "";
+    Check(webrtcArgs.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal) &&
+          webrtcArgs.Contains("--enforce-webrtc-ip-permission-check", StringComparison.Ordinal) &&
+          CountSwitch(webrtcArgs, "--force-webrtc-ip-handling-policy=") == 1 &&
+          CountSwitch(webrtcArgs, "--enforce-webrtc-ip-permission-check") == 1);
+
+    var offModeStealthCalls = QaCdpProtocol.MainFrameOverrides(
+        new QaRegionalSettings { QaTimezoneId = "America/New_York", QaLocale = "en-US", QaAcceptLanguage = "en-US,en;q=0.9" },
+        sanitizeWebViewBrands: true,
+        majorVersion: 159,
+        liveBrowserVersion: "159.0.4402.72");
+    Check(offModeStealthCalls.Any(c => c.Method == "Emulation.setAutomationOverride" && c.Parameters == "{\"enabled\":false}") &&
+          !offModeStealthCalls.Any(c => c.Method == "Runtime.enable") &&
+          !QaCdpProtocol.SubframeOverrides(cleanQa, "Mozilla/5.0", fpFull, 159, sanitizeWebViewBrands: true).Any(c => c.Method == "Runtime.enable") &&
+          !QaCdpProtocol.WorkerOverrides(cleanQa, "Mozilla/5.0", fpFull, 159, sanitizeWebViewBrands: true).Any(c => c.Method == "Runtime.enable"));
+
+    var secCh = DeviceFingerprintProtocol.BuildCleanSecChUaHeader(159);
+    var secChFull = DeviceFingerprintProtocol.BuildCleanSecChUaFullVersionListHeader(159, "159.0.4402.72");
+    Check(!secCh.Contains("WebView", StringComparison.OrdinalIgnoreCase) &&
+          !secCh.Contains("Headless", StringComparison.OrdinalIgnoreCase) &&
+          secCh.Contains("\"Microsoft Edge\";v=\"159\"", StringComparison.Ordinal) &&
+          secChFull.Contains("\"Microsoft Edge\";v=\"159.0.4402.72\"", StringComparison.Ordinal));
+}
+
+// 3. Pre-Flight Leak & Latency Evaluator (clean PASS, transparent header FAIL, region mismatch FAIL, high RTT WARN, default profile WARN):
+{
+    var activeProxy = ProfileProxyStatus.ActiveUpstream(ProxyProtocol.Http, "198.51.100.10", 8080);
+    var sampleDraft = new ProxyDraft(ProxyProtocol.Http, "198.51.100.10", 8080, false, null, "US Exit", true);
+    var usQa = ProxyGeoMapper.BuildRegionalSettings("America/New_York", "US", "en-US", 40.7128, -74.0060, 5000.0);
+    var fastUsGeo = new ProxyGeoLocationResult(
+        ProxyProtocol.Http,
+        ProxyTransportOutcome.Connected,
+        DateTimeOffset.UtcNow,
+        TimeSpan.FromMilliseconds(62),
+        "198.51.100.210",
+        "US",
+        usQa,
+        "Connected");
+    var cleanEcho = new ProxyHeaderEchoResult(
+        ProxyProtocol.Http,
+        ProxyTransportOutcome.Connected,
+        DateTimeOffset.UtcNow,
+        TimeSpan.FromMilliseconds(65),
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Host"] = "httpbin.org", ["User-Agent"] = "Mozilla/5.0" },
+        Array.Empty<string>(),
+        "Connected");
+
+    // (a) Dedicated clean profile -> PASS
+    var passReport = ProxyPreflightLeakEvaluator.Evaluate("survey-us-01", activeProxy, sampleDraft, usQa, fastUsGeo, cleanEcho);
+    Check(passReport.OverallSeverity == PreflightCheckSeverity.Pass &&
+          passReport.RoundTripLatencyMs == 62 &&
+          passReport.StatusBarBadgeText.Contains("PASS", StringComparison.Ordinal));
+
+    // (b) Transparent proxy exposing Via & X-Forwarded-For -> FAIL: Upstream proxy exposes Via/X-Forwarded-For
+    const string leakingJson = "{\"headers\":{\"Host\":\"httpbin.org\",\"Via\":\"1.1 squid-proxy\",\"X-Forwarded-For\":\"203.0.113.5\"}}";
+    Check(ProxyPreflightLeakEvaluator.TryParseHeaderEchoResponse(
+              System.Text.Encoding.UTF8.GetBytes(leakingJson),
+              out _,
+              out var parsedLeaks,
+              out _) &&
+          parsedLeaks.Count == 2);
+    var leakingEcho = cleanEcho with { LeakedProxyHeaders = parsedLeaks };
+    var headerFailReport = ProxyPreflightLeakEvaluator.Evaluate("survey-us-01", activeProxy, sampleDraft, usQa, fastUsGeo, leakingEcho);
+    Check(headerFailReport.OverallSeverity == PreflightCheckSeverity.Fail &&
+          headerFailReport.Findings.Any(f => f.Message.Contains("FAIL: Upstream proxy exposes Via/X-Forwarded-For", StringComparison.Ordinal)));
+
+    // (c) Region mismatch (US proxy vs DE browser settings) -> FAIL: Proxy country != browser region
+    var mismatchDeQa = ProxyGeoMapper.BuildRegionalSettings("Europe/Berlin", "DE", "de-DE", 52.52, 13.405, 5000.0);
+    var regionFailReport = ProxyPreflightLeakEvaluator.Evaluate("survey-us-01", activeProxy, sampleDraft, mismatchDeQa, fastUsGeo, cleanEcho);
+    Check(regionFailReport.OverallSeverity == PreflightCheckSeverity.Fail &&
+          regionFailReport.Findings.Any(f => f.Message.Contains("FAIL: Proxy country != browser region", StringComparison.Ordinal)));
+
+    // (d) High RTT (>180ms) -> WARN: High RTT (>180ms) — consider a same-country VPS/RDP
+    var highRttGeo = fastUsGeo with { Elapsed = TimeSpan.FromMilliseconds(265) };
+    var highRttReport = ProxyPreflightLeakEvaluator.Evaluate("survey-us-01", activeProxy, sampleDraft, usQa, highRttGeo, cleanEcho);
+    Check(highRttReport.OverallSeverity == PreflightCheckSeverity.Warn &&
+          highRttReport.Findings.Any(f => f.Message.Contains("WARN: High RTT (>180ms) — consider a same-country VPS/RDP", StringComparison.Ordinal)));
+
+    // (e) Active 'default' profile -> WARN: Using default profile — clone a fresh profile before opening surveys
+    var defaultWarnReport = ProxyPreflightLeakEvaluator.Evaluate("default", activeProxy, sampleDraft, usQa, fastUsGeo, cleanEcho);
+    Check(defaultWarnReport.OverallSeverity == PreflightCheckSeverity.Warn &&
+          defaultWarnReport.Findings.Any(f => f.Message.Contains("WARN: Using default profile — clone a fresh profile before opening surveys", StringComparison.Ordinal)));
+}
+
 Console.WriteLine($"PROXY_STATE_CHECKS={count}");

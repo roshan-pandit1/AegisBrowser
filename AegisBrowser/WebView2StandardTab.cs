@@ -1475,6 +1475,57 @@ internal sealed class WebView2StandardTab : IDisposable
                 "Forbidden",
                 "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n");
         }
+        else if (evaluation.Action == WebView2ResourceAction.Allow && !isDiagnosticsReq)
+        {
+            EnforceOutboundStealthHeaders(webView, e.Request.Headers);
+        }
+    }
+
+    private void EnforceOutboundStealthHeaders(CoreWebView2 webView, CoreWebView2HttpRequestHeaders headers)
+    {
+        try
+        {
+            foreach (var proxyRevealHeader in LoopbackProxyGateway.StrippedProxyRevealHeaderNames)
+            {
+                if (headers.Contains(proxyRevealHeader))
+                    headers.RemoveHeader(proxyRevealHeader);
+            }
+
+            var activeQa = getLatestQaSettings?.Invoke() ?? qaSettings;
+            var expectedAcceptLang = activeQa.QaAcceptLanguage ?? activeQa.QaLocale;
+            if (!string.IsNullOrWhiteSpace(expectedAcceptLang))
+            {
+                headers.SetHeader("Accept-Language", expectedAcceptLang);
+            }
+
+            var liveVer = webView.Environment?.BrowserVersionString ?? runtimeVersion;
+            var major = DeviceFingerprintProfile.ResolveMajorVersion(liveVer);
+            if (headers.Contains("Sec-CH-UA"))
+            {
+                var currentCh = headers.GetHeader("Sec-CH-UA");
+                if (currentCh.Contains("WebView", StringComparison.OrdinalIgnoreCase) ||
+                    currentCh.Contains("Headless", StringComparison.OrdinalIgnoreCase) ||
+                    currentCh.Contains("AegisBrowser", StringComparison.OrdinalIgnoreCase))
+                {
+                    headers.SetHeader("Sec-CH-UA", DeviceFingerprintProtocol.BuildCleanSecChUaHeader(major, deviceFingerprint));
+                }
+            }
+            if (headers.Contains("Sec-CH-UA-Full-Version-List"))
+            {
+                var currentFullCh = headers.GetHeader("Sec-CH-UA-Full-Version-List");
+                if (currentFullCh.Contains("WebView", StringComparison.OrdinalIgnoreCase) ||
+                    currentFullCh.Contains("Headless", StringComparison.OrdinalIgnoreCase) ||
+                    currentFullCh.Contains("AegisBrowser", StringComparison.OrdinalIgnoreCase))
+                {
+                    headers.SetHeader(
+                        "Sec-CH-UA-Full-Version-List",
+                        DeviceFingerprintProtocol.BuildCleanSecChUaFullVersionListHeader(major, liveVer, deviceFingerprint));
+                }
+            }
+        }
+        catch (Exception)
+        {
+        }
     }
 
     internal static void ApplyTrackingPrevention(CoreWebView2 webView, PrivacyConfiguration configuration)

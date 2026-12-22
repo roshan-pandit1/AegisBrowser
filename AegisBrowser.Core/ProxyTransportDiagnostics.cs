@@ -45,6 +45,318 @@ public interface IProxyGeoResolver
         CancellationToken cancellation);
 }
 
+public enum PreflightCheckSeverity
+{
+    Pass = 0,
+    Warn = 1,
+    Fail = 2
+}
+
+public sealed record PreflightFinding(
+    PreflightCheckSeverity Severity,
+    string Category,
+    string Message);
+
+public sealed record ProxyHeaderEchoResult(
+    ProxyProtocol Protocol,
+    ProxyTransportOutcome Outcome,
+    DateTimeOffset TestedUtc,
+    TimeSpan Elapsed,
+    IReadOnlyDictionary<string, string> ObservedHeaders,
+    IReadOnlyList<string> LeakedProxyHeaders,
+    string Detail);
+
+public sealed record ProxyLeakLatencyReport(
+    PreflightCheckSeverity OverallSeverity,
+    string ProfileSlug,
+    string? ExitIp,
+    string? ProxyCountryCode,
+    string? ProxyTimezoneId,
+    int? RoundTripLatencyMs,
+    string? BrowserTimezoneId,
+    string? BrowserLocale,
+    string? BrowserCountryCode,
+    IReadOnlyList<string> LeakedHeaders,
+    IReadOnlyList<PreflightFinding> Findings,
+    string StatusBarBadgeText,
+    string SummaryHeadline);
+
+public interface IProxyHeaderEchoProbe
+{
+    Task<ProxyHeaderEchoResult> ProbeHeadersAsync(
+        ProxyDraft draft,
+        ProxyCredentials? credentials,
+        string? customEchoEndpoint,
+        CancellationToken cancellation);
+}
+
+/// <summary>Evaluates proxy header anonymity, Regional QA country/timezone alignment, RTT latency, and profile hygiene.</summary>
+public static class ProxyPreflightLeakEvaluator
+{
+    public const int DefaultHighLatencyThresholdMs = 180;
+
+    public static readonly string[] SuspiciousProxyLeakHeaders =
+    [
+        "Via",
+        "X-Forwarded-For",
+        "Proxy-Connection",
+        "Forwarded",
+        "X-Real-IP",
+        "Client-IP",
+        "X-Proxy-Id"
+    ];
+
+    public static bool IsSuspiciousProxyLeakHeader(string? headerName)
+    {
+        if (string.IsNullOrWhiteSpace(headerName))
+            return false;
+        var trimmed = headerName.Trim();
+        foreach (var candidate in SuspiciousProxyLeakHeaders)
+        {
+            if (trimmed.Equals(candidate, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    public static bool TryParseHeaderEchoResponse(
+        ReadOnlySpan<byte> utf8Body,
+        out IReadOnlyDictionary<string, string> observedHeaders,
+        out IReadOnlyList<string> leakedProxyHeaders,
+        out string error)
+    {
+        var headersDict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var leakedList = new List<string>();
+        observedHeaders = headersDict;
+        leakedProxyHeaders = leakedList;
+        error = "";
+
+        try
+        {
+            var text = Encoding.UTF8.GetString(utf8Body).Trim();
+            using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 8 });
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                error = "Header echo endpoint did not return a JSON object.";
+                return false;
+            }
+
+            var targetObj = doc.RootElement;
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Name.Equals("headers", StringComparison.OrdinalIgnoreCase) &&
+                    prop.Value.ValueKind == JsonValueKind.Object)
+                {
+                    targetObj = prop.Value;
+                    break;
+                }
+            }
+
+            foreach (var prop in targetObj.EnumerateObject())
+            {
+                string? val = prop.Value.ValueKind switch
+                {
+                    JsonValueKind.String => prop.Value.GetString(),
+                    JsonValueKind.Array => string.Join(", ", prop.Value.EnumerateArray()
+                        .Where(x => x.ValueKind == JsonValueKind.String)
+                        .Select(x => x.GetString())),
+                    _ => null
+                };
+                if (val is null)
+                    continue;
+                headersDict[prop.Name] = val;
+                if (IsSuspiciousProxyLeakHeader(prop.Name) &&
+                    !leakedList.Contains(prop.Name, StringComparer.OrdinalIgnoreCase))
+                {
+                    leakedList.Add(prop.Name);
+                }
+            }
+
+            leakedList.Sort(StringComparer.OrdinalIgnoreCase);
+            return true;
+        }
+        catch (Exception ex) when (ex is JsonException or DecoderFallbackException)
+        {
+            error = "Header echo endpoint did not return valid JSON metadata.";
+            return false;
+        }
+    }
+
+    public static ProxyLeakLatencyReport Evaluate(
+        string profileSlug,
+        ProfileProxyStatus proxyStatus,
+        ProxyDraft? savedProxyDraft,
+        QaRegionalSettings activeQaSettings,
+        ProxyGeoLocationResult? geoResult,
+        ProxyHeaderEchoResult? headerResult,
+        int highLatencyThresholdMs = DefaultHighLatencyThresholdMs)
+    {
+        ArgumentNullException.ThrowIfNull(proxyStatus);
+        ArgumentNullException.ThrowIfNull(activeQaSettings);
+
+        var slug = string.IsNullOrWhiteSpace(profileSlug) ? "default" : profileSlug.Trim();
+        var findings = new List<PreflightFinding>();
+        string? exitIp = geoResult?.ReportedIp;
+        string? proxyCountry = !string.IsNullOrWhiteSpace(geoResult?.CountryCode)
+            ? geoResult!.CountryCode!.Trim().ToUpperInvariant()
+            : ProxyGeoMapper.ExtractCountryFromLocale(geoResult?.RegionalSettings?.QaLocale);
+        string? proxyTz = geoResult?.RegionalSettings?.QaTimezoneId;
+        string? browserTz = activeQaSettings.QaTimezoneId;
+        string? browserLocale = activeQaSettings.QaLocale;
+        string? browserCountry = ProxyGeoMapper.ExtractCountryFromLocale(browserLocale);
+        int? rttMs = null;
+        var leakedHeaders = headerResult?.LeakedProxyHeaders ?? Array.Empty<string>();
+
+        var hasConfiguredProxy = (savedProxyDraft is not null && savedProxyDraft.Protocol != ProxyProtocol.Direct) ||
+                                 proxyStatus.IsActiveProxy ||
+                                 proxyStatus.IsFailClosed;
+
+        if (!hasConfiguredProxy)
+        {
+            findings.Add(new PreflightFinding(
+                PreflightCheckSeverity.Fail,
+                "Proxy",
+                "FAIL: No active proxy configured — direct connection exposes local ISP IP"));
+        }
+        else if (proxyStatus.IsFailClosed)
+        {
+            findings.Add(new PreflightFinding(
+                PreflightCheckSeverity.Fail,
+                "Proxy",
+                $"FAIL: Proxy is in fail-closed state ({proxyStatus.ErrorMessage ?? "traffic blocked"})"));
+        }
+        else if (geoResult is null || geoResult.Outcome != ProxyTransportOutcome.Connected)
+        {
+            findings.Add(new PreflightFinding(
+                PreflightCheckSeverity.Fail,
+                "Proxy",
+                $"FAIL: Proxy exit probe failed ({geoResult?.Detail ?? "proxy unreachable"})"));
+        }
+        else
+        {
+            var measuredMs = (int)Math.Max(1, Math.Round(geoResult.Elapsed.TotalMilliseconds));
+            rttMs = measuredMs;
+            if (measuredMs > highLatencyThresholdMs)
+            {
+                findings.Add(new PreflightFinding(
+                    PreflightCheckSeverity.Warn,
+                    "Latency",
+                    $"WARN: High RTT (>180ms) — consider a same-country VPS/RDP (observed {measuredMs} ms via {exitIp ?? "proxy"})"));
+            }
+            else
+            {
+                findings.Add(new PreflightFinding(
+                    PreflightCheckSeverity.Pass,
+                    "Latency",
+                    $"PASS: Exit IP {exitIp ?? "verified"} ({proxyCountry ?? "??"}) • RTT {measuredMs} ms (<={highLatencyThresholdMs} ms)"));
+            }
+        }
+
+        if (hasConfiguredProxy)
+        {
+            if (leakedHeaders.Count > 0)
+            {
+                findings.Add(new PreflightFinding(
+                    PreflightCheckSeverity.Fail,
+                    "Headers",
+                    $"FAIL: Upstream proxy exposes Via/X-Forwarded-For ({string.Join(", ", leakedHeaders)})"));
+            }
+            else if (headerResult is { Outcome: ProxyTransportOutcome.Connected })
+            {
+                findings.Add(new PreflightFinding(
+                    PreflightCheckSeverity.Pass,
+                    "Headers",
+                    "PASS: Outbound headers clean (zero Via, X-Forwarded-For, or Proxy-Connection headers)"));
+            }
+            else if (headerResult is not null && geoResult is { Outcome: ProxyTransportOutcome.Connected })
+            {
+                findings.Add(new PreflightFinding(
+                    PreflightCheckSeverity.Warn,
+                    "Headers",
+                    $"WARN: Header echo check inconclusive ({headerResult.Detail})"));
+            }
+        }
+
+        if (geoResult is { Outcome: ProxyTransportOutcome.Connected })
+        {
+            var countryMatches = !string.IsNullOrWhiteSpace(proxyCountry) &&
+                                 !string.IsNullOrWhiteSpace(browserCountry) &&
+                                 string.Equals(proxyCountry, browserCountry, StringComparison.OrdinalIgnoreCase);
+            var timezoneMatches = !string.IsNullOrWhiteSpace(browserTz) &&
+                                  (string.IsNullOrWhiteSpace(proxyTz) ||
+                                   string.Equals(proxyTz, browserTz, StringComparison.OrdinalIgnoreCase));
+
+            if (!countryMatches || !timezoneMatches || string.IsNullOrWhiteSpace(browserLocale))
+            {
+                findings.Add(new PreflightFinding(
+                    PreflightCheckSeverity.Fail,
+                    "Region",
+                    $"FAIL: Proxy country != browser region (proxy={proxyCountry ?? "??"}/{proxyTz ?? "??"}, browser={browserCountry ?? "OS-default"}/{browserTz ?? "OS-default"}/{browserLocale ?? "OS-default"})"));
+            }
+            else
+            {
+                findings.Add(new PreflightFinding(
+                    PreflightCheckSeverity.Pass,
+                    "Region",
+                    $"PASS: Browser Regional QA aligned ({browserTz} • {browserLocale} matches {proxyCountry})"));
+            }
+        }
+
+        if (string.Equals(slug, "default", StringComparison.OrdinalIgnoreCase))
+        {
+            findings.Add(new PreflightFinding(
+                PreflightCheckSeverity.Warn,
+                "Profile",
+                "WARN: Using default profile — clone a fresh profile before opening surveys"));
+        }
+        else
+        {
+            findings.Add(new PreflightFinding(
+                PreflightCheckSeverity.Pass,
+                "Profile",
+                $"PASS: Dedicated profile '{slug}' isolated from default storage"));
+        }
+
+        var overall = findings.Any(f => f.Severity == PreflightCheckSeverity.Fail)
+            ? PreflightCheckSeverity.Fail
+            : (findings.Any(f => f.Severity == PreflightCheckSeverity.Warn)
+                ? PreflightCheckSeverity.Warn
+                : PreflightCheckSeverity.Pass);
+
+        var ipShort = !string.IsNullOrWhiteSpace(exitIp)
+            ? (!string.IsNullOrWhiteSpace(proxyCountry) ? $"{exitIp} {proxyCountry}" : exitIp)
+            : (proxyCountry ?? "proxy");
+        var rttShort = rttMs.HasValue ? $", {rttMs.Value}ms" : "";
+        var badge = overall switch
+        {
+            PreflightCheckSeverity.Pass => $"Pre-flight: PASS ({ipShort}{rttShort}) |",
+            PreflightCheckSeverity.Warn => $"Pre-flight: WARN ({ipShort}{rttShort}) |",
+            _ => "Pre-flight: FAIL (leak/mismatch) |"
+        };
+        var headline = overall switch
+        {
+            PreflightCheckSeverity.Pass => "PASS — Proxy anonymity, region alignment, and latency passed.",
+            PreflightCheckSeverity.Warn => "WARN — Passed leak checks with hygiene or latency warnings.",
+            _ => "FAIL — Security leak, proxy error, or region mismatch detected."
+        };
+
+        return new ProxyLeakLatencyReport(
+            overall,
+            slug,
+            exitIp,
+            proxyCountry,
+            proxyTz,
+            rttMs,
+            browserTz,
+            browserLocale,
+            browserCountry,
+            leakedHeaders,
+            findings,
+            badge,
+            headline);
+    }
+}
+
 /// <summary>Maps IP geolocation JSON payloads to validated QaRegionalSettings without external SDK dependencies.</summary>
 public static class ProxyGeoMapper
 {
@@ -429,10 +741,12 @@ public static class ProxyGeoMapper
 }
 
 /// <summary>Opt-in preflight testing HTTP, HTTPS and SOCKS5h proxy endpoints directly and reporting exact HTTP/SOCKS status.</summary>
-public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResolver
+public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResolver, IProxyHeaderEchoProbe
 {
     public const string DefaultGeoEndpoint = "https://ipwho.is/";
+    public const string DefaultHeadersEchoEndpoint = "https://httpbin.org/headers";
     private const int MaxResponseBytes = 4096;
+    private const int MaxHeaderEchoResponseBytes = 8192;
     private const int MaxHeaderBytes = 16 * 1024;
     private const int MaxHeaderLines = 64;
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -763,6 +1077,139 @@ public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResol
         { return FinishGeo(ProxyTransportOutcome.Inconclusive, "The transport ended without a complete HTTP/SOCKS response."); }
     }
 
+    public async Task<ProxyHeaderEchoResult> ProbeHeadersAsync(
+        ProxyDraft draft,
+        ProxyCredentials? credentials,
+        string? customEchoEndpoint,
+        CancellationToken cancellation)
+    {
+        ProxyValidation.Validate(draft);
+        var effectiveEndpoint = string.IsNullOrWhiteSpace(customEchoEndpoint) ? DefaultHeadersEchoEndpoint : customEchoEndpoint.Trim();
+        var destination = ValidateEndpoint(effectiveEndpoint);
+        var timer = Stopwatch.StartNew();
+        ProxyHeaderEchoResult FinishEcho(
+            ProxyTransportOutcome outcome,
+            string detail,
+            IReadOnlyDictionary<string, string>? observed = null,
+            IReadOnlyList<string>? leaked = null) =>
+            new(
+                draft.Protocol,
+                outcome,
+                DateTimeOffset.UtcNow,
+                timer.Elapsed,
+                observed ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                leaked ?? Array.Empty<string>(),
+                detail);
+
+        if (draft.Protocol == ProxyProtocol.Direct)
+            return FinishEcho(ProxyTransportOutcome.Unsupported, "Select HTTP, HTTPS, or SOCKS5h to run a proxy header leak check.");
+        if (draft.AuthenticationRequired && credentials is null)
+            return FinishEcho(ProxyTransportOutcome.MissingCredentials, "The proxy credentials are unavailable.");
+        if (!draft.AuthenticationRequired && credentials is not null)
+            throw new ArgumentException("Credentials were supplied for an unauthenticated proxy.");
+        if (credentials is not null)
+            ProxyValidation.ValidateCredentialsForProtocol(draft.Protocol, credentials);
+
+        var destinationHost = destination.IdnHost.Trim('[', ']');
+        if (string.Equals(draft.Host, destinationHost, StringComparison.OrdinalIgnoreCase) && draft.Port == destination.Port)
+            throw new ArgumentException("The header echo endpoint must differ from the proxy endpoint.");
+
+        if (cancellation.IsCancellationRequested)
+            return FinishEcho(ProxyTransportOutcome.Canceled, "Header echo check was canceled.");
+
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        bounded.CancelAfter(timeout);
+
+        try
+        {
+            var proxyAddress = await ResolveProxyAddressAsync(draft.Host, bounded.Token).ConfigureAwait(false);
+            using var tcp = new TcpClient(proxyAddress.AddressFamily);
+            await tcp.ConnectAsync(proxyAddress, draft.Port, bounded.Token).ConfigureAwait(false);
+            using var proxyTls = draft.Protocol == ProxyProtocol.Https ? new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false) : null;
+            if (proxyTls is not null)
+            {
+                await proxyTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = draft.Host
+                }, bounded.Token).ConfigureAwait(false);
+            }
+            Stream proxyStream = proxyTls is null ? tcp.GetStream() : proxyTls;
+
+            var cleanDesktopUa = DeviceFingerprintProtocol.BuildDefaultDesktopEdgeUserAgent(
+                DeviceFingerprintProfile.ResolveMajorVersion(null));
+
+            if (draft.Protocol == ProxyProtocol.Socks5)
+            {
+                var socksHandshake = await NegotiateSocks5ConnectAsync(proxyStream, destinationHost, destination.Port, credentials, bounded.Token).ConfigureAwait(false);
+                if (socksHandshake.Outcome != ProxyTransportOutcome.Connected)
+                    return FinishEcho(socksHandshake.Outcome, socksHandshake.Detail);
+
+                using var targetTls = destination.Scheme == Uri.UriSchemeHttps
+                    ? new SslStream(proxyStream, leaveInnerStreamOpen: false)
+                    : null;
+                if (targetTls is not null)
+                {
+                    await targetTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                    {
+                        TargetHost = destinationHost
+                    }, bounded.Token).ConfigureAwait(false);
+                }
+                Stream targetStream = targetTls is null ? proxyStream : targetTls;
+                var originRequest = Encoding.ASCII.GetBytes(
+                    $"GET {destination.PathAndQuery} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: {cleanDesktopUa}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+                await targetStream.WriteAsync(originRequest, bounded.Token).ConfigureAwait(false);
+                return await ReadHeaderEchoHttpResponseAsync(targetStream, "SOCKS5h 0x00 Succeeded; ", allow407AsProxyAuth: false, FinishEcho, bounded.Token).ConfigureAwait(false);
+            }
+
+            if (destination.Scheme == Uri.UriSchemeHttp)
+            {
+                var baseRequest = $"GET {destination.AbsoluteUri} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: {cleanDesktopUa}\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+                var requestBytes = BuildHttpProxyRequest(baseRequest, credentials);
+                try { await proxyStream.WriteAsync(requestBytes, bounded.Token).ConfigureAwait(false); }
+                finally { CryptographicOperations.ZeroMemory(requestBytes); }
+                return await ReadHeaderEchoHttpResponseAsync(proxyStream, "", allow407AsProxyAuth: true, FinishEcho, bounded.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                var authority = AuthorityWithPort(destination);
+                var connectRequest = $"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n";
+                var connectBytes = BuildHttpProxyRequest(connectRequest, credentials);
+                try { await proxyStream.WriteAsync(connectBytes, bounded.Token).ConfigureAwait(false); }
+                finally { CryptographicOperations.ZeroMemory(connectBytes); }
+
+                var connectHeader = await ReadHttpHeaderAsync(proxyStream, bounded.Token).ConfigureAwait(false);
+                var (connectStatus, connectStatusText, _, _) = ParseHttpResponseHeader(connectHeader);
+                if (connectStatus == 407)
+                    return FinishEcho(ProxyTransportOutcome.AuthenticationFailed, $"HTTP {connectStatusText} (CONNECT; invalid-credentials).");
+                if (connectStatus is < 200 or > 299)
+                    return FinishEcho(ProxyTransportOutcome.EndpointOrProxyFailed, $"HTTP {connectStatusText} (CONNECT).");
+
+                using var targetTls = new SslStream(proxyStream, leaveInnerStreamOpen: false);
+                await targetTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = destinationHost
+                }, bounded.Token).ConfigureAwait(false);
+
+                var originRequest = Encoding.ASCII.GetBytes(
+                    $"GET {destination.PathAndQuery} HTTP/1.1\r\nHost: {FormatHostHeader(destination)}\r\nUser-Agent: {cleanDesktopUa}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+                await targetTls.WriteAsync(originRequest, bounded.Token).ConfigureAwait(false);
+                return await ReadHeaderEchoHttpResponseAsync(targetTls, $"CONNECT {connectStatusText}; ", allow407AsProxyAuth: false, FinishEcho, bounded.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        { return FinishEcho(ProxyTransportOutcome.Canceled, "Header echo check was canceled."); }
+        catch (OperationCanceledException)
+        { return FinishEcho(ProxyTransportOutcome.TimedOut, "Header echo check timed out; the proxy or echo endpoint may be unavailable."); }
+        catch (ProxyDnsResolutionException)
+        { return FinishEcho(ProxyTransportOutcome.NameResolutionFailed, "Proxy DNS name resolution failed."); }
+        catch (AuthenticationException)
+        { return FinishEcho(ProxyTransportOutcome.TlsFailed, "A TLS handshake with the proxy or echo endpoint failed certificate validation."); }
+        catch (SocketException ex)
+        { return FinishEcho(ProxyTransportOutcome.ConnectionFailed, $"Connection to proxy or echo endpoint failed ({ex.SocketErrorCode})."); }
+        catch (IOException)
+        { return FinishEcho(ProxyTransportOutcome.Inconclusive, "The transport ended without a complete HTTP/SOCKS response."); }
+    }
+
     public static Uri ValidateEndpoint(string endpoint)
     {
         if (string.IsNullOrWhiteSpace(endpoint) || endpoint.Length > 2048 || endpoint != endpoint.Trim() || endpoint.Any(char.IsControl) ||
@@ -1017,6 +1464,44 @@ public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResol
         return finish(ProxyTransportOutcome.Connected, $"{prefix}HTTP {statusText}.", ip, cc, regional);
     }
 
+    private static async Task<ProxyHeaderEchoResult> ReadHeaderEchoHttpResponseAsync(
+        Stream stream,
+        string prefix,
+        bool allow407AsProxyAuth,
+        Func<ProxyTransportOutcome, string, IReadOnlyDictionary<string, string>?, IReadOnlyList<string>?, ProxyHeaderEchoResult> finish,
+        CancellationToken token)
+    {
+        string header;
+        int status;
+        string statusText;
+        long? contentLength;
+        bool chunked;
+        for (var interim = 0; ; interim++)
+        {
+            if (interim > 8) return finish(ProxyTransportOutcome.Inconclusive, "Too many informational HTTP responses.", null, null);
+            header = await ReadHttpHeaderAsync(stream, token).ConfigureAwait(false);
+            (status, statusText, contentLength, chunked) = ParseHttpResponseHeader(header);
+            if (status is >= 100 and < 200 && status != 101) continue;
+            break;
+        }
+
+        if (allow407AsProxyAuth && status == 407)
+            return finish(ProxyTransportOutcome.AuthenticationFailed, $"{prefix}HTTP {statusText} (invalid-credentials).", null, null);
+        if (status is < 200 or > 299)
+            return finish(ProxyTransportOutcome.EndpointOrProxyFailed, $"{prefix}HTTP {statusText}.", null, null);
+        if (contentLength > MaxHeaderEchoResponseBytes)
+            return finish(ProxyTransportOutcome.Inconclusive, $"HTTP {statusText}, but the header echo response exceeded the size limit.", null, null);
+
+        var body = await ReadBoundedBodyAsync(stream, contentLength, chunked, token, MaxHeaderEchoResponseBytes).ConfigureAwait(false);
+        if (body is null)
+            return finish(ProxyTransportOutcome.Inconclusive, $"HTTP {statusText}, but the header echo response exceeded the size limit.", null, null);
+
+        if (!ProxyPreflightLeakEvaluator.TryParseHeaderEchoResponse(body, out var observed, out var leaked, out var parseError))
+            return finish(ProxyTransportOutcome.Inconclusive, parseError, null, null);
+
+        return finish(ProxyTransportOutcome.Connected, $"{prefix}HTTP {statusText}.", observed, leaked);
+    }
+
     private static async Task<string> ReadHttpHeaderAsync(Stream stream, CancellationToken token)
     {
         var buffer = new byte[MaxHeaderBytes];
@@ -1076,7 +1561,12 @@ public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResol
         return new string(trimmed.Where(c => c >= ' ' && c <= '~').ToArray());
     }
 
-    private static async Task<byte[]?> ReadBoundedBodyAsync(Stream stream, long? contentLength, bool chunked, CancellationToken token)
+    private static async Task<byte[]?> ReadBoundedBodyAsync(
+        Stream stream,
+        long? contentLength,
+        bool chunked,
+        CancellationToken token,
+        int maxBytes = MaxResponseBytes)
     {
         if (chunked)
         {
@@ -1089,7 +1579,7 @@ public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResol
                 if (!int.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var chunkSize) || chunkSize < 0)
                     throw new IOException("Invalid chunked diagnostic body.");
                 if (chunkSize == 0) return output.ToArray();
-                if (output.Length + chunkSize > MaxResponseBytes) return null;
+                if (output.Length + chunkSize > maxBytes) return null;
                 var chunk = new byte[chunkSize];
                 await stream.ReadExactlyAsync(chunk, token).ConfigureAwait(false);
                 output.Write(chunk, 0, chunk.Length);
@@ -1100,7 +1590,7 @@ public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResol
         }
 
         if (contentLength is 0) return [];
-        var buffer = new byte[MaxResponseBytes + 1];
+        var buffer = new byte[maxBytes + 1];
         var length = 0;
         var target = contentLength is long cl ? (int)Math.Min(cl, buffer.Length) : buffer.Length;
         while (length < target)
@@ -1109,7 +1599,7 @@ public sealed class ProxyTransportTester : IProxyTransportTester, IProxyGeoResol
             if (read == 0) break;
             length += read;
         }
-        if (length > MaxResponseBytes) return null;
+        if (length > maxBytes) return null;
         return buffer.AsSpan(0, length).ToArray();
     }
 

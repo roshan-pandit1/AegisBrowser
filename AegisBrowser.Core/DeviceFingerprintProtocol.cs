@@ -58,6 +58,31 @@ public static class DeviceFingerprintProtocol
             CultureInfo.InvariantCulture,
             $"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{majorVersion}.0.0.0 Safari/537.36 Edg/{majorVersion}.0.0.0");
 
+    public static string BuildCleanSecChUaHeader(int majorVersion, DeviceFingerprintProfile? fingerprint = null)
+    {
+        if (fingerprint is { Enabled: true })
+        {
+            return string.Join(", ", fingerprint.BuildLowEntropyBrands(majorVersion)
+                .Select(b => $"\"{b.Brand}\";v=\"{b.Version}\""));
+        }
+        var major = majorVersion.ToString(CultureInfo.InvariantCulture);
+        return $"\"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"{major}\", \"Microsoft Edge\";v=\"{major}\"";
+    }
+
+    public static string BuildCleanSecChUaFullVersionListHeader(
+        int majorVersion,
+        string? liveBrowserVersion = null,
+        DeviceFingerprintProfile? fingerprint = null)
+    {
+        if (fingerprint is { Enabled: true })
+        {
+            return string.Join(", ", fingerprint.BuildFullVersionBrands(majorVersion)
+                .Select(b => $"\"{b.Brand}\";v=\"{b.Version}\""));
+        }
+        var fullVersion = ResolveCleanFullVersion(majorVersion, liveBrowserVersion);
+        return $"\"Not/A)Brand\";v=\"8.0.0.0\", \"Chromium\";v=\"{fullVersion}\", \"Microsoft Edge\";v=\"{fullVersion}\"";
+    }
+
     public static string ResolveCleanFullVersion(int majorVersion, string? liveBrowserVersion)
     {
         if (!string.IsNullOrWhiteSpace(liveBrowserVersion))
@@ -511,6 +536,11 @@ public static class DeviceFingerprintProtocol
             tk.patchGetter(navProto, 'userAgent', () => CFG.ua);
             if ('appVersion' in navProto) {
                 tk.patchGetter(navProto, 'appVersion', () => CFG.appVer);
+            }
+            if (Array.isArray(CFG.voiceTags) && CFG.voiceTags.length > 0) {
+                const frozenLangs = g.Object.freeze(CFG.voiceTags.slice());
+                tk.patchGetter(navProto, 'language', () => frozenLangs[0]);
+                tk.patchGetter(navProto, 'languages', () => frozenLangs);
             }
 
             const UAData = g.NavigatorUAData;

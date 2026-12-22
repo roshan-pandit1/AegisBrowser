@@ -27,9 +27,11 @@ public sealed class WebView2RegionalQa : IDisposable
     private bool sharedRendererTimezoneDeferred;
     private bool sharedRendererLocaleDeferred;
     private bool autoAttachEnabled;
+    private int runtimeDisableCallCount;
     private bool disposed;
 
     public QaRegionalSettings CurrentSettings => settings;
+    public int RuntimeDisableCallCount => Volatile.Read(ref runtimeDisableCallCount);
 
     private WebView2RegionalQa(
         CoreWebView2 webView,
@@ -211,6 +213,10 @@ public sealed class WebView2RegionalQa : IDisposable
                         evaluateScriptsOnCurrentDocument: false);
                 }
             }
+            // Ensure V8 Runtime inspector domain is explicitly disabled once initialization finishes so
+            // console / Error.prepareStackTrace anti-fraud traps see zero active Runtime hooks, while
+            // Emulation (timezone/locale/geolocation/UA) and Network overrides stay active.
+            await qa.DisableRuntimeDomainSafeAsync();
             return qa;
         }
         catch
@@ -366,10 +372,28 @@ public sealed class WebView2RegionalQa : IDisposable
                         diagnostic?.Invoke("ReapplyMainFrameEmulation", ex);
                 }
             }
+            await DisableRuntimeDomainSafeAsync();
         }
         finally
         {
             emulationGate.Release();
+        }
+    }
+
+    private async Task DisableRuntimeDomainSafeAsync(string? session = null)
+    {
+        if (disposed) return;
+        try
+        {
+            if (string.IsNullOrEmpty(session))
+                await webView.CallDevToolsProtocolMethodAsync("Runtime.disable", "{}");
+            else
+                await webView.CallDevToolsProtocolMethodForSessionAsync(session, "Runtime.disable", "{}");
+            Interlocked.Increment(ref runtimeDisableCallCount);
+        }
+        catch
+        {
+            // Ignore if Runtime domain is already disabled or target type does not expose V8 Runtime.
         }
     }
 
@@ -513,6 +537,7 @@ public sealed class WebView2RegionalQa : IDisposable
                 }
                 try { await SendSubtargetAsync(session, "Target.setAutoAttach", QaCdpProtocol.AutoAttach); }
                 catch { }
+                await DisableRuntimeDomainSafeAsync(session);
                 return;
             }
 
@@ -527,6 +552,9 @@ public sealed class WebView2RegionalQa : IDisposable
                 majorVersion,
                 sanitizeWebViewBrands,
                 liveBrowserVersion);
+
+            if (type is "iframe" or "page" or "worker" or "shared_worker")
+                await DisableRuntimeDomainSafeAsync(session);
         }
         catch (Exception ex)
         {

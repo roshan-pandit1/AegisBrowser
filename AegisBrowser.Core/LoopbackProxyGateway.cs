@@ -156,6 +156,67 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
     private const int MaxHeaderBytes = 16 * 1024;
     private const int MaxHeaderCount = 64;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    public static readonly string[] StrippedProxyRevealHeaderNames =
+    [
+        "Proxy-Authorization",
+        "Proxy-Connection",
+        "X-Forwarded-For",
+        "Via",
+        "Forwarded",
+        "X-Real-IP"
+    ];
+
+    public static bool IsStrippedProxyRevealHeader(ReadOnlySpan<char> headerName)
+    {
+        var trimmed = headerName.Trim();
+        return trimmed.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("X-Forwarded-For", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("Via", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("Forwarded", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("X-Real-IP", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string SanitizeOutboundHeaderBlock(string rawHeader, bool isConnect, bool isUpgrade)
+    {
+        ArgumentNullException.ThrowIfNull(rawHeader);
+        var lines = rawHeader.Split("\r\n", StringSplitOptions.None);
+        if (lines.Length < 3)
+            throw new InvalidDataException("Invalid HTTP header block.");
+
+        var keptLines = new List<string>(lines.Length) { lines[0] };
+        var enforceConnectionClose = !isConnect && !isUpgrade;
+        var connectionWritten = false;
+
+        foreach (var line in lines.Skip(1).Take(lines.Length - 3))
+        {
+            var colon = line.IndexOf(':');
+            if (colon <= 0)
+                continue;
+            var name = line.AsSpan(0, colon);
+            if (IsStrippedProxyRevealHeader(name))
+                continue;
+
+            if (enforceConnectionClose && name.Trim().Equals("Connection", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!connectionWritten)
+                {
+                    // Replace Connection in-place to preserve native Chromium/Edge header ordering.
+                    keptLines.Add("Connection: close");
+                    connectionWritten = true;
+                }
+                continue;
+            }
+
+            keptLines.Add(line);
+        }
+
+        if (enforceConnectionClose && !connectionWritten)
+            keptLines.Add("Connection: close");
+
+        return string.Join("\r\n", keptLines) + "\r\n\r\n";
+    }
     private readonly TcpListener listener;
     private readonly IPEndPoint upstream;
     private readonly ProxyProtocol protocol;
@@ -842,24 +903,10 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                         await stream.WriteAsync("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), deadline.Token).ConfigureAwait(false);
                         return;
                     }
-                    // Authentication supplied by the local client belongs to this hop,
-                    // not to the destination or to the configured upstream. Likewise,
-                    // Proxy-Connection has no meaning on an origin connection.
-                    header = lines[0] + "\r\n" + string.Concat(lines.Skip(1).Take(lines.Length - 3)
-                        .Where(line => !line.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase) &&
-                                       !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))
-                        .Select(line => line + "\r\n")) + "\r\n";
+                    // Strip hop-by-hop and proxy-revealing headers (Proxy-Authorization, Proxy-Connection,
+                    // X-Forwarded-For, Via, Forwarded, X-Real-IP) while preserving exact Chromium/Edge header ordering.
+                    header = SanitizeOutboundHeaderBlock(header, connect, upgrade);
                     lines = header.Split("\r\n", StringSplitOptions.None);
-                    if (!connect && !upgrade)
-                    {
-                        // Keep each HTTP request on its own connection so a later request
-                        // cannot bypass authentication or reuse a SOCKS destination.
-                        header = lines[0] + "\r\n" + string.Concat(lines.Skip(1).Take(lines.Length - 3)
-                            .Where(line => !line.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase) &&
-                                           !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))
-                            .Select(line => line + "\r\n")) + "Connection: close\r\n\r\n";
-                        lines = header.Split("\r\n", StringSplitOptions.None);
-                    }
 
                     TcpClient? remote = null;
                     SslStream? tls = null;
@@ -885,8 +932,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                             else
                             {
                                 var originHeader = first[0] + " " + target.PathAndQuery + " HTTP/1.1\r\n" +
-                                    string.Join("\r\n", lines.Skip(1).Take(lines.Length - 3)
-                                        .Where(line => !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))) + "\r\n\r\n";
+                                    string.Join("\r\n", lines.Skip(1).Take(lines.Length - 3)) + "\r\n\r\n";
                                 await upstreamStream.WriteAsync(Encoding.Latin1.GetBytes(originHeader), deadline.Token).ConfigureAwait(false);
                             }
                         }
@@ -917,8 +963,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                                 else
                                 {
                                     var originHeader = first[0] + " " + target.PathAndQuery + " HTTP/1.1\r\n" +
-                                        string.Join("\r\n", lines.Skip(1).Take(lines.Length - 3)
-                                            .Where(line => !line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))) + "\r\n\r\n";
+                                        string.Join("\r\n", lines.Skip(1).Take(lines.Length - 3)) + "\r\n\r\n";
                                     await upstreamStream.WriteAsync(Encoding.Latin1.GetBytes(originHeader), deadline.Token).ConfigureAwait(false);
                                 }
                             }
@@ -1106,8 +1151,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
                             trailer[..colon].Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-'))
                             throw new InvalidDataException("Invalid trailer.");
                         var name = trailer[..colon];
-                        if (!name.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase) &&
-                            !name.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase))
+                        if (!IsStrippedProxyRevealHeader(name))
                             await destination.WriteAsync(Encoding.Latin1.GetBytes(trailer + "\r\n"), token).ConfigureAwait(false);
                     }
                     return;
@@ -1305,7 +1349,7 @@ public sealed class LoopbackProxyGateway : IAsyncDisposable
         if (hostCount != 1) throw new InvalidDataException("Host header required exactly once.");
         // Deliberately strip client headers, including credentials; this is a fixture gateway,
         // not a general-purpose HTTP implementation.
-        var request = $"{first[0]} {first[1]} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nProxy-Connection: close\r\n\r\n";
+        var request = $"{first[0]} {first[1]} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n";
         var origin = $"{first[0]} {originTarget} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n";
         return new Request(ip is null ? null : new IPEndPoint(ip, endpointUri.Port), isControlledHostname ? ControlledFixtureHostname : null,
             endpointUri.Port, connect, request, origin);

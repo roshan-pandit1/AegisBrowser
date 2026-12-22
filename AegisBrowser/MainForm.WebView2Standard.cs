@@ -28,10 +28,17 @@ public sealed partial class MainForm
     private readonly bool standardDeveloperCliOverride;
     private ProfileProxyStatus standardProxyStatus = ProfileProxyStatus.BrowserDefaults();
     private ProxySettingsForm? proxyWindow;
+    private PreflightLeakCheckForm? preflightCheckWindow;
     private QaRegionalSettings standardQaSettings = new();
     private readonly DeviceFingerprintProfile? standardDeviceFingerprint;
     private readonly IProxyGeoResolver? standardStartupGeoResolver;
     private readonly string? standardStartupGeoEndpoint;
+    internal IProxyHeaderEchoProbe? HeaderEchoProbeForTests;
+    internal string? HeaderEchoEndpointForTests;
+    internal bool ShowPreflightDialogModelessForTests;
+    internal ProxyLeakLatencyReport? LastPreflightReportForTests { get; private set; }
+    internal Form? PreflightDialogForTests => preflightCheckWindow is { IsDisposed: false } ? preflightCheckWindow : null;
+    internal string PreflightStatusBadgeTextForTests => preflightStatusBadge.Visible ? (preflightStatusBadge.Text ?? "") : "";
     private CancellationTokenSource? startupProxyPreflightCts;
     private readonly CancellationTokenSource lifecycleProxyVerifyCts = new();
     private Task? startupProxyPreflightTask;
@@ -879,6 +886,240 @@ public sealed partial class MainForm
         }
     }
 
+    internal async Task<ProxyLeakLatencyReport?> RunPreflightLeakAndLatencyCheckAsync(bool showDialog = true)
+    {
+        if (closing || IsDisposed)
+            return null;
+
+        PostStatusMessage("Running Pre-Flight Leak & Latency Check\u2026");
+
+        var profileSlugSnapshot = standardProfileName ?? "default";
+        var profilesRootSnapshot = standardProfilesRoot;
+        var profileLeaseSnapshot = standardProfileLease;
+        var proxyStatusSnapshot = Volatile.Read(ref standardProxyStatus);
+        var activeQaSnapshot = Volatile.Read(ref standardQaSettings);
+
+        using var checkCts = CancellationTokenSource.CreateLinkedTokenSource(lifecycleProxyVerifyCts.Token);
+        checkCts.CancelAfter(TimeSpan.FromSeconds(8));
+
+        ProxyDraft? draft = null;
+        ProxyCredentials? credentials = null;
+
+        if (profilesRootSnapshot is not null && profileLeaseSnapshot is not null && standardProfileName is not null)
+        {
+            try
+            {
+                (draft, credentials) = await Task.Run(() =>
+                {
+                    var profileRepo = new ProfileRepository(profilesRootSnapshot);
+                    var def = profileRepo.GetOrMigrate(profileSlugSnapshot, profileLeaseSnapshot);
+                    var proxyRepo = new ProxyRepository(profilesRootSnapshot);
+                    var saved = proxyRepo.Get(def, profileLeaseSnapshot);
+                    if (saved is null || saved.Settings.Protocol == ProxyProtocol.Direct)
+                        return ((ProxyDraft?)null, (ProxyCredentials?)null);
+
+                    ProxyCredentials? creds = null;
+                    if (saved.Settings.AuthenticationRequired &&
+                        saved.Settings.CredentialId is Guid credId &&
+                        credId != Guid.Empty)
+                    {
+                        var vault = new ProxyCredentialVault(profilesRootSnapshot);
+                        creds = vault.Read(def.Id, credId);
+                        ProxyValidation.ValidateCredentialsForProtocol(saved.Settings.Protocol, creds);
+                    }
+                    return ((ProxyDraft?)saved.Settings, creds);
+                }, checkCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                PostStatusMessage("Pre-flight leak check timed out.");
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                proxyStatusSnapshot = ProfileProxyStatus.FailClosedError(ProxyProtocol.Http, ex.Message);
+            }
+        }
+
+        ProxyGeoLocationResult? geoResult = null;
+        ProxyHeaderEchoResult? headerResult = null;
+
+        if (draft is not null && draft.Protocol != ProxyProtocol.Direct && !proxyStatusSnapshot.IsFailClosed)
+        {
+            var defaultTester = new ProxyTransportTester(TimeSpan.FromSeconds(6));
+            var geoResolver = standardStartupGeoResolver ?? defaultTester;
+            var headerProbe = HeaderEchoProbeForTests ?? (standardStartupGeoResolver as IProxyHeaderEchoProbe) ?? defaultTester;
+            var geoEndpoint = standardStartupGeoEndpoint;
+            var echoEndpoint = HeaderEchoEndpointForTests;
+
+            var geoTask = Task.Run(async () =>
+            {
+                try
+                {
+                    return await geoResolver.ResolveGeoAsync(draft, credentials, geoEndpoint, checkCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return new ProxyGeoLocationResult(
+                        draft.Protocol,
+                        ProxyTransportOutcome.TimedOut,
+                        DateTimeOffset.UtcNow,
+                        TimeSpan.FromSeconds(6),
+                        null,
+                        null,
+                        null,
+                        "Geolocation lookup timed out.");
+                }
+                catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException)
+                {
+                    return new ProxyGeoLocationResult(
+                        draft.Protocol,
+                        ProxyTransportOutcome.ConnectionFailed,
+                        DateTimeOffset.UtcNow,
+                        TimeSpan.Zero,
+                        null,
+                        null,
+                        null,
+                        ex.Message);
+                }
+            });
+
+            var echoTask = Task.Run(async () =>
+            {
+                try
+                {
+                    return await headerProbe.ProbeHeadersAsync(draft, credentials, echoEndpoint, checkCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return new ProxyHeaderEchoResult(
+                        draft.Protocol,
+                        ProxyTransportOutcome.TimedOut,
+                        DateTimeOffset.UtcNow,
+                        TimeSpan.FromSeconds(6),
+                        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                        Array.Empty<string>(),
+                        "Header echo lookup timed out.");
+                }
+                catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException)
+                {
+                    return new ProxyHeaderEchoResult(
+                        draft.Protocol,
+                        ProxyTransportOutcome.ConnectionFailed,
+                        DateTimeOffset.UtcNow,
+                        TimeSpan.Zero,
+                        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                        Array.Empty<string>(),
+                        ex.Message);
+                }
+            });
+
+            await Task.WhenAll(geoTask, echoTask).ConfigureAwait(false);
+            geoResult = await geoTask.ConfigureAwait(false);
+            headerResult = await echoTask.ConfigureAwait(false);
+        }
+
+        if (closing || IsDisposed)
+            return null;
+
+        var report = ProxyPreflightLeakEvaluator.Evaluate(
+            profileSlugSnapshot,
+            proxyStatusSnapshot,
+            draft,
+            activeQaSnapshot,
+            geoResult,
+            headerResult);
+
+        LastPreflightReportForTests = report;
+
+        var uiTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void ApplyPreflightUi()
+        {
+            try
+            {
+                if (closing || IsDisposed)
+                {
+                    uiTcs.TrySetResult();
+                    return;
+                }
+
+                preflightStatusBadge.Text = report.StatusBarBadgeText;
+                preflightStatusBadge.ToolTipText = string.Join("\n", report.Findings.Select(f => f.Message));
+                if (!SystemInformation.HighContrast)
+                {
+                    preflightStatusBadge.ForeColor = report.OverallSeverity switch
+                    {
+                        PreflightCheckSeverity.Pass => Color.FromArgb(18, 94, 48),
+                        PreflightCheckSeverity.Warn => Color.FromArgb(146, 84, 8),
+                        _ => Color.FromArgb(164, 28, 36)
+                    };
+                }
+                preflightStatusBadge.Visible = true;
+                if (tabs.SelectedTab is { IsDisposed: false } activePage)
+                    activePage.Tag = report.SummaryHeadline;
+                status.Text = report.SummaryHeadline;
+
+                if (showDialog)
+                {
+                    if (preflightCheckWindow is { IsDisposed: false })
+                    {
+                        preflightCheckWindow.ApplyReport(report);
+                        preflightCheckWindow.BringToFront();
+                    }
+                    else if (ShowPreflightDialogModelessForTests)
+                    {
+                        preflightCheckWindow = new PreflightLeakCheckForm(
+                            report,
+                            () => RunPreflightLeakAndLatencyCheckAsync(showDialog: false))
+                        {
+                            ShowInTaskbar = false,
+                            StartPosition = FormStartPosition.Manual,
+                            Location = new Point(-32000, -32000)
+                        };
+                        preflightCheckWindow.Show(this);
+                    }
+                    else
+                    {
+                        using var modal = new PreflightLeakCheckForm(
+                            report,
+                            () => RunPreflightLeakAndLatencyCheckAsync(showDialog: false));
+                        preflightCheckWindow = modal;
+                        try
+                        {
+                            modal.ShowDialog(this);
+                        }
+                        finally
+                        {
+                            preflightCheckWindow = null;
+                        }
+                    }
+                }
+
+                uiTcs.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                uiTcs.TrySetException(ex);
+            }
+        }
+
+        if (InvokeRequired)
+        {
+            if (IsHandleCreated && !closing && !IsDisposed)
+            {
+                Post(ApplyPreflightUi);
+                await uiTcs.Task.ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            ApplyPreflightUi();
+            await uiTcs.Task.ConfigureAwait(false);
+        }
+
+        return report;
+    }
+
     internal async Task<ProxyGeoLocationResult?> VerifyActiveProxyAndDetectDriftAsync(
         bool isUserInitiated,
         bool resetBaseline = false)
@@ -1558,6 +1799,7 @@ public sealed partial class MainForm
         privacyWindow?.Close();
         searchWindow?.Close();
         proxyWindow?.Close();
+        preflightCheckWindow?.Close();
         sessionHistory.Clear();
 
         var hadTabs = standardWebViewTabs.Count > 0;

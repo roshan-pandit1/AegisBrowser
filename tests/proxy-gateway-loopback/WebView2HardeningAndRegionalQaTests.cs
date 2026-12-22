@@ -55,8 +55,9 @@ internal static class WebView2HardeningAndRegionalQaTests
               browserArgs.Contains("--disable-quic", StringComparison.Ordinal) &&
               browserArgs.Contains("--dns-prefetch-disable", StringComparison.Ordinal) &&
               browserArgs.Contains("--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\"", StringComparison.Ordinal) &&
-              browserArgs.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal),
-            "proxied WebView2 browser arguments enforce QUIC/DNS-prefetch disable, host-resolver block, and WebRTC proxy-only UDP");
+              browserArgs.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", StringComparison.Ordinal) &&
+              browserArgs.Contains("--enforce-webrtc-ip-permission-check", StringComparison.Ordinal),
+            "proxied WebView2 browser arguments enforce QUIC/DNS-prefetch disable, host-resolver block, WebRTC proxy-only UDP, and WebRTC IP permission check");
         check(CountFlagOccurrences(browserArgs, "--disable-features=") == 1 &&
               browserArgs.Contains("--disable-features=AsyncDns,DnsOverHttps,UseDnsHttpsSvcb", StringComparison.Ordinal),
             "proxied WebView2 browser arguments emit a single consolidated --disable-features containing AsyncDns, DnsOverHttps, and UseDnsHttpsSvcb");
@@ -2475,7 +2476,9 @@ internal static class WebView2HardeningAndRegionalQaTests
                     ShowInTaskbar = false,
                     StartPosition = WinForms.FormStartPosition.Manual,
                     Location = new System.Drawing.Point(-32000, -32000),
-                    UtcNowProviderForTests = () => simulatedNow
+                    UtcNowProviderForTests = () => simulatedNow,
+                    HeaderEchoEndpointForTests = $"http://127.0.0.1:{origin.Port}/httpbin-headers",
+                    ShowPreflightDialogModelessForTests = true
                 };
 
                 try
@@ -2497,12 +2500,15 @@ internal static class WebView2HardeningAndRegionalQaTests
                     check(moreMenu is not null, "MainForm exposes More ▾ ContextMenuStrip");
                     var nonNullMenu = moreMenu ?? throw new InvalidOperationException("More menu missing.");
                     var verifyItem = nonNullMenu.Items.Find("VerifyProxyIp", false).FirstOrDefault();
+                    var leakCheckItem = nonNullMenu.Items.Find("RunLeakLatencyCheck", false).FirstOrDefault();
                     var clearItem = nonNullMenu.Items.Find("ClearSessionData", false).FirstOrDefault();
                     check(verifyItem is not null &&
                           verifyItem.Text == "Verify Proxy / IP" &&
+                          leakCheckItem is not null &&
+                          leakCheckItem.Text == "Run Leak & Latency Check" &&
                           clearItem is not null &&
                           (clearItem.Text ?? "").Contains("Clear session data", StringComparison.Ordinal),
-                        "More ▾ menu exposes 'Verify Proxy / IP' and 'Clear session data' actions");
+                        "More ▾ menu exposes 'Verify Proxy / IP', 'Run Leak & Latency Check', and 'Clear session data' actions");
 
                     var core0 = form.GetStandardTabCoreForTests(0)!;
                     form.SubmitAddress($"http://session-hygiene.qa.invalid:{origin.Port}/session-storage-fixture");
@@ -2634,6 +2640,104 @@ internal static class WebView2HardeningAndRegionalQaTests
                     check(!form.ProxyStatusBarLabelForTests.Contains("502", StringComparison.Ordinal) &&
                           !form.StatusBarTextForTests.Contains("502", StringComparison.Ordinal),
                         "transient upstream HTTP 502 proxy error in status bar automatically clears back to normal proxy status once a subsequent request succeeds");
+
+                    // Deep anti-fraud stealth + Accept-Language subresource/fetch/XHR alignment + CDP Runtime.disable trap check +
+                    // Built-in "Run Leak & Latency Check" (clean PASS + transparent Via/X-Forwarded-For proxy FAIL):
+                    var stealthObs = await EvalAsyncScriptAsync(core0, """
+                        (async () => {
+                            let cdpConsoleTrapTriggered = false;
+                            const probeObj = {};
+                            Object.defineProperty(probeObj, 'cdpProbe', {
+                                get() { cdpConsoleTrapTriggered = true; return 'trapped'; }
+                            });
+                            console.debug(probeObj);
+
+                            const fetchHeaders = (await fetch('/httpbin-headers').then(r => r.json())).headers || {};
+                            const xhrHeaders = await new Promise((resolve, reject) => {
+                                const x = new XMLHttpRequest();
+                                x.open('GET', '/httpbin-headers');
+                                x.onload = () => {
+                                    try { resolve(JSON.parse(x.responseText).headers || {}); }
+                                    catch (e) { reject(e); }
+                                };
+                                x.onerror = () => reject(new Error('xhr-failed'));
+                                x.send();
+                            });
+                            await new Promise((resolve, reject) => {
+                                const s = document.createElement('script');
+                                s.src = '/script-lang-echo.js?t=' + Date.now();
+                                s.onload = resolve;
+                                s.onerror = () => reject(new Error('script-failed'));
+                                document.head.appendChild(s);
+                            });
+
+                            return {
+                                webdriver: navigator.webdriver,
+                                webviewType: typeof (window.chrome && window.chrome.webview),
+                                cdpConsoleTrapTriggered,
+                                navLang: navigator.language,
+                                navLangs: Array.from(navigator.languages || []).join(','),
+                                intlTz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                                fetchAcceptLang: fetchHeaders['Accept-Language'] || '',
+                                xhrAcceptLang: xhrHeaders['Accept-Language'] || '',
+                                scriptAcceptLang: window.__lastScriptAcceptLang || '',
+                                fetchVia: fetchHeaders['Via'] || '',
+                                fetchXff: fetchHeaders['X-Forwarded-For'] || '',
+                                fetchProxyConn: fetchHeaders['Proxy-Connection'] || ''
+                            };
+                        })()
+                        """);
+
+                    check(stealthObs.GetProperty("webdriver").ValueKind == JsonValueKind.False &&
+                          stealthObs.GetProperty("webviewType").GetString() == "undefined" &&
+                          !stealthObs.GetProperty("cdpConsoleTrapTriggered").GetBoolean() &&
+                          stealthObs.GetProperty("intlTz").GetString() == "Europe/London" &&
+                          string.Equals(stealthObs.GetProperty("navLang").GetString(), "en-GB", StringComparison.OrdinalIgnoreCase) &&
+                          (stealthObs.GetProperty("fetchAcceptLang").GetString() ?? "").StartsWith("en-GB", StringComparison.OrdinalIgnoreCase) &&
+                          (stealthObs.GetProperty("xhrAcceptLang").GetString() ?? "").StartsWith("en-GB", StringComparison.OrdinalIgnoreCase) &&
+                          (stealthObs.GetProperty("scriptAcceptLang").GetString() ?? "").StartsWith("en-GB", StringComparison.OrdinalIgnoreCase) &&
+                          string.IsNullOrEmpty(stealthObs.GetProperty("fetchVia").GetString()) &&
+                          string.IsNullOrEmpty(stealthObs.GetProperty("fetchXff").GetString()) &&
+                          string.IsNullOrEmpty(stealthObs.GetProperty("fetchProxyConn").GetString()),
+                        "anti-fraud audit verifies navigator.webdriver === false, Runtime.disable prevents console getter traps, LoopbackProxyGateway leaks zero proxy headers, and subresource/fetch/XHR Accept-Language strictly matches Europe/London (en-GB)");
+
+                    // Trigger More ▾ -> "Run Leak & Latency Check" on clean proxy -> PASS badge + dialog:
+                    leakCheckItem!.PerformClick();
+                    await WaitForConditionAsync(
+                        () => form.LastPreflightReportForTests is { OverallSeverity: PreflightCheckSeverity.Pass } &&
+                              form.PreflightDialogForTests is not null &&
+                              form.PreflightStatusBadgeTextForTests.Contains("Pre-flight: PASS", StringComparison.Ordinal),
+                        TimeSpan.FromSeconds(10),
+                        "Run Leak & Latency Check clean PASS");
+
+                    var preflightDialog = form.PreflightDialogForTests!;
+                    var findingsBox = preflightDialog.Controls.Find("PreflightFindingsText", true).OfType<WinForms.TextBox>().Single();
+                    check(form.LastPreflightReportForTests!.OverallSeverity == PreflightCheckSeverity.Pass &&
+                          findingsBox.Text.Contains("PASS: Outbound headers clean", StringComparison.Ordinal) &&
+                          findingsBox.Text.Contains("Europe/London", StringComparison.Ordinal),
+                        $"Run Leak & Latency Check probes active proxy off UI thread, displays clean PASS dialog, and updates status-bar badge ({form.PreflightStatusBadgeTextForTests})");
+
+                    // Simulate a transparent/leaking upstream proxy injecting Via + X-Forwarded-For and click Re-run Check!
+                    transientProxy.InjectTransparentLeakHeaders = true;
+                    try
+                    {
+                        var rerunBtn = preflightDialog.Controls.Find("RerunPreflightCheck", true).OfType<WinForms.Button>().Single();
+                        rerunBtn.PerformClick();
+                        await WaitForConditionAsync(
+                            () => form.LastPreflightReportForTests is { OverallSeverity: PreflightCheckSeverity.Fail } &&
+                                  findingsBox.Text.Contains("FAIL: Upstream proxy exposes Via/X-Forwarded-For", StringComparison.Ordinal) &&
+                                  form.PreflightStatusBadgeTextForTests.Contains("Pre-flight: FAIL", StringComparison.Ordinal),
+                            TimeSpan.FromSeconds(10),
+                            "Re-run Leak & Latency Check transparent proxy FAIL detection");
+                        check(findingsBox.Text.Contains("FAIL: Upstream proxy exposes Via/X-Forwarded-For", StringComparison.Ordinal) &&
+                              form.PreflightStatusBadgeTextForTests.Contains("Pre-flight: FAIL", StringComparison.Ordinal),
+                            "Run Leak & Latency Check flags transparent upstream proxy headers with 'FAIL: Upstream proxy exposes Via/X-Forwarded-For' in dialog and status-bar badge");
+                    }
+                    finally
+                    {
+                        transientProxy.InjectTransparentLeakHeaders = false;
+                        preflightDialog.Close();
+                    }
 
                     // Populate loopback [SecureContext] CacheStorage + IndexedDB + LocalStorage + Cookies + HTTP cache + Bookmark,
                     // then trigger Ctrl+Shift+Delete (VK_DELETE = 0x2E) to test Clear session data!
@@ -2797,7 +2901,13 @@ internal static class WebView2HardeningAndRegionalQaTests
         private readonly CancellationTokenSource cts = new();
         private readonly int destinationPort;
         private int failNextCount;
+        private int injectLeakHeaders;
         public IPEndPoint Endpoint { get; }
+        public bool InjectTransparentLeakHeaders
+        {
+            get => Volatile.Read(ref injectLeakHeaders) == 1;
+            set => Volatile.Write(ref injectLeakHeaders, value ? 1 : 0);
+        }
         public int FailNextCount
         {
             get => Volatile.Read(ref failNextCount);
@@ -2878,8 +2988,17 @@ internal static class WebView2HardeningAndRegionalQaTests
                         using var upstream = new TcpClient();
                         await upstream.ConnectAsync(IPAddress.Loopback, destinationPort, cts.Token);
                         var up = upstream.GetStream();
+                        var forwardedHeaderLines = headerText.Split("\r\n")
+                            .Skip(1)
+                            .Where(l => l.Length > 0 && !l.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+                        if (InjectTransparentLeakHeaders)
+                        {
+                            forwardedHeaderLines.Add("Via: 1.1 transparent-proxy.example");
+                            forwardedHeaderLines.Add("X-Forwarded-For: 203.0.113.199");
+                        }
                         var rewritten = $"{parts[0]} {targetUri.PathAndQuery} {parts[2]}\r\n" +
-                            string.Join("\r\n", headerText.Split("\r\n").Skip(1).Where(l => !l.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase)));
+                            string.Join("\r\n", forwardedHeaderLines) + "\r\n\r\n";
                         await up.WriteAsync(Encoding.ASCII.GetBytes(rewritten), cts.Token);
                         await up.CopyToAsync(s, cts.Token);
                         await s.FlushAsync(cts.Token);
@@ -3678,6 +3797,23 @@ internal static class WebView2HardeningAndRegionalQaTests
                             secChUaFull = secChUaFullHeader,
                             acceptLanguage = acceptLang
                         });
+                    }
+                    else if (path.StartsWith("/httpbin-headers", StringComparison.Ordinal))
+                    {
+                        contentType = "application/json; charset=utf-8";
+                        var echoed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var hLine in lines.Skip(1))
+                        {
+                            var colonIdx = hLine.IndexOf(':');
+                            if (colonIdx <= 0) continue;
+                            echoed[hLine[..colonIdx].Trim()] = hLine[(colonIdx + 1)..].Trim();
+                        }
+                        body = JsonSerializer.Serialize(new { headers = echoed });
+                    }
+                    else if (path.StartsWith("/script-lang-echo.js", StringComparison.Ordinal))
+                    {
+                        contentType = "application/javascript; charset=utf-8";
+                        body = $"window.__lastScriptAcceptLang = {JsonSerializer.Serialize(acceptLang)};";
                     }
                     else if (path.StartsWith("/geo-us-nyc", StringComparison.Ordinal))
                     {
